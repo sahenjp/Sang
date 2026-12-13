@@ -428,13 +428,113 @@ fn forward_fresh_buffer_elements_in_store_order() {
     let shifted = source.replace("y[j]", "y[j + 1]");
     assert_backends_error_per_arg(&dir, &shifted, &[args(&["3", "0"])], "index out of bounds");
     // A fault in a later producer iteration precedes every consumer operation.
-    let trapping = source
-        .replace("i + scale;", "-9223372036854775808 / (i - 3);")
-        .replace("state * 3", "state / j");
-    assert_backends_error_per_arg(
-        &dir,
-        &trapping,
-        &[args(&["3", "0"])],
-        "integer division overflow",
-    );
+    for op in ["/", "%"] {
+        let trapping = source
+            .replace("i + scale;", "-9223372036854775808 / (i - 3);")
+            .replace("state * 3", &format!("state {op} j"));
+        assert_backends_error_per_arg(
+            &dir,
+            &trapping,
+            &[args(&["3", "0"])],
+            "integer division overflow",
+        );
+    }
+}
+
+#[test]
+fn fold_observes_the_materialized_buffer() {
+    let dir = TempDir::new();
+    let input = [args(&["3"])];
+    for (producer, expected) in [
+        // Only slot zero is overwritten. The other two retain their fill.
+        ("for i in 0..n { a[0] = i }", 16),
+        // The final element retains its fill because the bounds differ.
+        ("for i in 0..n - 1 { a[i] = i }", 8),
+        // The next element is read before that slot is overwritten.
+        ("for i in 0..n { a[i] = a[(i + 1) % n] + 1 }", 25),
+        // A write between producer and consumer must be visible to the fold.
+        ("for i in 0..n { a[i] = i }; a[1] = 20", 22),
+    ] {
+        let source = format!(
+            "fn reduce(a [i64]) i64 {{
+            mut s = 0; for j in 0..len(a) {{ s = s + a[j] }} s
+        }}
+        fn main() i64 {{
+            let n = arg(0); mut a = buffer(n, 7);
+            {producer}
+            reduce(a)
+        }}"
+        );
+        assert_backends_print_per_arg(&dir, &source, &input, &[expected]);
+    }
+}
+
+#[test]
+fn duplicate_stores_leave_the_other_allocation_unfilled() {
+    let source = "fn reduce(a, b [i64]) i64 {
+        mut s = 0; for j in 0..len(a) { s = s + a[j] - b[j] } s
+    }
+    fn main() i64 {
+        let n = arg(0);
+        let b = buffer(n, 7); mut a = buffer(n, 0);
+        for i in 0..n { a[i] = i; a[i] = 10 + i }
+        reduce(a, b)
+    }";
+    assert_backends_print_per_arg(&TempDir::new(), source, &[args(&["3"])], &[12]);
+
+    // A valid producer for a alone still cannot supply b's initial fill.
+    let missing = source.replace("a[i] = i; ", "");
+    assert_backends_print_per_arg(&TempDir::new(), &missing, &[args(&["3"])], &[12]);
+
+    // With only a passed, forwarding its last store would give the same sum.
+    // Check the distinct-store gate independently of the missing value for b.
+    let duplicate = source.replace("reduce(a, b)", "reduce(a, a)");
+    use sangc::v2::{hir, mir, syntax};
+    let parsed = syntax::parse(&duplicate).unwrap();
+    let program = mir::build(&hir::lower(&parsed.program).unwrap()).unwrap();
+    let main = program.functions.iter().find(|f| f.name == "main").unwrap();
+    let instructions = main.blocks.iter().flat_map(|block| &block.instructions);
+    assert!(instructions
+        .clone()
+        .any(|inst| matches!(inst, mir::MirInst::BufferStore { .. })));
+    assert!(instructions
+        .clone()
+        .any(|inst| matches!(inst, mir::MirInst::Call { function, .. } if function == "reduce")));
+}
+
+#[test]
+fn fold_reads_both_aliased_parameters_from_the_same_buffer() {
+    let source = "fn reduce(a, b [i64]) i64 {
+        mut s = 0; for j in 0..len(a) { s = s + a[j] * 2 - b[j] } s
+    }
+    fn main() i64 {
+        let n = arg(0);
+        mut x = buffer(n, 0); mut y = buffer(n, 0);
+        for i in 0..n { x[i] = 10 + i; y[i] = 100 + i }
+        reduce(x, x)
+    }";
+    let dir = TempDir::new();
+    let input = [args(&["3"])];
+    assert_backends_print_per_arg(&dir, source, &input, &[33]);
+
+    // The second parameter observes the final store even on the first iteration.
+    let reads_last = source.replace("b[j]", "b[len(b) - 1]");
+    assert_backends_print_per_arg(&dir, &reads_last, &input, &[30]);
+}
+
+#[test]
+fn compound_buffer_stores_read_the_previous_element() {
+    let source = "fn reduce(a [i64]) i64 {
+        mut sum = 0; for j in 0..len(a) { sum = sum + a[j] } sum
+    }
+    fn main() i64 {
+        let n = arg(0); mut a = buffer(n, 10);
+        for i in 0..n { a[i] += i }
+        reduce(a)
+    }";
+    let dir = TempDir::new();
+    let input = [args(&["3"])];
+    assert_backends_print_per_arg(&dir, source, &input, &[33]);
+    let division = source.replace("+=", "/=");
+    assert_backends_error_per_arg(&dir, &division, &input, "division by zero");
 }

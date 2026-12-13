@@ -118,7 +118,11 @@ pub(super) fn fuse(caller: &HirFunction, program: &HirProgram) -> Option<HirFunc
             return None;
         };
         let slot = slots.get_mut(store.name.as_str())?;
-        if slot.is_some() || variable(&store.index)? != producer.name || !scalar(&store.value) {
+        if slot.is_some()
+            || store.op.is_some()
+            || variable(&store.index)? != producer.name
+            || !scalar(&store.value)
+        {
             return None;
         }
         let name = format!("$element{i}");
