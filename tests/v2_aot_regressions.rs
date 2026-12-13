@@ -251,7 +251,7 @@ fn output_aliases_to_source_are_rejected() {
 
 #[cfg(unix)]
 #[test]
-fn compiler_failure_preserves_existing_output_and_cleans_staging() {
+fn linker_failure_preserves_existing_output_and_cleans_staging() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new();
@@ -280,7 +280,7 @@ fn compiler_failure_preserves_existing_output_and_cleans_staging() {
     let build = command.output().unwrap();
     assert_eq!(build.status.code(), Some(1));
     assert!(
-        stderr(&build).contains("C compilation failed"),
+        stderr(&build).contains("native link failed"),
         "{}",
         stderr(&build)
     );
@@ -290,25 +290,88 @@ fn compiler_failure_preserves_existing_output_and_cleans_staging() {
     );
     assert_eq!(entry_names(&dir.0), before_entries);
 
-    let compiler_args = fs::read_to_string(args_log).unwrap();
-    let c_file = compiler_args
+    let linker_args = fs::read_to_string(args_log).unwrap();
+    let runtime_file = linker_args
         .lines()
-        .find(|line| line.ends_with("/main.c"))
-        .expect("compiler input argument");
-    assert!(c_file.starts_with('/'), "{c_file}");
-    let output_position = compiler_args
+        .find(|line| line.ends_with("/runtime.c"))
+        .expect("runtime input argument");
+    assert!(runtime_file.starts_with('/'), "{runtime_file}");
+    let object_file = linker_args
+        .lines()
+        .find(|line| line.ends_with("/program.o"))
+        .expect("object input argument");
+    assert!(object_file.starts_with('/'), "{object_file}");
+    assert!(
+        linker_args
+            .lines()
+            .any(|line| line == "-DSANG_PRINT_RESULT=1"),
+        "{linker_args}"
+    );
+    let output_position = linker_args
         .lines()
         .position(|line| line == "-o")
         .expect("-o argument");
-    let staged_output = compiler_args
+    let staged_output = linker_args
         .lines()
         .nth(output_position + 1)
-        .expect("compiler output argument");
+        .expect("linker output argument");
     assert!(staged_output.starts_with('/'), "{staged_output}");
     assert!(
         staged_output.contains("/.sangc-v2-build-"),
         "{staged_output}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn build_links_a_native_object_without_program_generated_c() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    dir.write(
+        "source.sg",
+        "extern \"C\" fn labs(x i64) i64\nfn main() i64 { labs(-42) }\n",
+    );
+    let capture = dir.join("capture");
+    fs::create_dir(&capture).unwrap();
+    let fakecc = dir.join("capturing-cc");
+    fs::write(
+        &fakecc,
+        format!(
+            r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    *.o|*.c) cp "$arg" "{}/$(basename "$arg")" ;;
+  esac
+done
+exit 1
+"#,
+            capture.display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&fakecc).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&fakecc, permissions).unwrap();
+
+    let build = cli_command(&dir.0)
+        .args(["build", "source.sg", "-o", "program"])
+        .env("CC", &fakecc)
+        .output()
+        .unwrap();
+    assert_eq!(build.status.code(), Some(1));
+
+    // The linked input must be a relocatable ELF object, not generated C.
+    let object = fs::read(capture.join("program.o")).expect("emitted object file");
+    assert_eq!(&object[..4], b"\x7fELF");
+    let kind = u16::from_le_bytes([object[16], object[17]]);
+    assert_eq!(kind, 1, "object file is not ET_REL");
+
+    // The only C input is the fixed runtime, which names no Sang function.
+    let runtime = fs::read_to_string(capture.join("runtime.c")).unwrap();
+    assert!(runtime.contains("sangc_v2_rt_read_byte"), "{runtime}");
+    assert!(!runtime.contains("labs"), "{runtime}");
+    assert!(!runtime.contains("sang_v2_fn_main"), "{runtime}");
 }
 
 #[test]

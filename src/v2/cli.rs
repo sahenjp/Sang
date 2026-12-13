@@ -1,4 +1,4 @@
-use super::aot;
+use super::aot_native;
 use super::edit;
 use super::error::{render, Error, Result};
 use super::hir::{self, HirProgram};
@@ -135,8 +135,8 @@ fn unique_staging_dir(parent: &Path) -> std::result::Result<PathBuf, String> {
 
 fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
     let analysis = analyze_file(file)?;
-    // The C optimizer drops unreachable callers, which would otherwise hide a
-    // missing symbol that `check` and `run` reject.
+    // An unreachable caller still binds its symbol at link time, which would
+    // otherwise hide a missing symbol that `check` and `run` reject.
     jit::check_externs(&analysis.hir).map_err(|e| format!("{file}: {}", e.message))?;
     let requested_output = PathBuf::from(output);
     if requested_output.as_os_str().is_empty() {
@@ -154,26 +154,30 @@ fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
         .parent()
         .ok_or_else(|| "output path must have a parent directory".to_owned())?;
     let temp = Temp(unique_staging_dir(parent)?);
-    let c_file = temp.0.join("main.c");
+    let object_file = temp.0.join("program.o");
+    let runtime_file = temp.0.join("runtime.c");
     let staged_output = temp.0.join("output");
-    fs::write(&c_file, aot::generate_c(&analysis.hir))
-        .map_err(|e| format!("{}: {e}", c_file.display()))?;
+    let object =
+        aot_native::compile_object(&analysis.mir).map_err(|e| format!("{file}: {}", e.message))?;
+    fs::write(&object_file, object).map_err(|e| format!("{}: {e}", object_file.display()))?;
+    fs::write(&runtime_file, aot_native::RUNTIME_SOURCE)
+        .map_err(|e| format!("{}: {e}", runtime_file.display()))?;
+    let print_result = format!(
+        "-D{}={}",
+        aot_native::PRINT_RESULT_DEFINE,
+        u8::from(!analysis.hir.writes_bytes)
+    );
     let status = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
-        .args([
-            "-std=c11",
-            "-O3",
-            "-march=native",
-            "-flto",
-            "-funroll-loops",
-            "-fwrapv",
-        ])
-        .arg(&c_file)
+        .args(["-std=c11", "-O2"])
+        .arg(&print_result)
+        .arg(&runtime_file)
+        .arg(&object_file)
         .arg("-o")
         .arg(&staged_output)
         .status()
-        .map_err(|e| format!("C compiler: {e}"))?;
+        .map_err(|e| format!("native linker: {e}"))?;
     if !status.success() {
-        return Err("C compilation failed".into());
+        return Err("native link failed".into());
     }
     fs::rename(&staged_output, &output).map_err(|e| format!("{}: {e}", output.display()))?;
     Ok(0)
@@ -181,7 +185,6 @@ fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
 
 fn run_file(file: &str, args: &[String]) -> std::result::Result<i32, String> {
     let analysis = analyze_file(file)?;
-    jit::check_externs(&analysis.hir).map_err(|e| format!("{file}: {}", e.message))?;
     let value = jit::execute_with_args(&analysis.mir, args)
         .map_err(|e| format!("{file}: {}", e.message))?;
     if analysis.hir.writes_bytes {
@@ -202,7 +205,6 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
         }
         [command, file] if command == "check" => {
             let analysis = analyze_file(file)?;
-            jit::check_externs(&analysis.hir).map_err(|e| format!("{file}: {}", e.message))?;
             jit::compile_check(&analysis.mir).map_err(|e| format!("{file}: {}", e.message))?;
             Ok(0)
         }

@@ -12,8 +12,9 @@
 //! UTF-8 string for the call. Quoted strings are single-line, with no escape
 //! processing. C functions must not modify or retain the pointer.
 
-pub mod aot;
+pub mod aot_native;
 pub mod cli;
+mod cranelift_backend;
 pub mod edit;
 pub mod error;
 pub mod format;

@@ -166,11 +166,10 @@ terminate the process, but operations before such an exit are still checked.
 Slices are non-owning views; the analysis does not prove index bounds,
 allocation success, or integer-runtime behavior, which remain dynamic checks.
 
-The verifier analyzes MIR consumed by `v2 run` and `v2 check`. `v2 build` still
-emits C directly from typed HIR rather than translating MIR. Source analysis
-constructs and validates MIR before either backend is invoked, so malformed MIR
-is rejected for native builds too, but the exact instruction-level ownership
-proof applies to the JIT's MIR rather than to the separately generated C.
+The verifier analyzes the MIR consumed by `v2 run`, `v2 check`, and `v2 build`.
+Both backends lower that same MIR through one Cranelift lowering, so the
+instruction-level ownership proof applies unchanged to native builds. Source
+analysis constructs and validates MIR before either backend is invoked.
 
 Indexes are signed. Negative indexes and indexes greater than or equal to the
 buffer length are runtime `index out of bounds` diagnostics. `len` works for
@@ -192,11 +191,12 @@ ASCII digit; no whitespace or other characters are accepted. Values outside the
 
 ## Native builds and output paths
 
-`v2 build FILE -o OUTPUT` writes a temporary C11 translation unit, invokes the
-compiler named by `CC` (default `cc`) with argument arrays rather than a shell,
-and uses `-O3 -march=native -flto -funroll-loops -fwrapv`. The output is a host
-native executable and is not portable to CPUs lacking the features enabled by
-`-march=native`.
+`v2 build FILE -o OUTPUT` lowers MIR to Cranelift IR, emits a position
+independent ELF object file, and links it with the driver named by `CC` (default
+`cc`) using argument arrays rather than a shell. The driver only compiles the
+fixed runtime in `src/v2/runtime_native.c` and links it against that object. The
+output is a host native executable and is not portable to other CPU
+architectures.
 
 Before compiling, the CLI resolves the source and output paths and rejects an
 output that would overwrite the source. It does not make the output write
