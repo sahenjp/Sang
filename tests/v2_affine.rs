@@ -8,6 +8,7 @@
 use sangc::v2::{hir, jit, mir, syntax};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
@@ -107,6 +108,331 @@ fn closed_form(n: i64, a: i64, b: i64, seed: i64) -> i64 {
     let triangular = trips * (trips - 1) / 2 % (1i128 << 64);
     seed.wrapping_add(a.wrapping_mul(triangular as i64))
         .wrapping_add(b.wrapping_mul(trips as i64))
+}
+
+/// Pure helpers in a loop body: `opt` inlines them, splicing their blocks
+/// between the call site and its continuation, so the body becomes a chain
+/// of single-predecessor blocks whose jump args are SSA block params. Each
+/// case pairs a main with the (slope, offset) its trips perform, spelled
+/// for the wrapping oracle in `closed_form`.
+#[test]
+fn helper_call_chains_reduce_like_flat_bodies() {
+    let helpers = "
+fn inc(x i64) i64 { x + 1 }
+fn twice(x i64) i64 { inc(inc(x)) }
+fn mix(x, k i64) i64 { twice(x) * 3 + k }
+fn poly(x i64) i64 { let a = x * 2; let b = a + 7; b * 3 - 1 }
+fn add3(x, y, z i64) i64 { x + y + z }
+";
+    let cases: &[(&str, &dyn Fn(i64, i64) -> i64)] = &[
+        // The dynamic bench's shape: mix(i + seed, seed) = (i + seed + 2)*3 + seed.
+        (
+            "fn main() i64 {
+    let n = arg(0);
+    let seed = arg(1);
+    mut total = 0;
+    for i in 0..n { total = total + mix(i + seed, seed) }
+    total
+}",
+            &|n, seed| closed_form(n, 3, seed.wrapping_mul(4).wrapping_add(6), 0),
+        ),
+        // The index itself flows through a helper's block params.
+        (
+            "fn main() i64 {
+    let n = arg(0);
+    let seed = arg(1);
+    mut total = 0;
+    for i in 0..n { total = total + add3(i, seed, i) }
+    total
+}",
+            &|n, seed| closed_form(n, 2, seed, 0),
+        ),
+        // A helper with internal lets: poly(x) = 6*x + 20.
+        (
+            "fn main() i64 {
+    let n = arg(0);
+    let seed = arg(1);
+    mut total = 0;
+    for i in 0..n { total = total + poly(i + seed) }
+    total
+}",
+            &|n, seed| closed_form(n, 6, seed.wrapping_mul(6).wrapping_add(20), 0),
+        ),
+        // Two calls in one body splice two helper regions into one chain.
+        (
+            "fn main() i64 {
+    let n = arg(0);
+    let seed = arg(1);
+    mut total = 0;
+    for i in 0..n { total = total + inc(i) + twice(seed) }
+    total
+}",
+            &|n, seed| closed_form(n, 1, seed.wrapping_add(3), 0),
+        ),
+    ];
+    let inputs = [
+        (0i64, 12345i64),
+        (1, -7),
+        (17, 99),
+        (1000, -12345),
+        (100000, 7),
+        (i64::MAX, 12345),
+    ];
+    for (main, oracle) in cases {
+        let program = compile(&format!("{helpers}{main}"));
+        let function = main_function(&program);
+        assert_eq!(back_edges(function), 0, "chain loop survived: {main}");
+        assert!(has_remainder(function), "closed form missing: {main}");
+        for (n, seed) in inputs {
+            let result = jit::execute_with_args(&program, &[n.to_string(), seed.to_string()])
+                .unwrap();
+            let expected = oracle(n, seed);
+            assert_eq!(result, expected, "main {main}: n {n}, seed {seed}");
+        }
+    }
+}
+
+/// Repeated squaring of an invariant must stop the match once the monomial
+/// factor cap is crossed, while the largest legal power still reduces.
+#[test]
+fn repeated_squaring_is_bounded() {
+    let preamble = "fn main() i64 {
+    let n = arg(0);
+    let a = arg(1);
+    mut total = 0;
+    for i in 0..n {
+";
+    // a^8 has exactly the eight factors one monomial may carry.
+    let bounded = format!(
+        "{preamble}\
+         let x1 = a * a;
+        let x2 = x1 * x1;
+        let x3 = x2 * x2;
+        total = total + x3 * i
+    }}
+    total
+}}
+"
+    );
+    let program = compile(&bounded);
+    assert_eq!(back_edges(main_function(&program)), 0, "a^8 must reduce");
+    let a8 = |a: i64| {
+        let mut value = a;
+        for _ in 0..3 {
+            value = value.wrapping_mul(value);
+        }
+        value
+    };
+    for (n, a) in [(0i64, 3i64), (10, -2), (i64::MAX, 5), (1 << 40, i64::MIN)] {
+        let result = jit::execute_with_args(&program, &[n.to_string(), a.to_string()]).unwrap();
+        assert_eq!(result, closed_form(n, a8(a), 0, 0), "n {n}, a {a}");
+    }
+
+    // One squaring more and the monomial would double past the cap, so the
+    // loop must stay a loop and keep computing the right value.
+    let unbounded = format!(
+        "{preamble}\
+         let x1 = a * a;
+        let x2 = x1 * x1;
+        let x3 = x2 * x2;
+        let x4 = x3 * x3;
+        total = total + x4 * i
+    }}
+    total
+}}
+"
+    );
+    let program = compile(&unbounded);
+    assert!(
+        back_edges(main_function(&program)) >= 1,
+        "a^16 must survive as a loop"
+    );
+    let a16 = |a: i64| a8(a).wrapping_mul(a8(a));
+    for (n, a) in [(0i64, 3i64), (7, -2), (100, 5)] {
+        let result = jit::execute_with_args(&program, &[n.to_string(), a.to_string()]).unwrap();
+        assert_eq!(result, closed_form(n, a16(a), 0, 0), "n {n}, a {a}");
+    }
+}
+
+/// Chain shapes the pass must reject: a helper whose inlined body branches
+/// or traps, a helper that stays a call, a second mutated local carried
+/// across the chain. Each loop survives and keeps its value.
+#[test]
+fn unsupported_helper_chains_are_left_alone_and_stay_correct() {
+    let cases: &[(&str, &dyn Fn(i64, i64) -> i64)] = &[
+        // Inlined division leaves trap-check branches in the chain.
+        (
+            "fn half(x i64) i64 { x / 2 }
+fn main() i64 {
+    let n = arg(0);
+    let seed = arg(1);
+    mut total = 0;
+    for i in 0..n { total = total + half(i + seed) }
+    total
+}",
+            &|n, seed| {
+                let mut acc = 0i64;
+                let mut i = 0i64;
+                while i < n {
+                    acc = acc.wrapping_add(i.wrapping_add(seed).wrapping_div(2));
+                    i += 1;
+                }
+                acc
+            },
+        ),
+        // An inlined `if` puts a branch in the chain.
+        (
+            "fn pick(x i64) i64 { if x > 5 { x } else { 0 } }
+fn main() i64 {
+    let n = arg(0);
+    mut total = 0;
+    for i in 0..n { total = total + pick(i) }
+    total
+}",
+            &|n, _seed| {
+                let mut acc = 0i64;
+                let mut i = 0i64;
+                while i < n {
+                    if i > 5 {
+                        acc = acc.wrapping_add(i);
+                    }
+                    i += 1;
+                }
+                acc
+            },
+        ),
+        // A recursive helper never inlines, so a call stays in the body.
+        (
+            "fn sumto(x i64) i64 { if x > 0 { x + sumto(x - 1) } else { 0 } }
+fn main() i64 {
+    let n = arg(0);
+    mut total = 0;
+    for i in 0..n { total = total + sumto(i) }
+    total
+}",
+            &|n, _seed| {
+                let mut acc = 0i64;
+                let mut i = 0i64;
+                while i < n {
+                    let mut sum = 0i64;
+                    let mut j = i;
+                    while j > 0 {
+                        sum = sum.wrapping_add(j);
+                        j -= 1;
+                    }
+                    acc = acc.wrapping_add(sum);
+                    i += 1;
+                }
+                acc
+            },
+        ),
+        // A second mutable local written around the helper call.
+        (
+            "fn inc(x i64) i64 { x + 1 }
+fn main() i64 {
+    let n = arg(0);
+    mut total = 0;
+    mut tick = 0;
+    for i in 0..n { total = total + inc(i); tick = tick + 1 }
+    total - tick
+}",
+            &|n, _seed| {
+                let mut total = 0i64;
+                let mut i = 0i64;
+                while i < n {
+                    total = total.wrapping_add(i.wrapping_add(1));
+                    i += 1;
+                }
+                total.wrapping_sub(n)
+            },
+        ),
+    ];
+    for (source, oracle) in cases {
+        let program = compile(source);
+        assert!(
+            back_edges(main_function(&program)) >= 1,
+            "the loop must survive: {source}"
+        );
+        for (n, seed) in [(0i64, 5i64), (1, -9), (17, 3), (100, 12345)] {
+            let result = jit::execute_with_args(&program, &[n.to_string(), seed.to_string()])
+                .unwrap();
+            let expected = oracle(n, seed);
+            assert_eq!(result, expected, "{source}: n {n}, seed {seed}");
+        }
+    }
+}
+
+/// The dynamic benchmark through the native backend: the trip count is
+/// `i64::MAX`, so a surviving loop would run forever. The probe gets a
+/// watchdog and its exact output is checked.
+#[test]
+fn the_call_loop_bench_closes_form_through_the_aot_backend() {
+    let source = "fn inc(x i64) i64 { x + 1 }
+
+fn twice(x i64) i64 { inc(inc(x)) }
+
+fn mix(x, k i64) i64 { twice(x) * 3 + k }
+
+fn main() i64 {
+    let n = arg(0);
+    let seed = arg(1);
+    mut total = 0;
+    for i in 0..n {
+        total = total + mix(i + seed, seed)
+    }
+    total
+}
+";
+    let dir = TempDir::new();
+    fs::write(dir.0.join("call_loop.sg"), source).unwrap();
+    let build = cli(&dir.0, &["build", "call_loop.sg", "-o", "program"]);
+    assert!(build.status.success(), "{}", stderr(&build));
+    let Some(output) = aot_run_with_timeout(
+        &dir.0.join("program"),
+        &["9223372036854775807", "12345"],
+        10,
+    ) else {
+        panic!("aot probe timed out: the call loop was not eliminated");
+    };
+    assert_eq!(output, "-4611686018427437287\n");
+}
+
+/// Runs a program, killing it after `seconds` and reporting `None`; a loop
+/// the pass missed would otherwise hang the suite instead of failing it.
+fn aot_run_with_timeout(program: &Path, args: &[&str], seconds: u64) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(_) => {
+                let mut stdout = String::new();
+                child
+                    .stdout
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut stdout)
+                    .unwrap();
+                let mut stderr_buf = String::new();
+                child
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut stderr_buf)
+                    .unwrap();
+                return Some(format!("{stdout}{stderr_buf}"));
+            }
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                return None;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(25)),
+        }
+    }
 }
 
 #[test]
