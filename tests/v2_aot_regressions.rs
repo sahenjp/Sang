@@ -1,0 +1,328 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static ID: AtomicUsize = AtomicUsize::new(0);
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "sang-v2-aot-regressions-{}-{unique}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn write(&self, name: &str, contents: &str) {
+        fs::write(self.join(name), contents).unwrap();
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cli_command(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sangc"));
+    command.arg("v2").current_dir(dir);
+    command
+}
+
+fn cli(dir: &Path, args: &[&str]) -> Output {
+    cli_command(dir).args(args).output().unwrap()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn assert_success(out: &Output) {
+    assert!(out.status.success(), "{}", stderr(out));
+}
+
+fn run_binary(path: &Path) -> Output {
+    Command::new(path).output().unwrap()
+}
+
+fn assert_backends_print(dir: &TempDir, source: &str, expected: &str) {
+    dir.write("main.sg", source);
+    let jit = cli(&dir.0, &["run", "main.sg"]);
+    assert_success(&jit);
+    assert_eq!(stdout(&jit), expected);
+
+    let build = cli(&dir.0, &["build", "main.sg", "-o", "program"]);
+    assert_success(&build);
+    let aot = run_binary(&dir.join("program"));
+    assert_success(&aot);
+    assert_eq!(stdout(&aot), expected);
+}
+
+fn assert_backends_runtime_error(dir: &TempDir, source: &str, message: &str) {
+    dir.write("main.sg", source);
+    let jit = cli(&dir.0, &["run", "main.sg"]);
+    assert_eq!(jit.status.code(), Some(1));
+    assert!(jit.stdout.is_empty());
+    assert!(stderr(&jit).contains(message), "{}", stderr(&jit));
+
+    let build = cli(&dir.0, &["build", "main.sg", "-o", "program"]);
+    assert_success(&build);
+    let aot = run_binary(&dir.join("program"));
+    assert_eq!(aot.status.code(), Some(1));
+    assert!(aot.stdout.is_empty());
+    assert!(stderr(&aot).contains(message), "{}", stderr(&aot));
+}
+
+fn entry_names(dir: &Path) -> Vec<String> {
+    let mut names = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+#[test]
+fn mutable_reads_are_snapshotted_strictly_left_to_right() {
+    for (source, expected) in [
+        (
+            r#"fn main() i64 {
+  mut i = 1;
+  i + if i == 1 { i = 3; 2 } else { 0 }
+}
+"#,
+            "3\n",
+        ),
+        (
+            r#"fn pair(left, right i64) i64 { left * 10 + right }
+fn main() i64 {
+  mut i = 1;
+  pair(i, if i == 1 { i = 4; 2 } else { 0 })
+}
+"#,
+            "12\n",
+        ),
+        (
+            r#"fn main() i64 {
+  mut start = 1;
+  mut sum = 0;
+  for i in start..(if start == 1 { start = 4; 3 } else { 0 }) {
+    sum = sum + i;
+  }
+  sum
+}
+"#,
+            "3\n",
+        ),
+        (
+            r#"fn main() i64 {
+  mut n = 2;
+  mut a = buffer(n, if n == 2 { n = 5; 1 } else { 0 });
+  len(a)
+}
+"#,
+            "2\n",
+        ),
+        (
+            r#"fn main() i64 {
+  mut a = buffer(2, 0);
+  a[1] = 8;
+  mut i = 0;
+  let observed = a[i] + if i == 0 { i = 1; 1 } else { 0 };
+  i = 0;
+  a[i] = if i == 0 { i = 1; 7 } else { 0 };
+  observed * 100 + a[0] * 10 + a[1]
+}
+"#,
+            "178\n",
+        ),
+    ] {
+        let dir = TempDir::new();
+        assert_backends_print(&dir, source, expected);
+        drop(dir);
+    }
+}
+
+#[test]
+fn mutable_slice_base_is_snapshotted_before_index_evaluation() {
+    let dir = TempDir::new();
+    assert_backends_print(
+        &dir,
+        r#"fn pick(a, b [i64]) i64 {
+  mut s = a;
+  s[if 1 == 1 { s = b; 0 } else { 0 }]
+}
+fn main() i64 {
+  mut left = buffer(1, 3);
+  mut right = buffer(1, 4);
+  pick(left, right)
+}
+"#,
+        "3\n",
+    );
+}
+
+#[test]
+fn snapshot_errors_use_pre_mutation_values() {
+    for (source, message) in [
+        (
+            r#"fn main() i64 {
+  mut n = -1;
+  mut a = buffer(n, if n == -1 { n = 1; 0 } else { 0 });
+  len(a)
+}
+"#,
+            "invalid buffer size",
+        ),
+        (
+            r#"fn main() i64 {
+  mut a = buffer(2, 0);
+  mut i = 2;
+  a[i] = if i == 2 { i = 0; 1 } else { 0 };
+  0
+}
+"#,
+            "index out of bounds",
+        ),
+    ] {
+        let dir = TempDir::new();
+        assert_backends_runtime_error(&dir, source, message);
+    }
+}
+
+#[test]
+fn at_prefixed_output_is_literal_not_a_compiler_response_file() {
+    let dir = TempDir::new();
+    dir.write("sample-name", "fn main() i64 { 42 }\n");
+    let before = fs::read_to_string(dir.join("sample-name")).unwrap();
+
+    let build = cli(&dir.0, &["build", "sample-name", "-o", "@sample-name"]);
+    assert_success(&build);
+    let output = dir.join("@sample-name");
+    assert!(output.is_file());
+    let run = run_binary(&output);
+    assert_success(&run);
+    assert_eq!(stdout(&run), "42\n");
+    assert_eq!(fs::read_to_string(dir.join("sample-name")).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn output_aliases_to_source_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new();
+    dir.write("source.sg", "fn main() i64 { 1 }\n");
+    let before = fs::read_to_string(dir.join("source.sg")).unwrap();
+    symlink("source.sg", dir.join("symlink.sg")).unwrap();
+    fs::hard_link(dir.join("source.sg"), dir.join("hardlink.sg")).unwrap();
+
+    for output in ["./source.sg", "symlink.sg", "hardlink.sg"] {
+        let build = cli(&dir.0, &["build", "source.sg", "-o", output]);
+        assert_eq!(build.status.code(), Some(1), "{output}");
+        assert!(
+            stderr(&build).contains("overwrite source"),
+            "{output}: {}",
+            stderr(&build)
+        );
+        assert_eq!(fs::read_to_string(dir.join("source.sg")).unwrap(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn compiler_failure_preserves_existing_output_and_cleans_staging() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    dir.write("source.sg", "fn main() i64 { 42 }\n");
+    dir.write("program", "sentinel\n");
+    let args_log = dir.join("cc-args");
+    fs::write(&args_log, "").unwrap();
+    let fakecc = dir.join("fakecc");
+    fs::write(
+        &fakecc,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&fakecc).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&fakecc, permissions).unwrap();
+    let before_entries = entry_names(&dir.0);
+
+    let mut command = cli_command(&dir.0);
+    command
+        .args(["build", "source.sg", "-o", "program"])
+        .env("CC", &fakecc);
+    let build = command.output().unwrap();
+    assert_eq!(build.status.code(), Some(1));
+    assert!(
+        stderr(&build).contains("C compilation failed"),
+        "{}",
+        stderr(&build)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("program")).unwrap(),
+        "sentinel\n"
+    );
+    assert_eq!(entry_names(&dir.0), before_entries);
+
+    let compiler_args = fs::read_to_string(args_log).unwrap();
+    let c_file = compiler_args
+        .lines()
+        .find(|line| line.ends_with("/main.c"))
+        .expect("compiler input argument");
+    assert!(c_file.starts_with('/'), "{c_file}");
+    let output_position = compiler_args
+        .lines()
+        .position(|line| line == "-o")
+        .expect("-o argument");
+    let staged_output = compiler_args
+        .lines()
+        .nth(output_position + 1)
+        .expect("compiler output argument");
+    assert!(staged_output.starts_with('/'), "{staged_output}");
+    assert!(
+        staged_output.contains("/.sangc-v2-build-"),
+        "{staged_output}"
+    );
+}
+
+#[test]
+fn successful_build_replaces_existing_output_and_cleans_staging() {
+    let dir = TempDir::new();
+    dir.write("source.sg", "fn main() i64 { 42 }\n");
+    dir.write("program", "sentinel\n");
+    let before_entries = entry_names(&dir.0);
+
+    let build = cli(&dir.0, &["build", "source.sg", "-o", "program"]);
+    assert_success(&build);
+    assert_eq!(entry_names(&dir.0), before_entries);
+    assert_ne!(fs::read(dir.join("program")).unwrap(), b"sentinel\n");
+    let run = run_binary(&dir.join("program"));
+    assert_success(&run);
+    assert_eq!(stdout(&run), "42\n");
+}

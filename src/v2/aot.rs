@@ -189,7 +189,11 @@ impl Emitter {
     fn emit_expr(&mut self, expr: &HirExpr, out: &mut String, depth: usize) -> String {
         match &expr.kind {
             HirExprKind::Int(value) => literal(*value),
-            HirExprKind::Var(name) => format!("v_{name}"),
+            HirExprKind::Var(name) => {
+                let dst = self.fresh("sang_t");
+                line(out, depth, format!("{} {dst} = v_{name};", c_type(expr.ty)));
+                dst
+            }
             HirExprKind::Unary(op, value) => {
                 let value = self.emit_expr(value, out, depth);
                 let dst = self.fresh("sang_t");
@@ -337,12 +341,18 @@ impl Emitter {
                 line(out, depth, format!("v_{} = {value};", assign.name));
             }
             HirStmt::IndexAssign(assign) => {
+                let buffer = self.fresh("sang_t");
+                line(
+                    out,
+                    depth,
+                    format!("sang_buffer *{buffer} = v_{};", assign.name),
+                );
                 let index = self.emit_expr(&assign.index, out, depth);
                 let value = self.emit_expr(&assign.value, out, depth);
                 line(
                     out,
                     depth,
-                    format!("sang_buffer_store(v_{}, {index}, {value});", assign.name),
+                    format!("sang_buffer_store({buffer}, {index}, {value});"),
                 );
             }
             HirStmt::Eval(value) => {
@@ -350,6 +360,8 @@ impl Emitter {
             }
             HirStmt::For(loop_stmt) => {
                 let start = self.emit_expr(&loop_stmt.start, out, depth);
+                let start_value = self.fresh("sang_start");
+                line(out, depth, format!("int64_t {start_value} = {start};"));
                 let end = self.emit_expr(&loop_stmt.end, out, depth);
                 let end_value = self.fresh("sang_end");
                 line(out, depth, format!("int64_t {end_value} = {end};"));
@@ -357,7 +369,7 @@ impl Emitter {
                     out,
                     depth,
                     format!(
-                        "for (int64_t v_{} = {start}; v_{} < {end_value}; ++v_{})",
+                        "for (int64_t v_{} = {start_value}; v_{} < {end_value}; ++v_{})",
                         loop_stmt.name, loop_stmt.name, loop_stmt.name
                     ),
                 );
