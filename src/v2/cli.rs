@@ -6,6 +6,7 @@ use super::jit;
 use super::mir::{self, MirProgram};
 use super::syntax::{self, Parsed};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -176,21 +177,25 @@ fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
     Ok(0)
 }
 
+fn run_file(file: &str, args: &[String]) -> std::result::Result<i32, String> {
+    let (_, analysis) = analyze_file(file)?;
+    let value = jit::execute_with_args(&analysis.mir, args)
+        .map_err(|e| format!("{file}: {}", e.message))?;
+    if analysis.hir.writes_bytes {
+        std::io::stdout()
+            .flush()
+            .map_err(|_| "sang runtime error: stdout write failed")?;
+    } else {
+        println!("{value}");
+    }
+    Ok(0)
+}
+
 pub fn run(args: &[String]) -> std::result::Result<i32, String> {
     match args {
-        [command, file] if command == "run" => {
-            let (_, analysis) = analyze_file(file)?;
-            let value =
-                jit::execute(&analysis.mir).map_err(|e| format!("{file}: {}", e.message))?;
-            println!("{value}");
-            Ok(0)
-        }
+        [command, file] if command == "run" => run_file(file, &[]),
         [command, file, separator, program_args @ ..] if command == "run" && separator == "--" => {
-            let (_, analysis) = analyze_file(file)?;
-            let value = jit::execute_with_args(&analysis.mir, program_args)
-                .map_err(|e| format!("{file}: {}", e.message))?;
-            println!("{value}");
-            Ok(0)
+            run_file(file, program_args)
         }
         [command, file] if command == "check" => {
             let (_, analysis) = analyze_file(file)?;

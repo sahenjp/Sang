@@ -26,6 +26,7 @@ fn is_word(kind: TokenKind) -> bool {
             | TokenKind::Fn
             | TokenKind::Let
             | TokenKind::Mut
+            | TokenKind::While
             | TokenKind::For
             | TokenKind::In
             | TokenKind::If
@@ -84,6 +85,12 @@ fn collect_block_semicolons(block: &Block, insert: &mut Vec<usize>) {
                 collect_expr_semicolons(&assign.index, insert);
                 collect_expr_semicolons(&assign.value, insert);
                 insert.push(assign.value.span.end);
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                collect_expr_semicolons(condition, insert);
+                collect_block_semicolons(body, insert);
             }
             Stmt::For(loop_stmt) => {
                 collect_expr_semicolons(&loop_stmt.start, insert);
@@ -255,6 +262,7 @@ pub fn format(parsed: &Parsed) -> String {
                             | TokenKind::Fn
                             | TokenKind::Let
                             | TokenKind::Mut
+                            | TokenKind::While
                             | TokenKind::For
                             | TokenKind::In
                             | TokenKind::If

@@ -338,6 +338,8 @@ fn transfer_inst(
         MirInst::Const { .. }
         | MirInst::Unary { .. }
         | MirInst::Binary { .. }
+        | MirInst::ReadByte { .. }
+        | MirInst::WriteByte { .. }
         | MirInst::Arg { .. } => {}
     }
     Ok(())
@@ -577,6 +579,8 @@ fn definition_positions(function: &MirFunction) -> HashMap<ValueId, Position> {
                 | MirInst::BufferAlloc { dst, .. }
                 | MirInst::BufferLen { dst, .. }
                 | MirInst::BufferLoad { dst, .. }
+                | MirInst::ReadByte { dst }
+                | MirInst::WriteByte { dst, .. }
                 | MirInst::Arg { dst, .. } => Some(*dst),
                 MirInst::LocalSet { .. }
                 | MirInst::BufferStore { .. }
@@ -643,6 +647,8 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
                 MirInst::Const { .. }
                 | MirInst::LocalGet { .. }
                 | MirInst::BufferAlloc { .. }
+                | MirInst::ReadByte { .. }
+                | MirInst::WriteByte { .. }
                 | MirInst::Arg { .. } => {}
             }
         }
@@ -838,6 +844,8 @@ mod tests {
             | MirInst::BufferAlloc { dst, .. }
             | MirInst::BufferLen { dst, .. }
             | MirInst::BufferLoad { dst, .. }
+            | MirInst::ReadByte { dst }
+            | MirInst::WriteByte { dst, .. }
             | MirInst::Arg { dst, .. } => *dst == 3,
             MirInst::LocalSet { .. } | MirInst::BufferStore { .. } | MirInst::BufferFree { .. } => {
                 false

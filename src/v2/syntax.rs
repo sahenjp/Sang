@@ -44,6 +44,11 @@ pub enum Stmt {
     Assign(Assign),
     IndexAssign(IndexAssign),
     For(For),
+    While {
+        condition: Expr,
+        body: Block,
+        span: Range<usize>,
+    },
     Eval(Eval),
 }
 
@@ -53,6 +58,7 @@ impl Stmt {
             Stmt::Let(stmt) => stmt.span.clone(),
             Stmt::Assign(stmt) => stmt.span.clone(),
             Stmt::IndexAssign(stmt) => stmt.span.clone(),
+            Stmt::While { span, .. } => span.clone(),
             Stmt::For(stmt) => stmt.span.clone(),
             Stmt::Eval(stmt) => stmt.span.clone(),
         }
@@ -160,6 +166,7 @@ pub enum NodeKind {
     AssignStmt,
     IndexAssignStmt,
     ForStmt,
+    WhileStmt,
     EvalStmt,
     Literal,
     Variable,
@@ -296,6 +303,10 @@ fn missing_semicolons_in_block(block: &Block) -> usize {
             Stmt::IndexAssign(assign) => usize::from(assign.value.span.end == assign.span.end)
                 .saturating_add(missing_semicolons_in_expr(&assign.index))
                 .saturating_add(missing_semicolons_in_expr(&assign.value)),
+            Stmt::While {
+                condition, body, ..
+            } => missing_semicolons_in_expr(condition)
+                .saturating_add(missing_semicolons_in_block(body)),
             Stmt::For(loop_stmt) => missing_semicolons_in_expr(&loop_stmt.start)
                 .saturating_add(missing_semicolons_in_expr(&loop_stmt.end))
                 .saturating_add(missing_semicolons_in_block(&loop_stmt.body)),
@@ -732,6 +743,23 @@ impl<'a> Parser<'a> {
             }
             if self.at(TokenKind::Mut) {
                 statements.push(Stmt::Let(self.let_stmt(true)?));
+                continue;
+            }
+            if self.at(TokenKind::While) {
+                self.start(NodeKind::WhileStmt);
+                let start = self.expect(TokenKind::While, "while")?.span.start;
+                let condition = self.expr(0)?;
+                self.depth += 1;
+                let body = self.block()?;
+                self.depth -= 1;
+                self.eat_trivia();
+                self.eat(TokenKind::Semicolon);
+                self.complete();
+                statements.push(Stmt::While {
+                    condition,
+                    body,
+                    span: start..self.last_significant_end,
+                });
                 continue;
             }
             if self.at(TokenKind::For) {

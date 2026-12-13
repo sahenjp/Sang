@@ -30,6 +30,8 @@ impl fmt::Display for Type {
 
 #[derive(Clone, Debug)]
 pub struct HirProgram {
+    /// Explicit byte output replaces the implicit printed main result, even for empty streams.
+    pub writes_bytes: bool,
     pub functions: Vec<HirFunction>,
 }
 
@@ -54,6 +56,7 @@ pub enum HirStmt {
     Assign(HirAssign),
     IndexAssign(HirIndexAssign),
     For(HirFor),
+    While(HirExpr, HirBlock),
     Eval(HirExpr),
 }
 
@@ -111,9 +114,11 @@ pub enum HirExprKind {
     Len(Box<HirExpr>),
     Buffer(Box<HirExpr>, Box<HirExpr>),
     Arg(Box<HirExpr>),
+    ReadByte,
+    WriteByte(Box<HirExpr>),
 }
 
-const BUILTINS: [&str; 3] = ["buffer", "len", "arg"];
+const BUILTINS: [&str; 5] = ["buffer", "len", "arg", "read_byte", "write_byte"];
 
 struct Signature {
     params: Vec<Type>,
@@ -134,6 +139,7 @@ struct Binding {
 }
 
 struct Lowering<'a> {
+    writes_bytes: std::cell::Cell<bool>,
     signatures: &'a HashMap<String, Signature>,
 }
 
@@ -188,6 +194,7 @@ impl Lowering<'_> {
             let mut let_index = 0usize;
             let mut assign_index = 0usize;
             let mut set_index = 0usize;
+            let mut while_index = 0usize;
             let mut for_index = 0usize;
             let mut eval_index = 0usize;
             for statement in &block.statements {
@@ -206,6 +213,19 @@ impl Lowering<'_> {
                         let id = child_path(base, &format!("set{set_index}"));
                         set_index += 1;
                         self.lower_index_assign(assign, scopes, id)?
+                    }
+                    super::syntax::Stmt::While {
+                        condition, body, ..
+                    } => {
+                        let id = child_path(base, &format!("while{while_index}"));
+                        while_index += 1;
+                        let condition =
+                            self.lower_expr(condition, scopes, format!("{id}.condition"), false)?;
+                        if condition.ty != Type::Bool {
+                            return Err(Error::at("while condition expects bool", condition.span));
+                        }
+                        let (body, _) = self.lower_block(body, scopes, &format!("{id}.body"))?;
+                        HirStmt::While(condition, body)
                     }
                     super::syntax::Stmt::For(loop_stmt) => {
                         let id = child_path(base, &format!("for{for_index}"));
@@ -596,10 +616,19 @@ impl Lowering<'_> {
                 }
                 Ok((Type::I64, HirExprKind::Len(Box::new(value))))
             }
-            "arg" => {
+            "read_byte" => {
+                if !args.is_empty() {
+                    return Err(Error::at(
+                        format!("read_byte expects 0 arguments, got {}", args.len()),
+                        span,
+                    ));
+                }
+                Ok((Type::I64, HirExprKind::ReadByte))
+            }
+            "arg" | "write_byte" => {
                 if args.len() != 1 {
                     return Err(Error::at(
-                        format!("arg expects 1 argument, got {}", args.len()),
+                        format!("{name} expects 1 argument, got {}", args.len()),
                         span,
                     ));
                 }
@@ -607,11 +636,21 @@ impl Lowering<'_> {
                 let value = lowered.into_iter().next().expect("length checked above");
                 if value.ty != Type::I64 {
                     return Err(Error::at(
-                        format!("arg index expects i64, got {}", value.ty),
+                        format!(
+                            "{} expects i64, got {}",
+                            if name == "arg" { "arg index" } else { name },
+                            value.ty
+                        ),
                         value.span.clone(),
                     ));
                 }
-                Ok((Type::I64, HirExprKind::Arg(Box::new(value))))
+                let kind = if name == "write_byte" {
+                    self.writes_bytes.set(true);
+                    HirExprKind::WriteByte(Box::new(value))
+                } else {
+                    HirExprKind::Arg(Box::new(value))
+                };
+                Ok((Type::I64, kind))
             }
             _ => {
                 let signature = self
@@ -680,9 +719,13 @@ pub fn lower(program: &Program) -> Result<HirProgram> {
             },
         );
     }
+    let lowering = Lowering {
+        signatures: &signatures,
+        writes_bytes: std::cell::Cell::new(false),
+    };
     let mut functions = Vec::new();
     for function in &program.functions {
-        functions.push(lower_function(function, &signatures)?);
+        functions.push(lower_function(function, &lowering)?);
     }
     if let Some(main) = functions.iter().find(|f| f.name == "main") {
         if !main.params.is_empty() {
@@ -694,14 +737,13 @@ pub fn lower(program: &Program) -> Result<HirProgram> {
     } else {
         return Err(Error::new("missing fn main"));
     }
-    Ok(HirProgram { functions })
+    Ok(HirProgram {
+        functions,
+        writes_bytes: lowering.writes_bytes.get(),
+    })
 }
 
-fn lower_function(
-    function: &Function,
-    signatures: &HashMap<String, Signature>,
-) -> Result<HirFunction> {
-    let lowering = Lowering { signatures };
+fn lower_function(function: &Function, lowering: &Lowering<'_>) -> Result<HirFunction> {
     let mut scopes = vec![HashMap::new()];
     let mut params = Vec::new();
     for param in &function.params {

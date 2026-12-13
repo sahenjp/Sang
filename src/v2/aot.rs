@@ -25,6 +25,18 @@ static void sang_simple_error(const char *message) {
     exit(1);
 }
 
+static inline int64_t sang_read_byte(void) {
+    int byte = getchar();
+    if (byte == EOF && ferror(stdin)) sang_simple_error("stdin read failed");
+    return byte == EOF ? -1 : byte;
+}
+
+static inline int64_t sang_write_byte(int64_t value) {
+    int byte = (uint8_t)value;
+    if (putchar(byte) == EOF) sang_simple_error("stdout write failed");
+    return byte;
+}
+
 static void sang_runtime_error(int64_t code) {
     if (code == 1) {
         sang_simple_error("division by zero");
@@ -286,6 +298,21 @@ impl Emitter {
                 );
                 dst
             }
+            HirExprKind::ReadByte => {
+                let dst = self.fresh("sang_t");
+                line(out, depth, format!("int64_t {dst} = sang_read_byte();"));
+                dst
+            }
+            HirExprKind::WriteByte(value) => {
+                let value = self.emit_expr(value, out, depth);
+                let dst = self.fresh("sang_t");
+                line(
+                    out,
+                    depth,
+                    format!("int64_t {dst} = sang_write_byte({value});"),
+                );
+                dst
+            }
             HirExprKind::Arg(index) => {
                 let index = self.emit_expr(index, out, depth);
                 let dst = self.fresh("sang_t");
@@ -358,6 +385,13 @@ impl Emitter {
             HirStmt::Eval(value) => {
                 self.emit_expr(value, out, depth);
             }
+            HirStmt::While(condition, body) => {
+                line(out, depth, "for (;;) {");
+                let condition = self.emit_expr(condition, out, depth + 1);
+                line(out, depth + 1, format!("if (!{condition}) break;"));
+                self.emit_block(body, out, depth + 1, None);
+                line(out, depth, "}");
+            }
             HirStmt::For(loop_stmt) => {
                 let start = self.emit_expr(&loop_stmt.start, out, depth);
                 let start_value = self.fresh("sang_start");
@@ -381,10 +415,11 @@ impl Emitter {
 
 fn expr_cost(expr: &HirExpr) -> usize {
     1 + match &expr.kind {
-        HirExprKind::Int(_) | HirExprKind::Var(_) => 0,
-        HirExprKind::Unary(_, value) | HirExprKind::Len(value) | HirExprKind::Arg(value) => {
-            expr_cost(value)
-        }
+        HirExprKind::ReadByte | HirExprKind::Int(_) | HirExprKind::Var(_) => 0,
+        HirExprKind::Unary(_, value)
+        | HirExprKind::Len(value)
+        | HirExprKind::Arg(value)
+        | HirExprKind::WriteByte(value) => expr_cost(value),
         HirExprKind::Binary(_, left, right)
         | HirExprKind::Index(left, right)
         | HirExprKind::Buffer(left, right) => expr_cost(left) + expr_cost(right),
@@ -408,6 +443,7 @@ fn block_cost(block: &HirBlock) -> usize {
                     + expr_cost(&loop_stmt.end)
                     + block_cost(&loop_stmt.body)
             }
+            HirStmt::While(condition, body) => expr_cost(condition) + block_cost(body),
             HirStmt::Eval(value) => expr_cost(value),
         })
         .sum::<usize>()
@@ -416,10 +452,11 @@ fn block_cost(block: &HirBlock) -> usize {
 
 fn max_call_args(expr: &HirExpr) -> usize {
     let nested = match &expr.kind {
-        HirExprKind::Int(_) | HirExprKind::Var(_) => 0,
-        HirExprKind::Unary(_, value) | HirExprKind::Len(value) | HirExprKind::Arg(value) => {
-            max_call_args(value)
-        }
+        HirExprKind::ReadByte | HirExprKind::Int(_) | HirExprKind::Var(_) => 0,
+        HirExprKind::Unary(_, value)
+        | HirExprKind::Len(value)
+        | HirExprKind::Arg(value)
+        | HirExprKind::WriteByte(value) => max_call_args(value),
         HirExprKind::Binary(_, left, right)
         | HirExprKind::Index(left, right)
         | HirExprKind::Buffer(left, right) => max_call_args(left).max(max_call_args(right)),
@@ -449,6 +486,9 @@ fn block_max_call_args(block: &HirBlock) -> usize {
             HirStmt::For(loop_stmt) => max_call_args(&loop_stmt.start)
                 .max(max_call_args(&loop_stmt.end))
                 .max(block_max_call_args(&loop_stmt.body)),
+            HirStmt::While(condition, body) => {
+                max_call_args(condition).max(block_max_call_args(body))
+            }
             HirStmt::Eval(value) => max_call_args(value),
         })
         .max()
@@ -510,11 +550,19 @@ pub fn generate_c(program: &HirProgram) -> String {
     sang_argc = argc;
     sang_argv = argv;
     int64_t result = sang_fn_main(SANG_CALL_STACK_BUDGET_BYTES);
-    printf("%" PRId64 "\n", result);
-    return 0;
-}
 "#,
     );
+    if program.writes_bytes {
+        out.push_str(
+            "    if (fflush(stdout) == EOF) sang_simple_error(\"stdout write failed\");\n",
+        );
+    } else {
+        out.push_str(
+            r#"    printf("%" PRId64 "\n", result);
+"#,
+        );
+    }
+    out.push_str("    return 0;\n}\n");
     let _ = CALL_STACK_BUDGET_BYTES;
     out
 }

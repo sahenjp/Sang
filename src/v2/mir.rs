@@ -86,6 +86,13 @@ pub enum MirInst {
     BufferFree {
         buffer: ValueId,
     },
+    ReadByte {
+        dst: ValueId,
+    },
+    WriteByte {
+        dst: ValueId,
+        byte: ValueId,
+    },
     Arg {
         dst: ValueId,
         index: ValueId,
@@ -350,6 +357,38 @@ impl Builder {
                 Ok(end)
             }
             HirStmt::IndexAssign(assign) => self.lower_index_assign(assign, current, env),
+            HirStmt::While(condition, body) => {
+                let header = self.block();
+                let body_block = self.block();
+                let exit = self.block();
+                self.terminate(
+                    current,
+                    Terminator::Jump {
+                        target: header,
+                        args: vec![],
+                    },
+                )?;
+                let (condition, end) = self.lower_expr(condition, header, env)?;
+                self.terminate(
+                    end,
+                    Terminator::Branch {
+                        condition,
+                        then_target: body_block,
+                        then_args: vec![],
+                        else_target: exit,
+                        else_args: vec![],
+                    },
+                )?;
+                let (_, end) = self.lower_block(body, body_block, env)?;
+                self.terminate(
+                    end,
+                    Terminator::Jump {
+                        target: header,
+                        args: vec![],
+                    },
+                )?;
+                Ok(exit)
+            }
             HirStmt::For(loop_stmt) => self.lower_for(loop_stmt, current, env),
             HirStmt::Eval(value) => {
                 let (_, end) = self.lower_expr(value, current, env)?;
@@ -556,6 +595,17 @@ impl Builder {
                 self.inst(end, MirInst::BufferAlloc { dst, len, fill });
                 Ok((dst, end))
             }
+            HirExprKind::ReadByte => {
+                let dst = self.value(Type::I64);
+                self.inst(current, MirInst::ReadByte { dst });
+                Ok((dst, current))
+            }
+            HirExprKind::WriteByte(byte) => {
+                let (byte, end) = self.lower_expr(byte, current, env)?;
+                let dst = self.value(Type::I64);
+                self.inst(end, MirInst::WriteByte { dst, byte });
+                Ok((dst, end))
+            }
             HirExprKind::Arg(index) => {
                 let (index, end) = self.lower_expr(index, current, env)?;
                 let dst = self.value(Type::I64);
@@ -686,6 +736,8 @@ fn validate(program: &MirProgram) -> Result<()> {
                     | MirInst::BufferAlloc { dst, .. }
                     | MirInst::BufferLen { dst, .. }
                     | MirInst::BufferLoad { dst, .. }
+                    | MirInst::ReadByte { dst }
+                    | MirInst::WriteByte { dst, .. }
                     | MirInst::Arg { dst, .. } => Some(*dst),
                     MirInst::LocalSet { .. }
                     | MirInst::BufferStore { .. }
@@ -810,6 +862,17 @@ fn validate(program: &MirProgram) -> Result<()> {
                             return Err(Error::new("internal MIR free type mismatch"));
                         }
                         check_use(*buffer)?;
+                    }
+                    MirInst::ReadByte { dst } => {
+                        if value_type(*dst)? != Type::I64 {
+                            return Err(Error::new("internal MIR read_byte type mismatch"));
+                        }
+                    }
+                    MirInst::WriteByte { dst, byte } => {
+                        if value_type(*dst)? != Type::I64 || value_type(*byte)? != Type::I64 {
+                            return Err(Error::new("internal MIR write_byte type mismatch"));
+                        }
+                        check_use(*byte)?;
                     }
                     MirInst::Arg { dst, index } => {
                         if value_type(*dst)? != Type::I64 || value_type(*index)? != Type::I64 {

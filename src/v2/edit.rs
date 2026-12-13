@@ -35,6 +35,8 @@ fn kind(expr: &HirExpr) -> &'static str {
         HirExprKind::Len(_) => "len",
         HirExprKind::Buffer(_, _) => "buffer",
         HirExprKind::Arg(_) => "arg",
+        HirExprKind::ReadByte => "read_byte",
+        HirExprKind::WriteByte(_) => "write_byte",
     }
 }
 
@@ -46,6 +48,10 @@ fn collect_block(function: &str, block: &HirBlock, source: &str, out: &mut Vec<E
             HirStmt::IndexAssign(assign) => {
                 collect_expr(function, &assign.index, source, out);
                 collect_expr(function, &assign.value, source, out);
+            }
+            HirStmt::While(condition, body) => {
+                collect_expr(function, condition, source, out);
+                collect_block(function, body, source, out);
             }
             HirStmt::For(loop_stmt) => {
                 collect_expr(function, &loop_stmt.start, source, out);
@@ -95,14 +101,14 @@ fn collect_expr(function: &str, expr: &HirExpr, source: &str, out: &mut Vec<Expr
             collect_expr(function, base, source, out);
             collect_expr(function, index, source, out);
         }
-        HirExprKind::Len(value) | HirExprKind::Arg(value) => {
+        HirExprKind::Len(value) | HirExprKind::Arg(value) | HirExprKind::WriteByte(value) => {
             collect_expr(function, value, source, out)
         }
         HirExprKind::Buffer(len, fill) => {
             collect_expr(function, len, source, out);
             collect_expr(function, fill, source, out);
         }
-        HirExprKind::Int(_) | HirExprKind::Var(_) => {}
+        HirExprKind::ReadByte | HirExprKind::Int(_) | HirExprKind::Var(_) => {}
     }
 }
 
@@ -162,6 +168,10 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
                     find_in_expr(&assign.index, local, OperandContext::None)
                         .or_else(|| find_in_expr(&assign.value, local, OperandContext::None))
                 }
+                HirStmt::While(condition, body) => {
+                    find_in_expr(condition, local, OperandContext::None)
+                        .or_else(|| block_expr(body, local))
+                }
                 HirStmt::For(loop_stmt) => {
                     find_in_expr(&loop_stmt.start, local, OperandContext::None)
                         .or_else(|| find_in_expr(&loop_stmt.end, local, OperandContext::None))
@@ -203,12 +213,12 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
             }
             HirExprKind::Index(base, index) => find_in_expr(base, local, OperandContext::None)
                 .or_else(|| find_in_expr(index, local, OperandContext::None)),
-            HirExprKind::Len(value) | HirExprKind::Arg(value) => {
+            HirExprKind::Len(value) | HirExprKind::Arg(value) | HirExprKind::WriteByte(value) => {
                 find_in_expr(value, local, OperandContext::None)
             }
             HirExprKind::Buffer(len, fill) => find_in_expr(len, local, OperandContext::None)
                 .or_else(|| find_in_expr(fill, local, OperandContext::None)),
-            HirExprKind::Int(_) | HirExprKind::Var(_) => None,
+            HirExprKind::ReadByte | HirExprKind::Int(_) | HirExprKind::Var(_) => None,
         }
     }
 

@@ -12,6 +12,7 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::{self, Read, Write};
 
 const RUNTIME_ERROR_SYMBOL: &str = "$sangc_runtime_error";
 const BUFFER_ALLOC_SYMBOL: &str = "$sangc_buffer_alloc";
@@ -19,6 +20,8 @@ const BUFFER_LEN_SYMBOL: &str = "$sangc_buffer_len";
 const BUFFER_LOAD_SYMBOL: &str = "$sangc_buffer_load";
 const BUFFER_STORE_SYMBOL: &str = "$sangc_buffer_store";
 const BUFFER_FREE_SYMBOL: &str = "$sangc_buffer_free";
+const READ_BYTE_SYMBOL: &str = "$sangc_read_byte";
+const WRITE_BYTE_SYMBOL: &str = "$sangc_write_byte";
 const ARG_SYMBOL: &str = "$sangc_arg";
 const RUNTIME_ERROR_CALL_DEPTH: i64 = 3;
 const CALL_STACK_BUDGET_BYTES: i64 = 2 * 1024 * 1024;
@@ -145,6 +148,24 @@ fn parse_integer_argument(text: &str) -> Option<i64> {
         return None;
     }
     text.parse::<i64>().ok()
+}
+
+extern "C" fn sangc_read_byte() -> i64 {
+    let mut byte = [0];
+    match io::stdin().lock().read_exact(&mut byte) {
+        Ok(()) => i64::from(byte[0]),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => -1,
+        Err(_) => runtime_exit("stdin read failed"),
+    }
+}
+
+extern "C" fn sangc_write_byte(value: i64) -> i64 {
+    let byte = value as u8;
+    io::stdout()
+        .lock()
+        .write_all(&[byte])
+        .unwrap_or_else(|_| runtime_exit("stdout write failed"));
+    i64::from(byte)
 }
 
 extern "C" fn sangc_arg(index: i64) -> i64 {
@@ -458,6 +479,19 @@ fn compile_function(
                         let callee = runtime_ref(module, &mut builder, ids, BUFFER_FREE_SYMBOL)?;
                         builder.ins().call(callee, &[buffer]);
                     }
+                    MirInst::ReadByte { dst } => {
+                        let callee = runtime_ref(module, &mut builder, ids, READ_BYTE_SYMBOL)?;
+                        let call = builder.ins().call(callee, &[]);
+                        values.insert(*dst, builder.inst_results(call)[0]);
+                    }
+                    MirInst::WriteByte { dst, byte } => {
+                        let byte = *values
+                            .get(byte)
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let callee = runtime_ref(module, &mut builder, ids, WRITE_BYTE_SYMBOL)?;
+                        let call = builder.ins().call(callee, &[byte]);
+                        values.insert(*dst, builder.inst_results(call)[0]);
+                    }
                     MirInst::Arg { dst, index } => {
                         let index = values
                             .get(index)
@@ -578,6 +612,8 @@ fn declare_runtime(module: &mut JITModule, ids: &mut HashMap<String, FuncId>) ->
     declare(BUFFER_LOAD_SYMBOL, 2, true)?;
     declare(BUFFER_STORE_SYMBOL, 3, false)?;
     declare(BUFFER_FREE_SYMBOL, 1, false)?;
+    declare(READ_BYTE_SYMBOL, 0, true)?;
+    declare(WRITE_BYTE_SYMBOL, 1, true)?;
     declare(ARG_SYMBOL, 1, true)?;
     Ok(())
 }
@@ -602,6 +638,8 @@ fn compile(program: &MirProgram) -> Result<(JITModule, FuncId)> {
     jit_builder.symbol(BUFFER_LOAD_SYMBOL, sangc_buffer_load as *const u8);
     jit_builder.symbol(BUFFER_STORE_SYMBOL, sangc_buffer_store as *const u8);
     jit_builder.symbol(BUFFER_FREE_SYMBOL, sangc_buffer_free as *const u8);
+    jit_builder.symbol(READ_BYTE_SYMBOL, sangc_read_byte as *const u8);
+    jit_builder.symbol(WRITE_BYTE_SYMBOL, sangc_write_byte as *const u8);
     jit_builder.symbol(ARG_SYMBOL, sangc_arg as *const u8);
     let mut module = JITModule::new(jit_builder);
 
