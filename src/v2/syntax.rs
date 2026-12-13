@@ -188,6 +188,12 @@ pub fn parse(source: &str) -> Result<Parsed> {
     if functions.is_empty() {
         return Err(Error::new("expected at least one function"));
     }
+    let separator_adjusted_tokens = functions.iter().fold(meaningful_tokens, |count, function| {
+        count.saturating_add(missing_semicolons_in_block(&function.body))
+    });
+    if separator_adjusted_tokens > 1024 {
+        return Err(Error::new("input exceeds 1024 token limit"));
+    }
     if parser.pos != tokens.len() {
         let span = tokens
             .get(parser.pos)
@@ -208,6 +214,32 @@ pub fn parse(source: &str) -> Result<Parsed> {
         program: Program { functions },
         cst,
     })
+}
+
+fn missing_semicolons_in_block(block: &Block) -> usize {
+    block
+        .lets
+        .iter()
+        .map(|binding| {
+            usize::from(binding.value.span.end == binding.span.end)
+                .saturating_add(missing_semicolons_in_expr(&binding.value))
+        })
+        .sum::<usize>()
+        .saturating_add(missing_semicolons_in_expr(&block.tail))
+}
+
+fn missing_semicolons_in_expr(expr: &Expr) -> usize {
+    match &expr.kind {
+        ExprKind::Unary(_, value) => missing_semicolons_in_expr(value),
+        ExprKind::Binary(_, left, right) => {
+            missing_semicolons_in_expr(left).saturating_add(missing_semicolons_in_expr(right))
+        }
+        ExprKind::Call(_, args) => args.iter().map(missing_semicolons_in_expr).sum(),
+        ExprKind::If(condition, then_block, else_block) => missing_semicolons_in_expr(condition)
+            .saturating_add(missing_semicolons_in_block(then_block))
+            .saturating_add(missing_semicolons_in_block(else_block)),
+        ExprKind::Int(_) | ExprKind::Var(_) => 0,
+    }
 }
 
 fn build_cst<'a>(

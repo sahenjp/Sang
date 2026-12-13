@@ -1,5 +1,5 @@
 use super::syntax::{Block, Expr, ExprKind, Parsed};
-use super::token::TokenKind;
+use super::token::{Token, TokenKind};
 
 fn newline(out: &mut String) {
     while out.ends_with(' ') {
@@ -49,44 +49,47 @@ fn is_operator(kind: TokenKind) -> bool {
     )
 }
 
-fn collect_block_semicolons(
-    block: &Block,
-    source: &str,
-    keep: &mut Vec<usize>,
-    insert: &mut Vec<usize>,
-) {
-    for binding in &block.lets {
-        collect_expr_semicolons(&binding.value, source, keep, insert);
-        if binding.span.end > 0 && source.as_bytes().get(binding.span.end - 1) == Some(&b';') {
-            keep.push(binding.span.end - 1);
-        } else {
-            insert.push(binding.span.end);
+fn trailing_comment_follows(tokens: &[Token], index: usize) -> bool {
+    let mut index = index + 1;
+    loop {
+        let Some(token) = tokens.get(index) else {
+            return false;
+        };
+        match token.kind {
+            TokenKind::Semicolon => index += 1,
+            TokenKind::Whitespace if !token.text.contains('\n') && !token.text.contains('\r') => {
+                index += 1;
+            }
+            TokenKind::Comment => return true,
+            _ => return false,
         }
     }
-    collect_expr_semicolons(&block.tail, source, keep, insert);
 }
 
-fn collect_expr_semicolons(
-    expr: &Expr,
-    source: &str,
-    keep: &mut Vec<usize>,
-    insert: &mut Vec<usize>,
-) {
+fn collect_block_semicolons(block: &Block, insert: &mut Vec<usize>) {
+    for binding in &block.lets {
+        collect_expr_semicolons(&binding.value, insert);
+        insert.push(binding.value.span.end);
+    }
+    collect_expr_semicolons(&block.tail, insert);
+}
+
+fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
     match &expr.kind {
-        ExprKind::Unary(_, value) => collect_expr_semicolons(value, source, keep, insert),
+        ExprKind::Unary(_, value) => collect_expr_semicolons(value, insert),
         ExprKind::Binary(_, left, right) => {
-            collect_expr_semicolons(left, source, keep, insert);
-            collect_expr_semicolons(right, source, keep, insert);
+            collect_expr_semicolons(left, insert);
+            collect_expr_semicolons(right, insert);
         }
         ExprKind::Call(_, args) => {
             for arg in args {
-                collect_expr_semicolons(arg, source, keep, insert);
+                collect_expr_semicolons(arg, insert);
             }
         }
         ExprKind::If(condition, then_block, else_block) => {
-            collect_expr_semicolons(condition, source, keep, insert);
-            collect_block_semicolons(then_block, source, keep, insert);
-            collect_block_semicolons(else_block, source, keep, insert);
+            collect_expr_semicolons(condition, insert);
+            collect_block_semicolons(then_block, insert);
+            collect_block_semicolons(else_block, insert);
         }
         ExprKind::Int(_) | ExprKind::Var(_) => {}
     }
@@ -98,16 +101,9 @@ fn collect_expr_semicolons(
 /// tail expressions never do.
 pub fn format(parsed: &Parsed) -> String {
     let cst = &parsed.cst;
-    let source = cst.source_text();
-    let mut kept_semicolons = Vec::new();
     let mut inserted_semicolons = Vec::new();
     for function in &parsed.program.functions {
-        collect_block_semicolons(
-            &function.body,
-            &source,
-            &mut kept_semicolons,
-            &mut inserted_semicolons,
-        );
+        collect_block_semicolons(&function.body, &mut inserted_semicolons);
     }
     let mut out = String::new();
     let mut depth = 0usize;
@@ -156,15 +152,7 @@ pub fn format(parsed: &Parsed) -> String {
                     out.push(' ');
                 }
             }
-            TokenKind::Semicolon => {
-                if kept_semicolons.contains(&token.span.start) {
-                    while out.ends_with(' ') {
-                        out.pop();
-                    }
-                    out.push(';');
-                    newline(&mut out);
-                }
-            }
+            TokenKind::Semicolon => {}
             TokenKind::Comma => {
                 while out.ends_with(' ') {
                     out.pop();
@@ -240,7 +228,9 @@ pub fn format(parsed: &Parsed) -> String {
                 out.pop();
             }
             out.push(';');
-            newline(&mut out);
+            if !trailing_comment_follows(tokens, index) {
+                newline(&mut out);
+            }
         }
         if token.kind != TokenKind::Comment {
             // A closing brace followed by a token that cannot continue an

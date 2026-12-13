@@ -141,9 +141,7 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
             return Some(TargetExpr { expr, context });
         }
         match &expr.kind {
-            HirExprKind::Unary(_, value) => {
-                find_in_expr(value, local, OperandContext::Unary)
-            }
+            HirExprKind::Unary(_, value) => find_in_expr(value, local, OperandContext::Unary),
             HirExprKind::Binary(op, left, right) => {
                 find_in_expr(left, local, OperandContext::BinaryLeft(*op))
                     .or_else(|| find_in_expr(right, local, OperandContext::BinaryRight(*op)))
