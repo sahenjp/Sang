@@ -1,5 +1,5 @@
 use super::error::{Error, Result};
-use super::hir::{HirBlock, HirExpr, HirExprKind, HirProgram, Type};
+use super::hir::{HirBlock, HirExpr, HirExprKind, HirProgram, HirStmt, Type};
 use super::syntax::{parse_expression, BinOp, Cst, Expr, ExprKind};
 use super::token::{lex, TokenKind};
 
@@ -31,17 +31,36 @@ fn kind(expr: &HirExpr) -> &'static str {
         HirExprKind::Binary(_, _, _) => "binary",
         HirExprKind::Call(_, _) => "call",
         HirExprKind::If(_, _, _) => "if",
+        HirExprKind::Index(_, _) => "index",
+        HirExprKind::Len(_) => "len",
+        HirExprKind::Buffer(_, _) => "buffer",
+        HirExprKind::Arg(_) => "arg",
     }
 }
 
-fn collect_block<'a>(function: &str, block: &'a HirBlock, source: &str, out: &mut Vec<ExprInfo>) {
-    for binding in &block.lets {
-        collect_expr(function, &binding.value, source, out);
+fn collect_block(function: &str, block: &HirBlock, source: &str, out: &mut Vec<ExprInfo>) {
+    for statement in &block.statements {
+        match statement {
+            HirStmt::Let(binding) => collect_expr(function, &binding.value, source, out),
+            HirStmt::Assign(assign) => collect_expr(function, &assign.value, source, out),
+            HirStmt::IndexAssign(assign) => {
+                collect_expr(function, &assign.index, source, out);
+                collect_expr(function, &assign.value, source, out);
+            }
+            HirStmt::For(loop_stmt) => {
+                collect_expr(function, &loop_stmt.start, source, out);
+                collect_expr(function, &loop_stmt.end, source, out);
+                collect_block(function, &loop_stmt.body, source, out);
+            }
+            HirStmt::Eval(value) => collect_expr(function, value, source, out),
+        }
     }
-    collect_expr(function, &block.tail, source, out);
+    if let Some(tail) = &block.tail {
+        collect_expr(function, tail, source, out);
+    }
 }
 
-fn collect_expr<'a>(function: &str, expr: &'a HirExpr, source: &str, out: &mut Vec<ExprInfo>) {
+fn collect_expr(function: &str, expr: &HirExpr, source: &str, out: &mut Vec<ExprInfo>) {
     let text = source
         .get(expr.span.clone())
         .unwrap_or("")
@@ -71,6 +90,17 @@ fn collect_expr<'a>(function: &str, expr: &'a HirExpr, source: &str, out: &mut V
             collect_expr(function, condition, source, out);
             collect_block(function, then_block, source, out);
             collect_block(function, else_block, source, out);
+        }
+        HirExprKind::Index(base, index) => {
+            collect_expr(function, base, source, out);
+            collect_expr(function, index, source, out);
+        }
+        HirExprKind::Len(value) | HirExprKind::Arg(value) => {
+            collect_expr(function, value, source, out)
+        }
+        HirExprKind::Buffer(len, fill) => {
+            collect_expr(function, len, source, out);
+            collect_expr(function, fill, source, out);
         }
         HirExprKind::Int(_) | HirExprKind::Var(_) => {}
     }
@@ -124,12 +154,29 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
         .ok_or_else(|| Error::new(format!("unknown function in id: {function_name}")))?;
 
     fn block_expr<'a>(block: &'a HirBlock, local: &str) -> Option<TargetExpr<'a>> {
-        for binding in &block.lets {
-            if let Some(expr) = find_in_expr(&binding.value, local, OperandContext::None) {
-                return Some(expr);
+        for statement in &block.statements {
+            let found = match statement {
+                HirStmt::Let(binding) => find_in_expr(&binding.value, local, OperandContext::None),
+                HirStmt::Assign(assign) => find_in_expr(&assign.value, local, OperandContext::None),
+                HirStmt::IndexAssign(assign) => {
+                    find_in_expr(&assign.index, local, OperandContext::None)
+                        .or_else(|| find_in_expr(&assign.value, local, OperandContext::None))
+                }
+                HirStmt::For(loop_stmt) => {
+                    find_in_expr(&loop_stmt.start, local, OperandContext::None)
+                        .or_else(|| find_in_expr(&loop_stmt.end, local, OperandContext::None))
+                        .or_else(|| block_expr(&loop_stmt.body, local))
+                }
+                HirStmt::Eval(value) => find_in_expr(value, local, OperandContext::None),
+            };
+            if found.is_some() {
+                return found;
             }
         }
-        find_in_expr(&block.tail, local, OperandContext::None)
+        block
+            .tail
+            .as_ref()
+            .and_then(|tail| find_in_expr(tail, local, OperandContext::None))
     }
 
     fn find_in_expr<'a>(
@@ -154,6 +201,13 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
                     .or_else(|| block_expr(then_block, local))
                     .or_else(|| block_expr(else_block, local))
             }
+            HirExprKind::Index(base, index) => find_in_expr(base, local, OperandContext::None)
+                .or_else(|| find_in_expr(index, local, OperandContext::None)),
+            HirExprKind::Len(value) | HirExprKind::Arg(value) => {
+                find_in_expr(value, local, OperandContext::None)
+            }
+            HirExprKind::Buffer(len, fill) => find_in_expr(len, local, OperandContext::None)
+                .or_else(|| find_in_expr(fill, local, OperandContext::None)),
             HirExprKind::Int(_) | HirExprKind::Var(_) => None,
         }
     }
@@ -254,8 +308,8 @@ pub fn patch_preview(
     if replacement_needs_parentheses(&replacement_expr, replacement, target.context) {
         insertion = format!("({insertion})");
     } else {
-        let before = source[..target.expr.span.start].as_bytes().last().copied();
-        let after = source[target.expr.span.end..].as_bytes().first().copied();
+        let before = source.as_bytes()[..target.expr.span.start].last().copied();
+        let after = source.as_bytes()[target.expr.span.end..].first().copied();
         if word_merge(before, insertion.as_bytes().first().copied()) {
             insertion.insert(0, ' ');
         }

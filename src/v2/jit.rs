@@ -9,13 +9,25 @@ use cranelift_codegen::{ir, settings};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 const RUNTIME_ERROR_SYMBOL: &str = "$sangc_runtime_error";
+const BUFFER_ALLOC_SYMBOL: &str = "$sangc_buffer_alloc";
+const BUFFER_LEN_SYMBOL: &str = "$sangc_buffer_len";
+const BUFFER_LOAD_SYMBOL: &str = "$sangc_buffer_load";
+const BUFFER_STORE_SYMBOL: &str = "$sangc_buffer_store";
+const BUFFER_FREE_SYMBOL: &str = "$sangc_buffer_free";
+const ARG_SYMBOL: &str = "$sangc_arg";
 const RUNTIME_ERROR_CALL_DEPTH: i64 = 3;
 const CALL_STACK_BUDGET_BYTES: i64 = 2 * 1024 * 1024;
 const FRAME_BASE_BYTES: i64 = 256;
 const FRAME_BYTES_PER_SLOT: i64 = 8;
+
+thread_local! {
+    static JIT_ARGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
 
 extern "C" fn sangc_runtime_error(code: i64) {
     match code {
@@ -27,17 +39,141 @@ extern "C" fn sangc_runtime_error(code: i64) {
     std::process::exit(1);
 }
 
+fn runtime_exit(message: &str) -> ! {
+    eprintln!("sang runtime error: {message}");
+    std::process::exit(1)
+}
+
+fn buffer_layout(len: i64) -> std::result::Result<Layout, &'static str> {
+    if len < 0 {
+        return Err("invalid buffer size");
+    }
+    let len = usize::try_from(len).map_err(|_| "invalid buffer size")?;
+    let slots = len.checked_add(1).ok_or("invalid buffer size")?;
+    let size = slots
+        .checked_mul(std::mem::size_of::<i64>())
+        .ok_or("invalid buffer size")?;
+    Layout::from_size_align(size, std::mem::align_of::<i64>()).map_err(|_| "invalid buffer size")
+}
+
+unsafe fn buffer_data(buffer: *mut i64) -> *mut i64 {
+    // SAFETY: The allocation layout reserves one i64 length header followed by
+    // the element payload, so adding one element size lands in the payload.
+    unsafe { buffer.add(1) }
+}
+
+extern "C" fn sangc_buffer_alloc(len: i64, fill: i64) -> i64 {
+    let layout = buffer_layout(len).unwrap_or_else(|message| runtime_exit(message));
+    // SAFETY: `layout` is nonzero-sized and valid. Null is checked before the
+    // pointer is written, used, or returned.
+    let raw = unsafe { alloc_zeroed(layout) } as *mut i64;
+    if raw.is_null() {
+        runtime_exit("buffer allocation failed");
+    }
+    // SAFETY: `raw` points to the initialized header and payload described by
+    // `buffer_layout`; writes below stay inside that allocation.
+    unsafe {
+        raw.write(len);
+        if fill != 0 {
+            let data = buffer_data(raw);
+            for index in 0..len {
+                data.add(usize::try_from(index).unwrap_or(0)).write(fill);
+            }
+        }
+    }
+    raw as i64
+}
+
+extern "C" fn sangc_buffer_len(buffer: i64) -> i64 {
+    if buffer == 0 {
+        runtime_exit("null buffer");
+    }
+    // SAFETY: non-null buffer pointers in generated programs originate from
+    // `sangc_buffer_alloc` and remain live until their owning scope ends.
+    unsafe { (buffer as *const i64).read() }
+}
+
+fn checked_index(buffer: i64, index: i64) -> usize {
+    let len = sangc_buffer_len(buffer);
+    if index < 0 || index >= len {
+        runtime_exit("index out of bounds");
+    }
+    usize::try_from(index).unwrap_or_else(|_| runtime_exit("index out of bounds"))
+}
+
+extern "C" fn sangc_buffer_load(buffer: i64, index: i64) -> i64 {
+    let index = checked_index(buffer, index);
+    // SAFETY: `checked_index` proves the payload element is in bounds and the
+    // owner is live for the duration of this call.
+    unsafe { buffer_data(buffer as *mut i64).add(index).read() }
+}
+
+extern "C" fn sangc_buffer_store(buffer: i64, index: i64, value: i64) {
+    let index = checked_index(buffer, index);
+    // SAFETY: `checked_index` proves the payload element is in bounds and the
+    // owner is live for the duration of this call.
+    unsafe {
+        buffer_data(buffer as *mut i64).add(index).write(value);
+    }
+}
+
+extern "C" fn sangc_buffer_free(buffer: i64) {
+    if buffer == 0 {
+        runtime_exit("null buffer");
+    }
+    let ptr = buffer as *mut i64;
+    // SAFETY: freeing is emitted once at the end of the owning lexical scope;
+    // slices passed to callees never own or free the allocation.
+    unsafe {
+        let len = ptr.read();
+        let layout = buffer_layout(len).unwrap_or_else(|message| runtime_exit(message));
+        dealloc(ptr as *mut u8, layout);
+    }
+}
+
+fn parse_integer_argument(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let digits = if matches!(bytes.first(), Some(b'+' | b'-')) {
+        &bytes[1..]
+    } else {
+        bytes
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    text.parse::<i64>().ok()
+}
+
+extern "C" fn sangc_arg(index: i64) -> i64 {
+    if index < 0 {
+        runtime_exit("invalid argument index");
+    }
+    let index = match usize::try_from(index) {
+        Ok(index) => index,
+        Err(_) => runtime_exit("invalid argument index"),
+    };
+    let value = JIT_ARGS.with(|args| args.borrow().get(index).cloned());
+    let Some(text) = value else {
+        runtime_exit(&format!("missing integer argument {index}"));
+    };
+    parse_integer_argument(&text)
+        .unwrap_or_else(|| runtime_exit(&format!("invalid integer argument {index}")))
+}
+
 fn cl_type(ty: Type) -> ir::Type {
     match ty {
-        Type::I64 => types::I64,
+        Type::I64 | Type::Buffer | Type::Slice | Type::Unit => types::I64,
         Type::Bool => types::I8,
     }
 }
 
 fn signature(module: &JITModule, function: &MirFunction) -> ir::Signature {
     let mut sig = module.make_signature();
-    for _ in &function.params {
-        sig.params.push(AbiParam::new(types::I64));
+    for ty in &function.params {
+        sig.params.push(AbiParam::new(cl_type(*ty)));
     }
     sig.params.push(AbiParam::new(types::I64));
     sig.returns.push(AbiParam::new(types::I64));
@@ -58,6 +194,7 @@ fn frame_cost(function: &MirFunction) -> i64 {
     let slots = function
         .values
         .len()
+        .saturating_add(function.locals.len())
         .saturating_add(max_outgoing_args)
         .saturating_add(1);
     FRAME_BASE_BYTES.saturating_add(
@@ -65,6 +202,19 @@ fn frame_cost(function: &MirFunction) -> i64 {
             .unwrap_or(i64::MAX / FRAME_BYTES_PER_SLOT)
             .saturating_mul(FRAME_BYTES_PER_SLOT),
     )
+}
+
+fn runtime_ref(
+    module: &mut JITModule,
+    builder: &mut FunctionBuilder<'_>,
+    ids: &HashMap<String, FuncId>,
+    symbol: &str,
+) -> Result<ir::FuncRef> {
+    let id = ids
+        .get(symbol)
+        .copied()
+        .ok_or_else(|| Error::new(format!("internal missing runtime import {symbol}")))?;
+    Ok(module.declare_func_in_func(id, builder.func))
 }
 
 fn compile_function(
@@ -87,6 +237,10 @@ fn compile_function(
             blocks.push(builder.create_block());
         }
         builder.set_cold_block(depth_error);
+        let mut locals = Vec::new();
+        for ty in &function.locals {
+            locals.push(builder.declare_var(cl_type(*ty)));
+        }
         let mut prologue_args = Vec::new();
         for ty in &function.params {
             prologue_args.push(builder.append_block_param(prologue, cl_type(*ty)));
@@ -129,11 +283,7 @@ fn compile_function(
             .brif(insufficient, depth_error, &[], blocks[0], &entry_args);
 
         builder.switch_to_block(depth_error);
-        let runtime_id = ids
-            .get(RUNTIME_ERROR_SYMBOL)
-            .copied()
-            .ok_or_else(|| Error::new("internal missing runtime error import"))?;
-        let runtime = module.declare_func_in_func(runtime_id, builder.func);
+        let runtime = runtime_ref(module, &mut builder, ids, RUNTIME_ERROR_SYMBOL)?;
         let code = builder.ins().iconst(types::I64, RUNTIME_ERROR_CALL_DEPTH);
         builder.ins().call(runtime, &[code]);
         builder.ins().trap(ir::TrapCode::unwrap_user(1));
@@ -207,10 +357,120 @@ fn compile_function(
                         call_args.push(fuel);
                         let call = builder.ins().call(local_callee, &call_args);
                         let results = builder.inst_results(call);
-                        let Some((_, result)) = results.iter().enumerate().next() else {
+                        let Some(result) = results.first() else {
                             return Err(Error::new("internal call produced no result"));
                         };
                         values.insert(*dst, *result);
+                    }
+                    MirInst::LocalGet { dst, local } => {
+                        let variable = locals
+                            .get(*local)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal invalid MIR local"))?;
+                        let value = builder.use_var(variable);
+                        values.insert(*dst, value);
+                    }
+                    MirInst::LocalSet { local, value } => {
+                        let variable = locals
+                            .get(*local)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal invalid MIR local"))?;
+                        let value = values
+                            .get(value)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        builder.def_var(variable, value);
+                    }
+                    MirInst::BufferAlloc { dst, len, fill } => {
+                        let len = values
+                            .get(len)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let fill = values
+                            .get(fill)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let callee = runtime_ref(module, &mut builder, ids, BUFFER_ALLOC_SYMBOL)?;
+                        let call = builder.ins().call(callee, &[len, fill]);
+                        let result =
+                            builder.inst_results(call).first().copied().ok_or_else(|| {
+                                Error::new("internal buffer allocation without result")
+                            })?;
+                        values.insert(*dst, result);
+                    }
+                    MirInst::BufferLen { dst, buffer } => {
+                        let buffer = values
+                            .get(buffer)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let callee = runtime_ref(module, &mut builder, ids, BUFFER_LEN_SYMBOL)?;
+                        let call = builder.ins().call(callee, &[buffer]);
+                        let result = builder
+                            .inst_results(call)
+                            .first()
+                            .copied()
+                            .ok_or_else(|| Error::new("internal len without result"))?;
+                        values.insert(*dst, result);
+                    }
+                    MirInst::BufferLoad { dst, buffer, index } => {
+                        let buffer = values
+                            .get(buffer)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let index = values
+                            .get(index)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let callee = runtime_ref(module, &mut builder, ids, BUFFER_LOAD_SYMBOL)?;
+                        let call = builder.ins().call(callee, &[buffer, index]);
+                        let result = builder
+                            .inst_results(call)
+                            .first()
+                            .copied()
+                            .ok_or_else(|| Error::new("internal load without result"))?;
+                        values.insert(*dst, result);
+                    }
+                    MirInst::BufferStore {
+                        buffer,
+                        index,
+                        value,
+                    } => {
+                        let buffer = values
+                            .get(buffer)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let index = values
+                            .get(index)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let value = values
+                            .get(value)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let callee = runtime_ref(module, &mut builder, ids, BUFFER_STORE_SYMBOL)?;
+                        builder.ins().call(callee, &[buffer, index, value]);
+                    }
+                    MirInst::BufferFree { buffer } => {
+                        let buffer = values
+                            .get(buffer)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let callee = runtime_ref(module, &mut builder, ids, BUFFER_FREE_SYMBOL)?;
+                        builder.ins().call(callee, &[buffer]);
+                    }
+                    MirInst::Arg { dst, index } => {
+                        let index = values
+                            .get(index)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let callee = runtime_ref(module, &mut builder, ids, ARG_SYMBOL)?;
+                        let call = builder.ins().call(callee, &[index]);
+                        let result = builder
+                            .inst_results(call)
+                            .first()
+                            .copied()
+                            .ok_or_else(|| Error::new("internal arg without result"))?;
+                        values.insert(*dst, result);
                     }
                 }
             }
@@ -273,11 +533,7 @@ fn compile_function(
                         .brif(condition, then_target, &then_args, else_target, &else_args);
                 }
                 Terminator::RuntimeError { code } => {
-                    let runtime_id = ids
-                        .get(RUNTIME_ERROR_SYMBOL)
-                        .copied()
-                        .ok_or_else(|| Error::new("internal missing runtime error import"))?;
-                    let runtime = module.declare_func_in_func(runtime_id, builder.func);
+                    let runtime = runtime_ref(module, &mut builder, ids, RUNTIME_ERROR_SYMBOL)?;
                     let code = builder.ins().iconst(types::I64, *code);
                     builder.ins().call(runtime, &[code]);
                     builder.ins().trap(ir::TrapCode::unwrap_user(1));
@@ -301,6 +557,31 @@ fn compile_function(
     Ok(())
 }
 
+fn declare_runtime(module: &mut JITModule, ids: &mut HashMap<String, FuncId>) -> Result<()> {
+    let mut declare = |symbol: &str, params: usize, returns: bool| -> Result<()> {
+        let mut sig = module.make_signature();
+        for _ in 0..params {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        if returns {
+            sig.returns.push(AbiParam::new(types::I64));
+        }
+        let id = module
+            .declare_function(symbol, Linkage::Import, &sig)
+            .map_err(|e| Error::new(format!("Cranelift runtime declaration failed: {e}")))?;
+        ids.insert(symbol.to_owned(), id);
+        Ok(())
+    };
+    declare(RUNTIME_ERROR_SYMBOL, 1, false)?;
+    declare(BUFFER_ALLOC_SYMBOL, 2, true)?;
+    declare(BUFFER_LEN_SYMBOL, 1, true)?;
+    declare(BUFFER_LOAD_SYMBOL, 2, true)?;
+    declare(BUFFER_STORE_SYMBOL, 3, false)?;
+    declare(BUFFER_FREE_SYMBOL, 1, false)?;
+    declare(ARG_SYMBOL, 1, true)?;
+    Ok(())
+}
+
 fn compile(program: &MirProgram) -> Result<(JITModule, FuncId)> {
     let mut flags = settings::builder();
     flags
@@ -316,16 +597,17 @@ fn compile(program: &MirProgram) -> Result<(JITModule, FuncId)> {
         .map_err(|e| Error::new(format!("Cranelift target creation failed: {e}")))?;
     let mut jit_builder = JITBuilder::with_isa(isa, default_libcall_names());
     jit_builder.symbol(RUNTIME_ERROR_SYMBOL, sangc_runtime_error as *const u8);
+    jit_builder.symbol(BUFFER_ALLOC_SYMBOL, sangc_buffer_alloc as *const u8);
+    jit_builder.symbol(BUFFER_LEN_SYMBOL, sangc_buffer_len as *const u8);
+    jit_builder.symbol(BUFFER_LOAD_SYMBOL, sangc_buffer_load as *const u8);
+    jit_builder.symbol(BUFFER_STORE_SYMBOL, sangc_buffer_store as *const u8);
+    jit_builder.symbol(BUFFER_FREE_SYMBOL, sangc_buffer_free as *const u8);
+    jit_builder.symbol(ARG_SYMBOL, sangc_arg as *const u8);
     let mut module = JITModule::new(jit_builder);
 
     let mut ids = HashMap::new();
     let mut signatures = HashMap::new();
-    let mut runtime_sig = module.make_signature();
-    runtime_sig.params.push(AbiParam::new(types::I64));
-    let runtime_id = module
-        .declare_function(RUNTIME_ERROR_SYMBOL, Linkage::Import, &runtime_sig)
-        .map_err(|e| Error::new(format!("Cranelift runtime declaration failed: {e}")))?;
-    ids.insert(RUNTIME_ERROR_SYMBOL.to_owned(), runtime_id);
+    declare_runtime(&mut module, &mut ids)?;
     for function in &program.functions {
         let sig = signature(&module, function);
         let id = module
@@ -370,4 +652,12 @@ pub fn execute(program: &MirProgram) -> Result<i64> {
     // code pointer is valid.
     let main_fn = unsafe { std::mem::transmute::<*const u8, extern "C" fn(i64) -> i64>(ptr) };
     Ok(main_fn(CALL_STACK_BUDGET_BYTES))
+}
+
+/// Execute with process-style integer argument strings available to `arg(n)`.
+pub fn execute_with_args(program: &MirProgram, args: &[String]) -> Result<i64> {
+    JIT_ARGS.with(|stored| *stored.borrow_mut() = args.to_vec());
+    let result = execute(program);
+    JIT_ARGS.with(|stored| stored.borrow_mut().clear());
+    result
 }

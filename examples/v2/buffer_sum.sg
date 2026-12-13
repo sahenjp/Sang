@@ -1,0 +1,12 @@
+fn main() i64 {
+    let n = 1000;
+    mut a = buffer(n, 0);
+    mut s = 0;
+    for i in 0..n {
+        a[i] = i % 17;
+    }
+    for i in 0..n {
+        s = s + a[i];
+    }
+    s
+}
