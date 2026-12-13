@@ -8,10 +8,10 @@
 //! body:       ...; LocalSet index = i + 1; Jump header
 //! ```
 //!
-//! When the body is pure straight-line code whose only writes are one
-//! accumulator update of the form `acc = acc + a*i + b` (any association
-//! order, `a` and `b` loop-invariant expressions) plus the index increment,
-//! the whole loop computes
+//! When the body is pure code whose only writes are one accumulator update
+//! of the form `acc = acc + a*i + b` (any association order, `a` and `b`
+//! loop-invariant expressions) plus the index increment, the whole loop
+//! computes
 //!
 //! ```text
 //! acc + a * (n*(n-1)/2) + b*n     with n = max(bound, 0), mod 2^64
@@ -26,21 +26,52 @@
 //! two is exact, and on the computing path `n >= 1`, so neither the division
 //! nor the remainder can trap.
 //!
+//! The body may be one block or a chain of blocks. `opt` inlines pure
+//! helpers, splicing their blocks between the call site and its
+//! continuation, so a body that called them is a straight path of
+//! single-predecessor blocks whose jump arguments become SSA block params.
+//! The analysis walks that chain as one straight-line body, binding each
+//! block's params to its predecessor's jump args.
+//!
 //! The rewrite is purely structural: no name, fixture or constant is special.
 //! A loop matches only when its bound is invariant, it starts at zero, its
-//! body has no other visible mutation, call, trap, alias or exit, and its
-//! single back edge is the canonical increment. Anything else is left alone.
+//! body chain has no other visible mutation, call, trap, alias or exit, no
+//! value the chain defines is used outside it, and its single back edge is
+//! the canonical increment. Polynomial expansion is bounded, so repeated
+//! squaring inside a trip stops the match instead of growing without limit.
+//! Anything else is left alone.
 //!
-//! The header and body blocks are replaced in place, so no block index and
-//! no other edge in the function moves: the header slot becomes a zero-trip
-//! guard that branches to the untouched exit or to the closed-form block that
-//! now occupies the body slot. `super::validate` and the ownership analysis,
+//! The header and the chain's blocks are replaced in place, so no block
+//! index and no other edge in the function moves: the header slot becomes a
+//! zero-trip guard that branches to the untouched exit or to the closed-form
+//! block that now occupies the chain's first slot; the chain's remaining
+//! slots become unreachable empty blocks that forward to the exit, keeping
+//! every edge forward. `super::validate` and the ownership analysis,
 //! including its dominance proof, re-verify the result afterwards.
 
 use super::{BlockId, LocalId, MirBlock, MirFunction, MirInst, MirProgram, Terminator, ValueId};
 use crate::v2::hir::Type;
 use crate::v2::syntax::{BinOp, UnaryOp};
 use std::collections::{BTreeMap, HashMap};
+
+/// Bound on the monomials of one symbolic polynomial. Products that would
+/// exceed it are rejected instead of expanded; repeated squaring of an
+/// invariant sum is the natural way to blow past it.
+const MAX_POLY_TERMS: usize = 64;
+
+/// Bound on the invariant factors of one monomial, so a chain of squarings
+/// of a single invariant stops growing instead of doubling per
+/// multiplication. `Index` can appear once by construction and `Old` only
+/// alone, so neither counts against the cap.
+const MAX_MONOMIAL_FACTORS: usize = 8;
+
+/// Bound on the blocks of one body chain. Inlining splices a handful of
+/// blocks per call and `opt` caps inlined code per caller, so a real chain
+/// sits far below this; the cap only keeps the walk linear.
+const MAX_CHAIN_BLOCKS: usize = 64;
+
+/// Bound on the instructions of one body chain, for the same purpose.
+const MAX_CHAIN_INSTRUCTIONS: usize = 256;
 
 /// Runs the affine reduction rewrite over every function until nothing matches.
 pub(super) fn optimize(program: &mut MirProgram) {
@@ -109,12 +140,22 @@ impl Poly {
     }
 
     /// `self * other`, or `None` when the product would leave the reduction
-    /// shape: `index * index`, `old * old`, or `old` scaled by anything but
-    /// an integer.
+    /// shape: `index * index`, `old * old`, `old` scaled by anything but
+    /// an integer, or a product too large to expand eagerly. The two caps
+    /// bound the work and the result: monomial count before combining,
+    /// invariant factor count per monomial before concatenating.
     fn mul(&self, other: &Poly) -> Option<Poly> {
+        if self.0.len().saturating_mul(other.0.len()) > MAX_POLY_TERMS {
+            return None;
+        }
+        let invariant_factors =
+            |mono: &[Factor]| mono.iter().filter(|f| **f != Factor::Index).count();
         let mut out = Poly::default();
         for (left, left_coeff) in &self.0 {
             for (right, right_coeff) in &other.0 {
+                if invariant_factors(left) + invariant_factors(right) > MAX_MONOMIAL_FACTORS {
+                    return None;
+                }
                 let mut mono = left.iter().chain(right).cloned().collect::<Vec<_>>();
                 mono.sort();
                 if !monomial_is_affine(&mono) {
@@ -219,8 +260,10 @@ fn extract_reduction(acc: LocalId, poly: &Poly) -> Option<Reduction> {
 struct Rewrite {
     /// Block slot holding the loop header; becomes the zero-trip guard.
     header: BlockId,
-    /// Block slot holding the loop body; becomes the closed form.
-    body: BlockId,
+    /// The body's blocks in trip order: single-predecessor blocks spliced in
+    /// by inlining, ending with the block that closes the loop. The first
+    /// slot becomes the closed form, the rest unreachable empty blocks.
+    chain: Vec<BlockId>,
     /// The loop exit, kept as the target of both new paths.
     exit: BlockId,
     /// The invariant trip bound.
@@ -285,7 +328,7 @@ fn definition_blocks(function: &MirFunction) -> HashMap<ValueId, BlockId> {
 }
 
 /// Matches one header block against the canonical counted-loop shape and
-/// analyzes its body.
+/// analyzes its body chain.
 fn match_header(
     function: &MirFunction,
     header: BlockId,
@@ -294,7 +337,7 @@ fn match_header(
     definitions: &HashMap<ValueId, BlockId>,
 ) -> Option<Rewrite> {
     let header_block = function.blocks.get(header)?;
-    let (condition, body, exit) = match header_block.terminator.as_ref()? {
+    let (condition, first, exit) = match header_block.terminator.as_ref()? {
         Terminator::Branch {
             condition,
             then_target,
@@ -306,7 +349,7 @@ fn match_header(
         }
         _ => return None,
     };
-    if body == header || exit == header || exit == body {
+    if first == header || exit == header || exit == first {
         return None;
     }
     if header_block.instructions.len() != 2 {
@@ -328,62 +371,62 @@ fn match_header(
         ) if dst == &condition && left == read => (*index_local, *right),
         _ => return None,
     };
+    if handler_exits.contains(&header) {
+        return None;
+    }
+    // The body is a chain of single-predecessor blocks: inlining splices a
+    // helper's blocks between the call site and its continuation, so a body
+    // that called pure helpers is a straight path of jumps whose arguments
+    // become SSA block params.
+    let chain = follow_chain(function, first, header, exit, preds, handler_exits)?;
 
-    // The preheader is the single predecessor other than the body, the body
-    // is reachable only from the header, and the preheader enters by a plain
-    // jump, so the loop is entered from exactly one place.
+    // The preheader is the single predecessor other than the back edge, so
+    // the loop is entered from exactly one place, by a plain jump.
+    let back = *chain.last()?;
     let header_preds = preds.get(header)?;
     if header_preds.len() != 2 {
         return None;
     }
-    let preheader = if header_preds[0] == body {
+    let preheader = if header_preds[0] == back {
         header_preds[1]
-    } else if header_preds[1] == body {
+    } else if header_preds[1] == back {
         header_preds[0]
     } else {
         return None;
     };
-    if preheader == header || preheader == body || preheader == exit {
-        return None;
-    }
-    let body_preds = preds.get(body)?;
-    if body_preds.len() != 1 || body_preds[0] != header {
+    if preheader == header || preheader == exit || chain.contains(&preheader) {
         return None;
     }
     match function.blocks.get(preheader)?.terminator.as_ref()? {
         Terminator::Jump { target, args } if *target == header && args.is_empty() => {}
         _ => return None,
     }
-    // The exit joins without block parameters, and the body's only edge is
-    // the canonical increment back to the header.
+    // The exit joins without block parameters.
     if !function.blocks.get(exit)?.params.is_empty() {
         return None;
     }
-    match function.blocks.get(body)?.terminator.as_ref()? {
-        Terminator::Jump { target, args } if *target == header && args.is_empty() => {}
-        _ => return None,
-    }
     // Backends materialize definitions walking blocks in index order; the
-    // replacement keeps the header and body slots, so the same order must
+    // replacement keeps the header and chain slots, so the same order must
     // hold for the edges that survive.
-    if !(preheader < header && header < body && body < exit) {
-        return None;
-    }
-    if handler_exits.contains(&header) || handler_exits.contains(&body) {
-        return None;
-    }
-    if !index_is_zero_based(function, header, body, index_local) {
+    if !(preheader < header && *chain.last()? < exit) {
         return None;
     }
     // The bound must be fixed for the whole trip.
     match definitions.get(&bound) {
-        Some(block) if *block != header && *block != body => {}
+        Some(block) if *block != header && !chain.contains(block) => {}
         _ => return None,
     }
-    let reduction = analyze_body(function, body, header, index_local, definitions)?;
+    // The chain's temporaries may not escape: their ids are recycled below.
+    if region_defs_are_used_outside(function, header, &chain) {
+        return None;
+    }
+    if !index_is_zero_based(function, header, &chain, index_local) {
+        return None;
+    }
+    let reduction = analyze_chain(function, &chain, header, index_local, definitions)?;
     Some(Rewrite {
         header,
-        body,
+        chain,
         exit,
         bound,
         acc: reduction.acc,
@@ -392,12 +435,201 @@ fn match_header(
     })
 }
 
+/// Follows the body's straight path of single-predecessor blocks from the
+/// header's branch target to the block whose jump closes the loop, or `None`
+/// when the path branches, traps, exits, is entered from elsewhere or grows
+/// past the chain caps.
+fn follow_chain(
+    function: &MirFunction,
+    first: BlockId,
+    header: BlockId,
+    exit: BlockId,
+    preds: &[Vec<BlockId>],
+    handler_exits: &[BlockId],
+) -> Option<Vec<BlockId>> {
+    let mut chain = Vec::new();
+    let mut instructions = 0;
+    let mut current = first;
+    loop {
+        if chain.len() >= MAX_CHAIN_BLOCKS || current == header || current == exit {
+            return None;
+        }
+        if handler_exits.contains(&current) {
+            return None;
+        }
+        // Every chain block has exactly one predecessor, the block before it
+        // on the path (the header for the first), so nothing else can enter
+        // the chain and the path cannot cycle.
+        let expected = chain.last().copied().unwrap_or(header);
+        let current_preds = preds.get(current)?;
+        if current_preds.len() != 1 || current_preds[0] != expected {
+            return None;
+        }
+        // Ascending block order below the exit keeps the backends'
+        // index-order discipline and leaves no stray back edge to clear.
+        if !(expected < current && current < exit) {
+            return None;
+        }
+        let block = function.blocks.get(current)?;
+        instructions += block.instructions.len();
+        if instructions > MAX_CHAIN_INSTRUCTIONS {
+            return None;
+        }
+        match block.terminator.as_ref()? {
+            Terminator::Jump { target, args } => {
+                if *target == header {
+                    if !args.is_empty() {
+                        return None;
+                    }
+                    chain.push(current);
+                    return Some(chain);
+                }
+                chain.push(current);
+                current = *target;
+            }
+            // Branches, traps and returns inside the body stay loops.
+            _ => return None,
+        }
+    }
+}
+
+/// Rejects loops whose header or body chain defines a value read outside
+/// the region. The rewrite recycles those ids, so an outside use would read
+/// the wrong definition; a use below the chain would also break the
+/// backends' index-order discipline.
+fn region_defs_are_used_outside(function: &MirFunction, header: BlockId, chain: &[BlockId]) -> bool {
+    let mut defs = std::collections::HashSet::new();
+    for slot in std::iter::once(header).chain(chain.iter().copied()) {
+        for inst in &function.blocks[slot].instructions {
+            if let Some(dst) = inst.destination() {
+                defs.insert(dst);
+            }
+        }
+        for param in &function.blocks[slot].params {
+            defs.insert(*param);
+        }
+    }
+    for (index, block) in function.blocks.iter().enumerate() {
+        if index == header || chain.contains(&index) {
+            continue;
+        }
+        let mut used = false;
+        let mut reads = |value: ValueId| used |= defs.contains(&value);
+        for inst in &block.instructions {
+            inst_uses(inst, &mut reads);
+        }
+        if let Some(terminator) = &block.terminator {
+            terminator_uses(terminator, &mut reads);
+        }
+        if used {
+            return true;
+        }
+    }
+    false
+}
+
+/// Every SSA value an instruction reads.
+fn inst_uses(inst: &MirInst, reads: &mut impl FnMut(ValueId)) {
+    match inst {
+        MirInst::Struct { fields, .. } | MirInst::Variant { fields, .. } => {
+            for (_, value) in fields {
+                reads(*value);
+            }
+        }
+        MirInst::Tag { base, .. }
+        | MirInst::Payload { base, .. }
+        | MirInst::FieldGet { base, .. }
+        | MirInst::BufferLen { buffer: base, .. }
+        | MirInst::BufferFree { buffer: base, .. }
+        | MirInst::HandlerExit { frame: base, .. }
+        | MirInst::FrameLoad { frame: base, .. } => reads(*base),
+        MirInst::FieldSet { value, .. }
+        | MirInst::Unary { value, .. }
+        | MirInst::LocalSet { value, .. }
+        | MirInst::WriteByte { byte: value, .. }
+        | MirInst::Arg { index: value, .. } => reads(*value),
+        MirInst::Binary { left, right, .. } => {
+            reads(*left);
+            reads(*right);
+        }
+        MirInst::Call { args, .. } => {
+            for arg in args {
+                reads(*arg);
+            }
+        }
+        MirInst::BufferAlloc { len, fill, .. } => {
+            reads(*len);
+            reads(*fill);
+        }
+        MirInst::BufferLoad { buffer, index, .. } => {
+            reads(*buffer);
+            reads(*index);
+        }
+        MirInst::BufferStore { buffer, index, value, .. } => {
+            reads(*buffer);
+            reads(*index);
+            reads(*value);
+        }
+        MirInst::EffectAbort { frame, value, .. } => {
+            reads(*frame);
+            reads(*value);
+        }
+        MirInst::EffectDispatch { frame, args, .. } => {
+            reads(*frame);
+            for arg in args {
+                reads(*arg);
+            }
+        }
+        MirInst::HandlerEnter { captures, .. } => {
+            for capture in captures {
+                reads(*capture);
+            }
+        }
+        MirInst::FrameStore { frame, value, .. } => {
+            reads(*frame);
+            reads(*value);
+        }
+        MirInst::CStr { .. }
+        | MirInst::Const { .. }
+        | MirInst::LocalGet { .. }
+        | MirInst::ReadByte { .. }
+        | MirInst::EffectFind { .. }
+        | MirInst::EffectPending { .. }
+        | MirInst::EffectTake { .. } => {}
+    }
+}
+
+/// Every SSA value a terminator reads.
+fn terminator_uses(terminator: &Terminator, reads: &mut impl FnMut(ValueId)) {
+    match terminator {
+        Terminator::Jump { args, .. } => {
+            for arg in args {
+                reads(*arg);
+            }
+        }
+        Terminator::Branch {
+            condition,
+            then_args,
+            else_args,
+            ..
+        } => {
+            reads(*condition);
+            for arg in then_args.iter().chain(else_args) {
+                reads(*arg);
+            }
+        }
+        Terminator::Return { value } => reads(*value),
+        Terminator::RuntimeError { .. } | Terminator::Propagate => {}
+    }
+}
+
 /// The index local must be written exactly once outside the loop with a
-/// literal zero, incremented exactly once inside it, and read nowhere else.
+/// literal zero, incremented exactly once inside the body chain, and read
+/// nowhere else.
 fn index_is_zero_based(
     function: &MirFunction,
     header: BlockId,
-    body: BlockId,
+    chain: &[BlockId],
     index_local: LocalId,
 ) -> bool {
     let mut init: Option<(BlockId, ValueId)> = None;
@@ -406,7 +638,7 @@ fn index_is_zero_based(
         for inst in &block.instructions {
             match inst {
                 MirInst::LocalSet { local, value } if *local == index_local => {
-                    if index == body {
+                    if chain.contains(&index) {
                         increments += 1;
                     } else if index == header || init.is_some() {
                         return false;
@@ -415,7 +647,7 @@ fn index_is_zero_based(
                     }
                 }
                 MirInst::LocalGet { local, .. } if *local == index_local => {
-                    if index != header && index != body {
+                    if index != header && !chain.contains(&index) {
                         return false;
                     }
                 }
@@ -440,27 +672,30 @@ fn index_is_zero_based(
         })
 }
 
-/// Symbolically executes the body once, proving it is a pure affine update of
-/// exactly one accumulator plus the canonical increment.
-fn analyze_body(
+/// Symbolically executes the body chain once, proving it is a pure affine
+/// update of exactly one accumulator plus the canonical increment. The
+/// chain's block params carry its predecessor's jump args, so helper
+/// temporaries flow across blocks exactly as SSA values do inside one.
+fn analyze_chain(
     function: &MirFunction,
-    body: BlockId,
+    chain: &[BlockId],
     header: BlockId,
     index_local: LocalId,
     definitions: &HashMap<ValueId, BlockId>,
 ) -> Option<Reduction> {
-    let block = function.blocks.get(body)?;
-    // Exactly one mutable local other than the index may be written; it is
-    // the accumulator. Several stores to it are fine as long as the final
-    // value is affine.
+    // Exactly one mutable local other than the index may be written anywhere
+    // in the chain; it is the accumulator. Several stores to it are fine as
+    // long as the final value is affine.
     let mut acc: Option<LocalId> = None;
-    for inst in &block.instructions {
-        if let MirInst::LocalSet { local, .. } = inst {
-            if *local != index_local {
-                if acc.is_some_and(|acc| acc != *local) {
-                    return None;
+    for &slot in chain {
+        for inst in &function.blocks.get(slot)?.instructions {
+            if let MirInst::LocalSet { local, .. } = inst {
+                if *local != index_local {
+                    if acc.is_some_and(|acc| acc != *local) {
+                        return None;
+                    }
+                    acc = Some(*local);
                 }
-                acc = Some(*local);
             }
         }
     }
@@ -474,91 +709,132 @@ fn analyze_body(
     let mut acc_current = Poly::single(Factor::Old);
     let mut acc_final: Option<Poly> = None;
     let mut incremented = false;
-    // Values defined inside the body evaluate symbolically; anything else
+    // Values defined inside the chain evaluate symbolically; anything else
     // must be defined outside the loop, which makes it invariant.
     let resolve = |value: ValueId, values: &HashMap<ValueId, Poly>| -> Option<Poly> {
         if let Some(poly) = values.get(&value) {
             return Some(poly.clone());
         }
         match definitions.get(&value) {
-            Some(block) if *block != header && *block != body => {
+            Some(block) if *block != header && !chain.contains(block) => {
                 Some(Poly::single(Factor::Atom(value)))
             }
             _ => None,
         }
     };
-    for inst in &block.instructions {
-        match inst {
-            MirInst::LocalGet { dst, local } => {
-                if !is_i64(*dst) {
-                    return None;
-                }
-                let poly = if *local == index_local {
-                    if incremented {
+    for (position, &slot) in chain.iter().enumerate() {
+        let block = function.blocks.get(slot)?;
+        // Each block's params are its predecessor's jump args; binding them
+        // extends the symbolic state across the edge. The first block hangs
+        // off the header's branch, which passes no args.
+        let args: &[ValueId] = if position == 0 {
+            match function.blocks.get(header)?.terminator.as_ref()? {
+                Terminator::Branch { then_args, .. } => then_args,
+                _ => return None,
+            }
+        } else {
+            match function
+                .blocks
+                .get(chain[position - 1])?
+                .terminator
+                .as_ref()?
+            {
+                Terminator::Jump { args, .. } => args,
+                _ => return None,
+            }
+        };
+        if args.len() != block.params.len() {
+            return None;
+        }
+        for (param, arg) in block.params.iter().zip(args) {
+            if !is_i64(*param) || !is_i64(*arg) {
+                return None;
+            }
+            let poly = resolve(*arg, &values)?;
+            values.insert(*param, poly);
+        }
+        for inst in &block.instructions {
+            match inst {
+                MirInst::LocalGet { dst, local } => {
+                    if !is_i64(*dst) {
                         return None;
                     }
-                    Poly::single(Factor::Index)
-                } else if *local == acc {
-                    acc_current.clone()
-                } else {
-                    Poly::single(Factor::Local(*local))
-                };
-                values.insert(*dst, poly);
-            }
-            MirInst::Const { dst, value } => {
-                if !is_i64(*dst) {
-                    return None;
+                    let poly = if *local == index_local {
+                        if incremented {
+                            return None;
+                        }
+                        Poly::single(Factor::Index)
+                    } else if *local == acc {
+                        acc_current.clone()
+                    } else {
+                        Poly::single(Factor::Local(*local))
+                    };
+                    values.insert(*dst, poly);
                 }
-                values.insert(*dst, Poly::constant(*value));
-            }
-            MirInst::Unary {
-                dst,
-                op: UnaryOp::Neg,
-                value,
-            } => {
-                if !is_i64(*dst) || !is_i64(*value) {
-                    return None;
-                }
-                let poly = resolve(*value, &values)?.scale(-1);
-                values.insert(*dst, poly);
-            }
-            MirInst::Binary {
-                dst,
-                op,
-                left,
-                right,
-            } => {
-                if !is_i64(*dst) || !is_i64(*left) || !is_i64(*right) {
-                    return None;
-                }
-                let lhs = resolve(*left, &values)?;
-                let rhs = resolve(*right, &values)?;
-                let poly = match op {
-                    BinOp::Add => lhs.add_scaled(&rhs, 1),
-                    BinOp::Sub => lhs.add_scaled(&rhs, -1),
-                    BinOp::Mul => lhs.mul(&rhs)?,
-                    // Comparisons and trapping division stay loops.
-                    _ => return None,
-                };
-                values.insert(*dst, poly);
-            }
-            MirInst::LocalSet { local, value } => {
-                let poly = resolve(*value, &values)?;
-                if *local == index_local {
-                    if incremented || !is_increment(&poly) {
+                MirInst::Const { dst, value } => {
+                    if !is_i64(*dst) {
                         return None;
                     }
-                    incremented = true;
-                } else if *local == acc {
-                    acc_current = poly.clone();
-                    acc_final = Some(poly);
-                } else {
-                    return None;
+                    values.insert(*dst, Poly::constant(*value));
                 }
+                MirInst::Unary {
+                    dst,
+                    op: UnaryOp::Neg,
+                    value,
+                } => {
+                    if !is_i64(*dst) || !is_i64(*value) {
+                        return None;
+                    }
+                    let poly = resolve(*value, &values)?.scale(-1);
+                    if poly.0.len() > MAX_POLY_TERMS {
+                        return None;
+                    }
+                    values.insert(*dst, poly);
+                }
+                MirInst::Binary {
+                    dst,
+                    op,
+                    left,
+                    right,
+                } => {
+                    if !is_i64(*dst) || !is_i64(*left) || !is_i64(*right) {
+                        return None;
+                    }
+                    let lhs = resolve(*left, &values)?;
+                    let rhs = resolve(*right, &values)?;
+                    let poly = match op {
+                        BinOp::Add => lhs.add_scaled(&rhs, 1),
+                        BinOp::Sub => lhs.add_scaled(&rhs, -1),
+                        BinOp::Mul => lhs.mul(&rhs)?,
+                        // Comparisons and trapping division stay loops.
+                        _ => return None,
+                    };
+                    if poly.0.len() > MAX_POLY_TERMS {
+                        return None;
+                    }
+                    values.insert(*dst, poly);
+                }
+                MirInst::LocalSet { local, value } => {
+                    let poly = resolve(*value, &values)?;
+                    if poly.0.len() > MAX_POLY_TERMS {
+                        return None;
+                    }
+                    if *local == index_local {
+                        if incremented || !is_increment(&poly) {
+                            return None;
+                        }
+                        incremented = true;
+                    } else if *local == acc {
+                        acc_current = poly.clone();
+                        acc_final = Some(poly);
+                    } else {
+                        return None;
+                    }
+                }
+                // Anything else is a call, trap, memory or effect: leave the
+                // whole loop alone.
+                _ => return None,
             }
-            // Anything else is a call, trap, memory or effect: leave the
-            // whole loop alone.
-            _ => return None,
         }
     }
     extract_reduction(acc, &acc_final?)
@@ -574,20 +850,26 @@ fn is_increment(poly: &Poly) -> bool {
 }
 
 /// Replaces the matched loop: the header slot becomes the zero-trip guard,
-/// the body slot the closed form. Every other block and edge is untouched.
+/// the chain's first slot the closed form, and the chain's remaining slots
+/// unreachable empty blocks that forward to the exit. Every other block and
+/// edge is untouched.
 fn apply_rewrite(function: &mut MirFunction, rewrite: &Rewrite) {
-    // The two replaced blocks orphan their SSA definitions. Their ids are
+    // The replaced blocks orphan their SSA definitions. Their ids are
     // recycled for the new code, and any surplus gets a dead pure constant so
     // every id keeps exactly one definition; uses of the orphaned values
-    // could only live inside the removed blocks. All of them are i64 or bool:
-    // the analysis narrowed every body destination to i64, and the header
-    // holds an i64 index read and a bool comparison.
+    // outside the region are rejected before the rewrite, so they could only
+    // live inside the removed blocks. All of them are i64 or bool: the
+    // analysis narrowed every chain destination and param to i64, and the
+    // header holds an i64 index read and a bool comparison.
     let mut pool: Vec<ValueId> = Vec::new();
-    for slot in [rewrite.header, rewrite.body] {
+    for slot in std::iter::once(rewrite.header).chain(rewrite.chain.iter().copied()) {
         for inst in &function.blocks[slot].instructions {
             if let Some(dst) = inst.destination() {
                 pool.push(dst);
             }
+        }
+        for param in &function.blocks[slot].params {
+            pool.push(*param);
         }
     }
 
@@ -716,11 +998,11 @@ fn apply_rewrite(function: &mut MirFunction, rewrite: &Rewrite) {
             condition: guard,
             then_target: rewrite.exit,
             then_args: Vec::new(),
-            else_target: rewrite.body,
+            else_target: rewrite.chain[0],
             else_args: Vec::new(),
         }),
     };
-    function.blocks[rewrite.body] = MirBlock {
+    function.blocks[rewrite.chain[0]] = MirBlock {
         params: Vec::new(),
         instructions,
         terminator: Some(Terminator::Jump {
@@ -728,6 +1010,20 @@ fn apply_rewrite(function: &mut MirFunction, rewrite: &Rewrite) {
             args: Vec::new(),
         }),
     };
+    // The rest of the chain no longer runs; emptying it clears the back edge
+    // while keeping every block index and every surviving edge in place.
+    // The blocks are unreachable and merely forward, so the ownership
+    // analysis skips them and no stray back edge survives.
+    for slot in &rewrite.chain[1..] {
+        function.blocks[*slot] = MirBlock {
+            params: Vec::new(),
+            instructions: Vec::new(),
+            terminator: Some(Terminator::Jump {
+                target: rewrite.exit,
+                args: Vec::new(),
+            }),
+        };
+    }
 }
 
 /// Materializes an invariant polynomial as straight-line wrapping i64 code.
