@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     process::{self, Command},
 };
-const USAGE: &str = "usage: sangc build FILE -o OUTPUT [--fast-math] | run FILE [--fast-math] | check [--json] FILE | patch FILE --fn NAME --code CODE | --version";
+const USAGE: &str = "usage: sangc build FILE -o OUTPUT [--fast-math] | run FILE [--fast-math] | check [--json] FILE | patch FILE --fn NAME --code CODE | v2 run FILE | v2 check FILE | v2 fmt FILE | v2 inspect FILE | v2 patch FILE ID REV EXPR | --version";
 struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -14,6 +14,9 @@ impl Drop for Temp {
 }
 fn cli() -> Res<i32> {
     let mut args: Vec<_> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("v2") {
+        return sangc::v2::cli::run(&args[1..]);
+    }
     let fast_math = matches!(args.first().map(String::as_str), Some("run" | "build"))
         && args.last().is_some_and(|x| x == "--fast-math");
     if fast_math {

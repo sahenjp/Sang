@@ -2,3 +2,10 @@
 name = "sangc"
 version = "1.0.0"
 edition = "2021"
+
+[dependencies]
+cranelift-codegen = "=0.138.0"
+cranelift-frontend = "=0.138.0"
+cranelift-jit = "=0.138.0"
+cranelift-module = "=0.138.0"
+cranelift-native = "=0.138.0"

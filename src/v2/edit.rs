@@ -1,0 +1,275 @@
+use super::error::{Error, Result};
+use super::hir::{HirBlock, HirExpr, HirExprKind, HirProgram, Type};
+use super::syntax::{parse_expression, BinOp, Cst, Expr, ExprKind};
+use super::token::{lex, TokenKind};
+
+pub fn revision(source: &str) -> String {
+    // FNV-1a, used as a deterministic optimistic-concurrency token rather
+    // than as a cryptographic hash.
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in source.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+pub struct ExprInfo {
+    pub qualified_id: String,
+    pub local_id: String,
+    pub ty: Type,
+    pub kind: &'static str,
+    pub span: std::ops::Range<usize>,
+    pub text: String,
+}
+
+fn kind(expr: &HirExpr) -> &'static str {
+    match &expr.kind {
+        HirExprKind::Int(_) => "int",
+        HirExprKind::Var(_) => "variable",
+        HirExprKind::Unary(_, _) => "unary",
+        HirExprKind::Binary(_, _, _) => "binary",
+        HirExprKind::Call(_, _) => "call",
+        HirExprKind::If(_, _, _) => "if",
+    }
+}
+
+fn collect_block<'a>(function: &str, block: &'a HirBlock, source: &str, out: &mut Vec<ExprInfo>) {
+    for binding in &block.lets {
+        collect_expr(function, &binding.value, source, out);
+    }
+    collect_expr(function, &block.tail, source, out);
+}
+
+fn collect_expr<'a>(function: &str, expr: &'a HirExpr, source: &str, out: &mut Vec<ExprInfo>) {
+    let text = source
+        .get(expr.span.clone())
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    out.push(ExprInfo {
+        qualified_id: format!("{function}:{}", expr.id),
+        local_id: expr.id.clone(),
+        ty: expr.ty,
+        kind: kind(expr),
+        span: expr.span.clone(),
+        text,
+    });
+    match &expr.kind {
+        HirExprKind::Unary(_, value) => collect_expr(function, value, source, out),
+        HirExprKind::Binary(_, left, right) => {
+            collect_expr(function, left, source, out);
+            collect_expr(function, right, source, out);
+        }
+        HirExprKind::Call(_, args) => {
+            for arg in args {
+                collect_expr(function, arg, source, out);
+            }
+        }
+        HirExprKind::If(condition, then_block, else_block) => {
+            collect_expr(function, condition, source, out);
+            collect_block(function, then_block, source, out);
+            collect_block(function, else_block, source, out);
+        }
+        HirExprKind::Int(_) | HirExprKind::Var(_) => {}
+    }
+}
+
+pub fn expressions(program: &HirProgram, source: &str) -> Vec<ExprInfo> {
+    let mut out = Vec::new();
+    for function in &program.functions {
+        collect_block(&function.name, &function.body, source, &mut out);
+    }
+    out
+}
+
+pub fn inspect(program: &HirProgram, source: &str, _cst: &Cst) -> String {
+    let mut out = format!("revision: {}\n", revision(source));
+    for expr in expressions(program, source) {
+        out.push_str(&format!(
+            "expr {} type={} kind={} span={}..{} text={}\n",
+            expr.qualified_id, expr.ty, expr.kind, expr.span.start, expr.span.end, expr.text
+        ));
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OperandContext {
+    None,
+    Unary,
+    BinaryLeft(BinOp),
+    BinaryRight(BinOp),
+}
+
+struct TargetExpr<'a> {
+    expr: &'a HirExpr,
+    context: OperandContext,
+}
+
+fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<TargetExpr<'a>> {
+    let Some((function_name, local)) = qualified.split_once(':') else {
+        return Err(Error::new(
+            "malformed expression id; expected FUNCTION:PATH",
+        ));
+    };
+    if function_name.is_empty() || local.is_empty() || local.chars().any(char::is_whitespace) {
+        return Err(Error::new("malformed expression id"));
+    }
+    let function = program
+        .functions
+        .iter()
+        .find(|function| function.name == function_name)
+        .ok_or_else(|| Error::new(format!("unknown function in id: {function_name}")))?;
+
+    fn block_expr<'a>(block: &'a HirBlock, local: &str) -> Option<TargetExpr<'a>> {
+        for binding in &block.lets {
+            if let Some(expr) = find_in_expr(&binding.value, local, OperandContext::None) {
+                return Some(expr);
+            }
+        }
+        find_in_expr(&block.tail, local, OperandContext::None)
+    }
+
+    fn find_in_expr<'a>(
+        expr: &'a HirExpr,
+        local: &str,
+        context: OperandContext,
+    ) -> Option<TargetExpr<'a>> {
+        if expr.id == local {
+            return Some(TargetExpr { expr, context });
+        }
+        match &expr.kind {
+            HirExprKind::Unary(_, value) => {
+                find_in_expr(value, local, OperandContext::Unary)
+            }
+            HirExprKind::Binary(op, left, right) => {
+                find_in_expr(left, local, OperandContext::BinaryLeft(*op))
+                    .or_else(|| find_in_expr(right, local, OperandContext::BinaryRight(*op)))
+            }
+            HirExprKind::Call(_, args) => args
+                .iter()
+                .find_map(|arg| find_in_expr(arg, local, OperandContext::None)),
+            HirExprKind::If(condition, then_block, else_block) => {
+                find_in_expr(condition, local, OperandContext::None)
+                    .or_else(|| block_expr(then_block, local))
+                    .or_else(|| block_expr(else_block, local))
+            }
+            HirExprKind::Int(_) | HirExprKind::Var(_) => None,
+        }
+    }
+
+    block_expr(&function.body, local)
+        .ok_or_else(|| Error::new(format!("unknown expression id {qualified}")))
+}
+
+fn is_fully_parenthesized(source: &str) -> bool {
+    let tokens: Vec<_> = lex(source)
+        .into_iter()
+        .filter(|token| !token.kind.is_trivia())
+        .collect();
+    if tokens.len() < 2
+        || tokens.first().map(|token| token.kind) != Some(TokenKind::LParen)
+        || tokens.last().map(|token| token.kind) != Some(TokenKind::RParen)
+    {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && index + 1 != tokens.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn replacement_needs_parentheses(
+    replacement: &Expr,
+    replacement_text: &str,
+    context: OperandContext,
+) -> bool {
+    if is_fully_parenthesized(replacement_text) {
+        return false;
+    }
+    let ExprKind::Binary(op, _, _) = &replacement.kind else {
+        return false;
+    };
+    match context {
+        OperandContext::None => false,
+        OperandContext::Unary => true,
+        OperandContext::BinaryLeft(parent) => op.precedence() < parent.precedence(),
+        OperandContext::BinaryRight(parent) => op.precedence() <= parent.precedence(),
+    }
+}
+
+fn word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn word_merge(left: Option<u8>, right: Option<u8>) -> bool {
+    left.is_some_and(word_byte) && right.is_some_and(word_byte)
+}
+
+/// Return a validated in-memory preview. The file itself is deliberately not
+/// modified; callers can review or write the printed candidate themselves.
+pub fn patch_preview(
+    source: &str,
+    qualified_id: &str,
+    expected_revision: &str,
+    replacement: &str,
+    program: &HirProgram,
+    validate: impl FnOnce(&str) -> Result<()>,
+) -> Result<String> {
+    let actual_revision = revision(source);
+    if expected_revision != actual_revision {
+        return Err(Error::new(format!(
+            "stale revision: expected {expected_revision}, current {actual_revision}"
+        )));
+    }
+    let target = find_expression(program, qualified_id)?;
+    let replacement = replacement.trim();
+    if replacement.is_empty() {
+        return Err(Error::new("replacement expression is empty"));
+    }
+    let replacement_expr = parse_expression(replacement).map_err(|mut error| {
+        error.span = None;
+        error
+    })?;
+    if lex(replacement)
+        .iter()
+        .any(|token| token.kind == TokenKind::Comment)
+    {
+        return Err(Error::new(
+            "replacement expression must not contain comments",
+        ));
+    }
+
+    let mut insertion = replacement.to_owned();
+    if replacement_needs_parentheses(&replacement_expr, replacement, target.context) {
+        insertion = format!("({insertion})");
+    } else {
+        let before = source[..target.expr.span.start].as_bytes().last().copied();
+        let after = source[target.expr.span.end..].as_bytes().first().copied();
+        if word_merge(before, insertion.as_bytes().first().copied()) {
+            insertion.insert(0, ' ');
+        }
+        if word_merge(insertion.as_bytes().last().copied(), after) {
+            insertion.push(' ');
+        }
+    }
+
+    let mut candidate = String::with_capacity(source.len() + insertion.len());
+    candidate.push_str(&source[..target.expr.span.start]);
+    candidate.push_str(&insertion);
+    candidate.push_str(&source[target.expr.span.end..]);
+    validate(&candidate)?;
+    Ok(candidate)
+}
