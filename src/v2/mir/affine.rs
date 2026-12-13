@@ -497,7 +497,11 @@ fn follow_chain(
 /// the region. The rewrite recycles those ids, so an outside use would read
 /// the wrong definition; a use below the chain would also break the
 /// backends' index-order discipline.
-fn region_defs_are_used_outside(function: &MirFunction, header: BlockId, chain: &[BlockId]) -> bool {
+fn region_defs_are_used_outside(
+    function: &MirFunction,
+    header: BlockId,
+    chain: &[BlockId],
+) -> bool {
     let mut defs = std::collections::HashSet::new();
     for slot in std::iter::once(header).chain(chain.iter().copied()) {
         for inst in &function.blocks[slot].instructions {
@@ -565,7 +569,12 @@ fn inst_uses(inst: &MirInst, reads: &mut impl FnMut(ValueId)) {
             reads(*buffer);
             reads(*index);
         }
-        MirInst::BufferStore { buffer, index, value, .. } => {
+        MirInst::BufferStore {
+            buffer,
+            index,
+            value,
+            ..
+        } => {
             reads(*buffer);
             reads(*index);
             reads(*value);

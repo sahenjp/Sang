@@ -184,8 +184,8 @@ fn add3(x, y, z i64) i64 { x + y + z }
         assert_eq!(back_edges(function), 0, "chain loop survived: {main}");
         assert!(has_remainder(function), "closed form missing: {main}");
         for (n, seed) in inputs {
-            let result = jit::execute_with_args(&program, &[n.to_string(), seed.to_string()])
-                .unwrap();
+            let result =
+                jit::execute_with_args(&program, &[n.to_string(), seed.to_string()]).unwrap();
             let expected = oracle(n, seed);
             assert_eq!(result, expected, "main {main}: n {n}, seed {seed}");
         }
@@ -354,8 +354,8 @@ fn main() i64 {
             "the loop must survive: {source}"
         );
         for (n, seed) in [(0i64, 5i64), (1, -9), (17, 3), (100, 12345)] {
-            let result = jit::execute_with_args(&program, &[n.to_string(), seed.to_string()])
-                .unwrap();
+            let result =
+                jit::execute_with_args(&program, &[n.to_string(), seed.to_string()]).unwrap();
             let expected = oracle(n, seed);
             assert_eq!(result, expected, "{source}: n {n}, seed {seed}");
         }

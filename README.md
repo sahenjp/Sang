@@ -115,6 +115,14 @@ produces a value directly and abandons the rest of the block. Captured `mut`
 bindings are written back, so handler state is visible after the block. Call
 sites in functions that never `perform` pay nothing.
 
+That is the protocol for a handler a `perform` can only find at run time. When
+the innermost handler of the performed effect is provably in the same function,
+the compiler emits neither the chain walk nor the frame: effectful helpers are
+inlined until their `perform` sites sit inside the caller's `handle` blocks, the
+`perform` calls the arm directly, and a resuming arm is inlined at the site. The
+frame is only kept when a dynamic dispatch of its effect is still reachable, when
+an arm aborts or escapes, or when the generated shape is not recognised.
+
 ### Generics with monomorphization
 
 ```sg
@@ -174,25 +182,46 @@ file, merged before type checking, and diagnostics keep per-file positions.
 ### Two backends, one MIR
 
 Verified MIR is optimized first: small non-recursive scalar functions are
-inlined, constants are folded, constant branches and the blocks they disable are
-removed, unused pure instructions are dropped and SSA values are compacted. The
-optimized program is verified again with the same checks, ownership included, so
-a rewrite cannot introduce unchecked MIR. Bodies that own handler frames are
-never inlined, because a handler must stay in the function whose stack holds its
-frame. The JIT and the object emitter share one Cranelift lowering, which is why
-`v2 run` and `v2 build` print the same result for every example.
+inlined, then effectful helpers up to a larger 48-instruction limit so their
+`perform` sites land inside the caller's `handle` blocks, constants are folded,
+constant branches and the blocks they disable are removed, unused pure
+instructions are dropped and SSA values are compacted. A `perform` whose
+innermost handler is statically visible is resolved to a direct call, a handler
+frame that nothing can dispatch dynamically is elided, and a counted affine
+accumulation loop is rewritten into its closed form. The optimized program is
+verified again with the same checks, ownership included, so a rewrite cannot
+introduce unchecked MIR. Inlining a callee that owns a `handle` shifts the unwind
+target recorded by its `HandlerEnter` with the splice and retargets the copy's
+abort to the handler active at the call site, so an abort still leaves through
+the right frame. The JIT and the object emitter share one Cranelift lowering,
+which is why `v2 run` and `v2 build` print the same result for every example.
 
 ## Benchmarks
 
+### Fixed-workload record from 5cd09d8
+
+The table in this section is a historical record: every figure below was
+measured at commit `5cd09d8`, before the optimizations described in [What changed
+since 5cd09d8](#what-changed-since-5cd09d8), and the prose around it describes
+the compiler as it was at that commit. It is kept as a record of that commit, not
+as a description of the current backend. Current numbers
+belong to the dynamic suite in
+[bench/v2/dynamic](bench/v2/dynamic/README.md): it passes the trip count and a
+seed on the command line so nothing is constant-foldable, checks every
+implementation against an independent Python oracle before timing anything, and
+reports wall and CPU medians against C++, Rust and an optional older `sangc`
+build given with `--baseline`.
+
 `bench/v2/run.py` builds every implementation of a case once, checks that all of
 them print the same result, discards a warm-up, then times 25 rotating runs of
-each command. The table reports the smallest child CPU time (`user + sys`) of
-those runs. CPU time is used because the host was also running other work (load
-average above 40 on 16 threads), which moved wall time by up to 30% between runs
-while CPU time stayed within about 10% across repeats. Every figure covers a
-whole process, including argument parsing, allocation, initialization and
-printing. Compilation is excluded except in the JIT column, where the compiler
-runs inside the timed process, so its compile time is listed separately.
+each command. The table is the 5cd09d8 measurement: it reports the smallest child
+CPU time (`user + sys`) of those runs. CPU time is used because the host was also
+running other work (load average above 40 on 16 threads), which moved wall time
+by up to 30% between runs while CPU time stayed within about 10% across repeats.
+Every figure covers a whole process, including argument parsing, allocation,
+initialization and printing. Compilation is excluded except in the JIT column,
+where the compiler runs inside the timed process, so its compile time is listed
+separately.
 
 Host: Ryzen 7 5700X (8 cores, 16 threads), Linux, GCC 16.2.1, rustc 1.100.1,
 Cranelift 0.138. C++ is `g++ -std=c++20 -O3 -march=native`; Rust is `rustc -O`.
@@ -214,19 +243,82 @@ there instead of 3.08 ms, so inlining turns 12.2 ms of work into 1.7 ms, about
 seven times faster.
 
 The call chain is also the clearest scalar-versus-vector case. Run for 20M
-iterations to get startup out of the way, Sang takes 20.4 ms, C++ 1.3 ms and
-Rust 1.6 ms: about 1.0 ns per iteration against 0.07 ns, because gcc and LLVM
-turn the loop into vector code and Sang emits one scalar add chain per
-iteration. The dot product shows the same gap with checked access on top. Every
-`a[i]` is a call to a bounds-checked runtime helper, so the whole program costs
-19 ns per element against 13 ns for the C++ version, which gcc vectorizes and
-which is then memory-bound.
+iterations to get startup out of the way, the 5cd09d8 build takes 20.4 ms, C++
+1.3 ms and Rust 1.6 ms: about 1.0 ns per iteration against 0.07 ns, because gcc
+and LLVM turn the loop into vector code and Sang emits one scalar add chain per
+iteration. The dot product shows the same gap with checked access on top. In that
+build every `a[i]` was a call to a bounds-checked runtime helper, so the whole
+program cost 19 ns per element against 13 ns for the C++ version, which gcc
+vectorizes and which is then memory-bound. The current backend applies the
+runtime's exact bounds condition inline and only calls the helper on the failure
+path, so that per-element figure describes the old lowering rather than this one.
 
-The effect row compares real dispatch with a hand-written equivalent. Sang pays
-about 16 ns per resumed `perform` because the handler chain is walked and
-dispatched at run time; the same loop in Sang without effects takes 0.9 ms for
+The effect row compares real dispatch with a hand-written equivalent. The 5cd09d8
+build paid about 16 ns per resumed `perform` because the handler chain was walked
+and dispatched at run time; the same loop in Sang without effects took 0.9 ms for
 1M iterations, and the C++ and Rust versions inline the operation away entirely.
-That is the intended cost of zero-heap handlers, not an accident.
+That was the cost of the dynamic path. It is not what the current compiler emits
+for this shape, because a `perform` whose innermost handler is in the same
+function now calls the arm directly and usually needs no frame at all; the
+section below says what is left of that cost and when.
+
+### What changed since 5cd09d8
+
+Three optimizations landed after the table above. Each one is a pattern match
+with a stated limit, and each keeps the slower general path for whatever it does
+not match, so none of them is a blanket guarantee about generated code.
+
+**Checked numeric lowering.** A buffer read, write or `len` keeps the runtime's
+exact condition — non-null pointer, then `0 <= index < len` — but applies it
+inline and performs the raw access itself; a failure branches to the unchanged
+runtime helper on a cold path, so every diagnostic and exit status is preserved.
+Signed division and remainder by a known positive constant are strength-reduced
+instead of leaving an `idiv`: a power of two becomes a bias-and-shift, anything
+else divides the absolute value by an unsigned reciprocal that is exact over the
+whole `[0, 2^63]` range. A positive constant cannot trap, and the checked
+division blocks in the MIR already routed the trapping operands away, so the
+runtime diagnostics still come from the checks that run first. A zero, negative
+or run-time divisor keeps the trapping `sdiv`/`srem` and its diagnostic.
+
+**Affine loop reduction.** After inlining, a zero-based counted loop whose body
+is a pure wrapping update `acc = acc + a*i + b` is replaced by the closed form
+`acc + a*(n*(n-1)/2) + b*n mod 2^64`, where the triangular factor halves the even
+one of `n` and `n-1`, so the division is exact and cannot trap. Signed `i64`
+arithmetic is a ring modulo 2^64, so the identity holds for any seed, coefficient,
+overflow and trip count up to `i64::MAX`. The body may be a chain of
+single-predecessor blocks, which is exactly what a loop that called pure helpers
+looks like once they are inlined. The rewrite is only attempted when the bound is
+invariant, the index starts at zero and steps by one, the body has exactly one
+accumulator update and no other mutation, call, trap, alias or exit, no value of
+the replaced region is read outside it, and the chain stays within 64 blocks, 256
+instructions, 64 monomials and 8 invariant factors per monomial. A loop that does
+not match stays a loop and keeps its original cost.
+
+**Direct effect handling.** Within one function the handler stack is exactly the
+lexically enclosing `handle` blocks, because a callee unlinks its frames before
+it returns. Effectful helpers up to 48 MIR instructions are therefore inlined so
+their `perform` sites land inside the caller's `handle` blocks; a `perform` whose
+innermost handler is provably in the same function calls that arm directly,
+without the runtime lookup, the unhandled-effect branch or the site comparison;
+and an arm that can only `resume` loses its pending and tag checks, small ones
+being inlined into the perform site so the resumed value never round-trips
+through the frame. A frame then leaves the runtime stack entirely when nothing
+reachable can dispatch its effect dynamically and only its capture slots read it,
+with stored captures moving to a plain local and never-stored ones staying SSA
+values. The full protocol, frame included, is kept when a `perform` can only
+reach the handler at run time (typically the handler sits in a caller), when an
+arm aborts or escapes, or when the generated shape is not recognised. "Two calls
+and a load per resumed `perform`" describes that retained path, not every
+`handle`.
+
+To put a number on the difference rather than only describe it: on the host the
+5cd09d8 table was taken on (Ryzen 7 5700X, GCC 16.2.1, rustc 1.100.1),
+`python3 bench/v2/dynamic/run.py --trials 7` reports wall medians of 1.25 ms for
+`call_loop` against 1.46 ms for C++ and 1.40 ms for Rust, 31.42 ms for
+`dot_product` against 24.57 and 23.95, and 6.21 ms for `effects` against 5.12 and
+5.60. Those are one run of one machine over the dynamic workloads, not the fixed
+workloads of the table above, so read the ratios inside the run; `--baseline` is
+what compares two `sangc` builds on the same host in the same run.
 
 Source size matters when a model writes the program, so here are the same three
 files as characters and as tokens (tiktoken 0.14.0; `o200k_base` counts, and
@@ -238,10 +330,20 @@ files as characters and as tokens (tiktoken 0.14.0; `o200k_base` counts, and
 | Dot product | 120 / 291 | 264 / 781 | 160 / 404 |
 | Effects | 111 / 392 | 147 / 488 | 118 / 393 |
 
-Reproduce with `python3 bench/v2/run.py`, or add
+Reproduce the static record with `python3 bench/v2/run.py`, or add
 `--sangc-noninline PATH` to a compiler built with inlining disabled for the
 inlining row. Token counts come from `uv run --offline --with tiktoken python
-bench/v2/tokens.py`.
+bench/v2/tokens.py`. For current numbers, build and run the dynamic suite:
+
+```sh
+cargo build --release --locked
+python3 bench/v2/dynamic/run.py            # table on stderr, JSON on stdout
+python3 bench/v2/dynamic/run.py --baseline /path/to/older/sangc --trials 20
+```
+
+It needs `g++`, `rustc` and `cc`, refuses to start without them, and checks every
+implementation against its own Python oracle before timing anything, so a fast
+number cannot come from a binary that did less work.
 
 ## Limits
 
@@ -256,12 +358,17 @@ bench/v2/tokens.py`.
   which keeps malformed input from overflowing the process stack.
 - Signed division and remainder are checked; addition, subtraction,
   multiplication and negation wrap in two's complement.
+- The affine loop rewrite and the static handler resolution are structural
+  pattern matches. A loop or a `perform` that does not match keeps its general
+  form, so "closed form" and "direct call" are properties of the matched shapes,
+  not of the language.
 
 ## Development
 
 ```sh
 cargo fmt --check
 cargo test --locked
+cargo test --release --locked --test v2_dynamic_bench   # needs g++ and rustc
 ```
 
 Examples live in [examples/v2](examples/v2); the design notes and the exact
