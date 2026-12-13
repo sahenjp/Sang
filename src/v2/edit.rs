@@ -26,6 +26,8 @@ pub struct ExprInfo {
 fn kind(expr: &HirExpr) -> &'static str {
     match &expr.kind {
         HirExprKind::Struct(_) => "struct",
+        HirExprKind::Variant(..) => "variant",
+        HirExprKind::Match(..) => "match",
         HirExprKind::Field(..) => "field",
         HirExprKind::Int(_) => "int",
         HirExprKind::Var(_) => "variable",
@@ -84,7 +86,13 @@ fn collect_expr(function: &str, expr: &HirExpr, source: &str, out: &mut Vec<Expr
         text,
     });
     match &expr.kind {
-        HirExprKind::Struct(fields) => {
+        HirExprKind::Match(value, arms) => {
+            collect_expr(function, value, source, out);
+            for arm in arms {
+                collect_block(function, &arm.body, source, out);
+            }
+        }
+        HirExprKind::Struct(fields) | HirExprKind::Variant(_, fields) => {
             for (_, value) in fields {
                 collect_expr(function, value, source, out);
             }
@@ -212,7 +220,9 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
             return Some(TargetExpr { expr, context });
         }
         match &expr.kind {
-            HirExprKind::Struct(fields) => fields
+            HirExprKind::Match(value, arms) => find_in_expr(value, local, OperandContext::None)
+                .or_else(|| arms.iter().find_map(|arm| block_expr(&arm.body, local))),
+            HirExprKind::Struct(fields) | HirExprKind::Variant(_, fields) => fields
                 .iter()
                 .find_map(|(_, value)| find_in_expr(value, local, OperandContext::None)),
             HirExprKind::Field(base, _) => find_in_expr(base, local, OperandContext::None),

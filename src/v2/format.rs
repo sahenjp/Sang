@@ -25,6 +25,8 @@ fn is_word(kind: TokenKind) -> bool {
             | TokenKind::Int
             | TokenKind::Fn
             | TokenKind::Struct
+            | TokenKind::Enum
+            | TokenKind::Match
             | TokenKind::Let
             | TokenKind::Mut
             | TokenKind::While
@@ -40,6 +42,7 @@ fn is_operator(kind: TokenKind) -> bool {
     matches!(
         kind,
         TokenKind::Eq
+            | TokenKind::FatArrow
             | TokenKind::Plus
             | TokenKind::Minus
             | TokenKind::Star
@@ -123,9 +126,15 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
             collect_expr_semicolons(left, insert);
             collect_expr_semicolons(right, insert);
         }
-        ExprKind::Call(_, args) => {
+        ExprKind::Call(_, args) | ExprKind::Variant(_, _, args) => {
             for arg in args {
                 collect_expr_semicolons(arg, insert);
+            }
+        }
+        ExprKind::Match(value, arms) => {
+            collect_expr_semicolons(value, insert);
+            for arm in arms {
+                collect_block_semicolons(&arm.body, insert);
             }
         }
         ExprKind::If(condition, then_block, else_block) => {
@@ -147,7 +156,10 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
 /// end with one and block tail expressions never do.
 pub fn format(parsed: &Parsed) -> String {
     fn field_starts(node: &CstNode, starts: &mut Vec<usize>) {
-        if node.kind == NodeKind::Field {
+        if matches!(
+            node.kind,
+            NodeKind::Field | NodeKind::VariantDef | NodeKind::MatchArm
+        ) {
             starts.push(node.span.start);
         }
         for child in &node.children {
@@ -209,7 +221,11 @@ pub fn format(parsed: &Parsed) -> String {
                 depth = depth.saturating_sub(1);
                 indent(&mut out, depth);
                 out.push('}');
-                if depth == 0 && matches!(next_significant, Some(TokenKind::Fn | TokenKind::Struct))
+                if depth == 0
+                    && matches!(
+                        next_significant,
+                        Some(TokenKind::Fn | TokenKind::Struct | TokenKind::Enum)
+                    )
                 {
                     out.push_str("\n\n");
                 } else if next_significant == Some(TokenKind::Else) {
@@ -239,7 +255,7 @@ pub fn format(parsed: &Parsed) -> String {
                 }
                 out.push('[');
             }
-            TokenKind::DotDot | TokenKind::Dot => {
+            TokenKind::DotDot | TokenKind::Dot | TokenKind::ColonColon => {
                 indent(&mut out, depth);
                 out.push_str(&token.text);
             }
@@ -254,6 +270,7 @@ pub fn format(parsed: &Parsed) -> String {
                                 | TokenKind::LBracket
                                 | TokenKind::Comma
                                 | TokenKind::Colon
+                                | TokenKind::FatArrow
                                 | TokenKind::Semicolon
                                 | TokenKind::Eq
                                 | TokenKind::Plus
@@ -279,25 +296,8 @@ pub fn format(parsed: &Parsed) -> String {
             }
             kind if is_word(kind) => {
                 indent(&mut out, depth);
-                let separated = matches!(
-                    previous,
-                    Some(
-                        TokenKind::Ident
-                            | TokenKind::Int
-                            | TokenKind::Fn
-                            | TokenKind::Struct
-                            | TokenKind::Let
-                            | TokenKind::Mut
-                            | TokenKind::While
-                            | TokenKind::For
-                            | TokenKind::In
-                            | TokenKind::If
-                            | TokenKind::Else
-                            | TokenKind::I64Ty
-                            | TokenKind::RParen
-                            | TokenKind::RBracket
-                    )
-                );
+                let separated = previous.is_some_and(is_word)
+                    || matches!(previous, Some(TokenKind::RParen | TokenKind::RBracket));
                 if separated && !out.ends_with(' ') && !out.ends_with('\n') {
                     out.push(' ');
                 }

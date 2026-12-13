@@ -5,7 +5,31 @@ use std::ops::Range;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
     pub functions: Vec<Function>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumDef {
+    pub name: String,
+    pub name_span: Range<usize>,
+    pub variants: Vec<VariantDef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariantDef {
+    pub name: String,
+    pub span: Range<usize>,
+    pub payload: Vec<(ParamType, Range<usize>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchArm {
+    /// None denotes the wildcard pattern.
+    pub pattern: Option<(String, String)>,
+    pub bindings: Vec<(String, Range<usize>)>,
+    pub span: Range<usize>,
+    pub body: Block,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +157,8 @@ pub struct FieldInit {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExprKind {
+    Variant(String, String, Vec<Expr>),
+    Match(Box<Expr>, Vec<MatchArm>),
     Struct(String, Vec<FieldInit>),
     Field(Box<Expr>, String, Range<usize>),
     Int(String),
@@ -179,6 +205,11 @@ impl BinOp {
 pub enum NodeKind {
     Root,
     StructDef,
+    EnumDef,
+    VariantDef,
+    VariantExpr,
+    MatchExpr,
+    MatchArm,
     StructExpr,
     FieldExpr,
     Field,
@@ -269,6 +300,7 @@ pub fn parse(source: &str) -> Result<Parsed> {
     let mut parser = Parser::new(&tokens);
     parser.start(NodeKind::Root);
     let mut structs = Vec::new();
+    let mut enums = Vec::new();
     let mut functions = Vec::new();
     loop {
         parser.eat_trivia();
@@ -279,11 +311,13 @@ pub fn parse(source: &str) -> Result<Parsed> {
             functions.push(parser.function()?);
         } else if parser.at(TokenKind::Struct) {
             structs.push(parser.struct_def()?);
+        } else if parser.at(TokenKind::Enum) {
+            enums.push(parser.enum_def()?);
         } else {
             let span = parser
                 .significant_span()
                 .unwrap_or(source.len()..source.len());
-            return Err(Error::at("expected fn or struct declaration", span));
+            return Err(Error::at("expected fn, struct or enum declaration", span));
         }
     }
     parser.complete();
@@ -313,7 +347,11 @@ pub fn parse(source: &str) -> Result<Parsed> {
         return Err(Error::new("internal lossless token mismatch"));
     }
     Ok(Parsed {
-        program: Program { structs, functions },
+        program: Program {
+            structs,
+            enums,
+            functions,
+        },
         cst,
     })
 }
@@ -360,7 +398,16 @@ fn missing_semicolons_in_expr(expr: &Expr) -> usize {
         ExprKind::Binary(_, left, right) => {
             missing_semicolons_in_expr(left).saturating_add(missing_semicolons_in_expr(right))
         }
-        ExprKind::Call(_, args) => args.iter().map(missing_semicolons_in_expr).sum(),
+        ExprKind::Call(_, args) | ExprKind::Variant(_, _, args) => {
+            args.iter().map(missing_semicolons_in_expr).sum()
+        }
+        ExprKind::Match(value, arms) => {
+            missing_semicolons_in_expr(value)
+                + arms
+                    .iter()
+                    .map(|arm| missing_semicolons_in_block(&arm.body))
+                    .sum::<usize>()
+        }
         ExprKind::If(condition, then_block, else_block) => missing_semicolons_in_expr(condition)
             .saturating_add(missing_semicolons_in_block(then_block))
             .saturating_add(missing_semicolons_in_block(else_block)),
@@ -567,13 +614,13 @@ impl<'a> Parser<'a> {
         Err(Error::at("expected type", span))
     }
 
-    fn field_separator(&mut self) -> Result<()> {
+    fn item_separator(&mut self, items: &str) -> Result<()> {
         let newline = self.eat_trivia();
         if self.eat(TokenKind::Comma) || newline || self.at(TokenKind::RBrace) {
             return Ok(());
         }
         Err(Error::at(
-            "expected comma or newline between fields",
+            format!("expected comma or newline between {items}"),
             self.significant_span()
                 .unwrap_or(self.last_significant_end..self.last_significant_end),
         ))
@@ -597,7 +644,7 @@ impl<'a> Parser<'a> {
                 ty_span,
             });
             self.complete();
-            self.field_separator()?;
+            self.item_separator("fields")?;
         }
         self.expect(TokenKind::RBrace, "}")?;
         self.complete();
@@ -605,6 +652,48 @@ impl<'a> Parser<'a> {
             name,
             name_span,
             fields,
+        })
+    }
+
+    fn payload<T>(&mut self, mut parse: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let mut items = Vec::new();
+        if self.eat(TokenKind::LParen) {
+            loop {
+                items.push(parse(self)?);
+                if !self.eat(TokenKind::Comma) || self.at(TokenKind::RParen) {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen, ")")?;
+        }
+        Ok(items)
+    }
+
+    fn enum_def(&mut self) -> Result<EnumDef> {
+        self.start(NodeKind::EnumDef);
+        self.expect(TokenKind::Enum, "enum")?;
+        let (name, name_span) = self.expect_ident()?;
+        self.expect(TokenKind::LBrace, "{")?;
+        let mut variants = Vec::new();
+        while !self.at(TokenKind::RBrace) {
+            self.eat_trivia();
+            self.start(NodeKind::VariantDef);
+            let (name, span) = self.expect_ident()?;
+            let payload = self.payload(Self::param_type)?;
+            variants.push(VariantDef {
+                name,
+                span,
+                payload,
+            });
+            self.complete();
+            self.item_separator("variants")?;
+        }
+        self.expect(TokenKind::RBrace, "}")?;
+        self.complete();
+        Ok(EnumDef {
+            name,
+            name_span,
+            variants,
         })
     }
 
@@ -1009,7 +1098,7 @@ impl<'a> Parser<'a> {
             let value = self.expr(0, false)?;
             fields.push(FieldInit { name, span, value });
             self.complete();
-            self.field_separator()?;
+            self.item_separator("fields")?;
         }
         let close = self.expect(TokenKind::RBrace, "}")?;
         self.complete();
@@ -1032,6 +1121,18 @@ impl<'a> Parser<'a> {
                 })
             }
             Some(TokenKind::Ident) => {
+                if self.significant_kind(1) == Some(TokenKind::ColonColon) {
+                    self.start(NodeKind::VariantExpr);
+                    let (name, span) = self.expect_ident()?;
+                    self.expect(TokenKind::ColonColon, "::")?;
+                    let (variant, _) = self.expect_ident()?;
+                    let args = self.payload(|p| p.expr(0, false))?;
+                    self.complete();
+                    return Ok(Expr {
+                        kind: ExprKind::Variant(name, variant, args),
+                        span: span.start..self.last_significant_end,
+                    });
+                }
                 // A bare identifier may also end a loop bound or condition.
                 if self.significant_kind(1) == Some(TokenKind::LBrace)
                     && (self.significant_kind(3) == Some(TokenKind::Colon)
@@ -1090,6 +1191,7 @@ impl<'a> Parser<'a> {
                 })
             }
             Some(TokenKind::If) => self.if_expr(),
+            Some(TokenKind::Match) => self.match_expr(),
             Some(TokenKind::Unknown) => {
                 let span = self.significant_span().unwrap_or(0..0);
                 Err(Error::at("unexpected character", span))
@@ -1100,6 +1202,52 @@ impl<'a> Parser<'a> {
             }
             None => Err(Error::new("expected expression")),
         }
+    }
+
+    fn match_expr(&mut self) -> Result<Expr> {
+        self.start(NodeKind::MatchExpr);
+        let start = self.expect(TokenKind::Match, "match")?.span.start;
+        let value = self.expr(0, true)?;
+        self.expect(TokenKind::LBrace, "{")?;
+        let mut arms = Vec::new();
+        while !self.at(TokenKind::RBrace) {
+            self.eat_trivia();
+            self.start(NodeKind::MatchArm);
+            let (name, name_span) = self.expect_ident()?;
+            let (pattern, bindings) = if name == "_" && !self.at(TokenKind::ColonColon) {
+                (None, Vec::new())
+            } else {
+                self.expect(TokenKind::ColonColon, "::")?;
+                let (variant, _) = self.expect_ident()?;
+                (Some((name, variant)), self.payload(Self::expect_ident)?)
+            };
+            let span = name_span.start..self.last_significant_end;
+            self.expect(TokenKind::FatArrow, "=>")?;
+            let body = if self.at(TokenKind::LBrace) {
+                self.block()?
+            } else {
+                let tail = self.expr(0, false)?;
+                Block {
+                    statements: Vec::new(),
+                    span: tail.span.clone(),
+                    tail: Some(tail),
+                }
+            };
+            arms.push(MatchArm {
+                pattern,
+                bindings,
+                span,
+                body,
+            });
+            self.complete();
+            self.item_separator("match arms")?;
+        }
+        let end = self.expect(TokenKind::RBrace, "}")?.span.end;
+        self.complete();
+        Ok(Expr {
+            kind: ExprKind::Match(Box::new(value), arms),
+            span: start..end,
+        })
     }
 
     fn if_expr(&mut self) -> Result<Expr> {

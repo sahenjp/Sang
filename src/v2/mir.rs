@@ -37,6 +37,21 @@ pub struct MirBlock {
 
 #[derive(Clone, Debug)]
 pub enum MirInst {
+    Variant {
+        dst: ValueId,
+        tag: usize,
+        fields: Vec<(usize, ValueId)>,
+    },
+    Tag {
+        dst: ValueId,
+        base: ValueId,
+    },
+    Payload {
+        dst: ValueId,
+        base: ValueId,
+        tag: usize,
+        offset: usize,
+    },
     Struct {
         dst: ValueId,
         fields: Vec<(usize, ValueId)>,
@@ -118,6 +133,9 @@ impl MirInst {
     fn destination(&self) -> Option<ValueId> {
         match self {
             MirInst::Struct { dst, .. }
+            | MirInst::Variant { dst, .. }
+            | MirInst::Tag { dst, .. }
+            | MirInst::Payload { dst, .. }
             | MirInst::FieldGet { dst, .. }
             | MirInst::Const { dst, .. }
             | MirInst::Unary { dst, .. }
@@ -581,7 +599,7 @@ impl Builder {
         env: &mut HashMap<String, VarLoc>,
     ) -> Result<(ValueId, BlockId)> {
         match &expr.kind {
-            HirExprKind::Struct(fields) => {
+            HirExprKind::Struct(fields) | HirExprKind::Variant(_, fields) => {
                 let mut end = current;
                 let mut values = Vec::new();
                 for (offset, field) in fields {
@@ -590,14 +608,83 @@ impl Builder {
                     end = next;
                 }
                 let dst = self.value(expr.ty);
-                self.inst(
-                    end,
+                let inst = if let HirExprKind::Variant(tag, _) = &expr.kind {
+                    MirInst::Variant {
+                        dst,
+                        tag: *tag,
+                        fields: values,
+                    }
+                } else {
                     MirInst::Struct {
                         dst,
                         fields: values,
-                    },
-                );
+                    }
+                };
+                self.inst(end, inst);
                 Ok((dst, end))
+            }
+            HirExprKind::Match(value, arms) => {
+                let (base, mut test) = self.lower_expr(value, current, env)?;
+                let tag = self.value(Type::I64);
+                self.inst(test, MirInst::Tag { dst: tag, base });
+                let merge = self.block();
+                for (i, arm) in arms.iter().enumerate() {
+                    // Exhaustiveness makes the last arm unconditional.
+                    let target = if i + 1 == arms.len() {
+                        test
+                    } else {
+                        let expected = arm
+                            .tag
+                            .ok_or_else(|| Error::new("internal non-final wildcard"))?;
+                        let expected = self.const_int(test, expected as i64);
+                        let condition =
+                            self.binary_inst(test, Type::Bool, BinOp::Eq, tag, expected);
+                        let then_target = self.block();
+                        let else_target = self.block();
+                        self.terminate(
+                            test,
+                            Terminator::Branch {
+                                condition,
+                                then_target,
+                                else_target,
+                                then_args: Vec::new(),
+                                else_args: Vec::new(),
+                            },
+                        )?;
+                        test = else_target;
+                        then_target
+                    };
+                    let mut arm_env = env.clone();
+                    if let Some(tag) = arm.tag {
+                        for (name, offset, ty) in &arm.bindings {
+                            let dst = self.value(*ty);
+                            self.inst(
+                                target,
+                                MirInst::Payload {
+                                    dst,
+                                    base,
+                                    tag,
+                                    offset: *offset,
+                                },
+                            );
+                            arm_env.insert(name.clone(), VarLoc::Ssa(dst));
+                        }
+                    }
+                    let (tail, end) = self.lower_block(&arm.body, target, &mut arm_env)?;
+                    self.terminate(
+                        end,
+                        Terminator::Jump {
+                            target: merge,
+                            args: tail.filter(|_| expr.ty != Type::Unit).into_iter().collect(),
+                        },
+                    )?;
+                }
+                if expr.ty == Type::Unit {
+                    return Ok((self.const_typed(merge, Type::Unit, 0), merge));
+                }
+                let dst = self.value(expr.ty);
+                self.blocks[merge].params.push(dst);
+                Ok((dst, merge))
             }
             HirExprKind::Field(base, offset) => {
                 let (base, end) = self.lower_expr(base, current, env)?;
@@ -848,7 +935,25 @@ fn validate(program: &MirProgram) -> Result<()> {
                 .structs
                 .layouts
                 .get(id)
+                .filter(|layout| layout.variants.is_empty())
                 .ok_or_else(|| Error::new("internal MIR unknown struct"))
+        };
+        let enum_layout = |ty| {
+            let Type::Enum(id) = ty else {
+                return Err(Error::new("internal MIR expected enum"));
+            };
+            program
+                .structs
+                .layouts
+                .get(id)
+                .filter(|layout| !layout.variants.is_empty())
+                .ok_or_else(|| Error::new("internal MIR unknown enum"))
+        };
+        let variant = |ty, tag: usize| {
+            enum_layout(ty)?
+                .variants
+                .get(tag)
+                .ok_or_else(|| Error::new("internal MIR invalid enum tag"))
         };
         let field_type = |ty, offset| {
             layout(ty)?
@@ -861,6 +966,39 @@ fn validate(program: &MirProgram) -> Result<()> {
         for block in &function.blocks {
             for inst in &block.instructions {
                 match inst {
+                    MirInst::Variant { dst, tag, fields } => {
+                        let payload = &variant(value_type(*dst)?, *tag)?.payload;
+                        if fields.len() != payload.len() {
+                            return Err(Error::new("internal MIR enum payload count mismatch"));
+                        }
+                        for (&(offset, value), &(expected, ty)) in fields.iter().zip(payload) {
+                            check_use(value)?;
+                            if offset != expected || value_type(value)? != ty {
+                                return Err(Error::new("internal MIR invalid enum payload"));
+                            }
+                        }
+                    }
+                    MirInst::Tag { dst, base } => {
+                        check_use(*base)?;
+                        enum_layout(value_type(*base)?)?;
+                        if value_type(*dst)? != Type::I64 {
+                            return Err(Error::new("internal MIR tag type mismatch"));
+                        }
+                    }
+                    MirInst::Payload {
+                        dst,
+                        base,
+                        tag,
+                        offset,
+                    } => {
+                        check_use(*base)?;
+                        if !variant(value_type(*base)?, *tag)?
+                            .payload
+                            .contains(&(*offset, value_type(*dst)?))
+                        {
+                            return Err(Error::new("internal MIR invalid enum payload read"));
+                        }
+                    }
                     MirInst::Struct { dst, fields } => {
                         let ty = value_type(*dst)?;
                         let mut seen = std::collections::HashSet::new();

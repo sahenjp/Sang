@@ -163,6 +163,7 @@ fn c_type(ty: Type) -> String {
         Type::Buffer => "sang_buffer *".into(),
         Type::Slice => "const sang_buffer *".into(),
         Type::Struct(id) => format!("sang_struct_{id}"),
+        Type::Enum(id) => format!("sang_enum_{id}"),
     }
 }
 
@@ -201,6 +202,52 @@ impl Emitter {
 
     fn emit_expr(&mut self, expr: &HirExpr, out: &mut String, depth: usize) -> String {
         match &expr.kind {
+            HirExprKind::Variant(tag, fields) => {
+                let dst = self.fresh("sang_t");
+                line(out, depth, format!("{} {dst} = {{0}};", c_type(expr.ty)));
+                line(out, depth, format!("{dst}.tag = {tag};"));
+                for (offset, field) in fields {
+                    let value = self.emit_expr(field, out, depth);
+                    line(
+                        out,
+                        depth,
+                        format!("{dst}.payload.v_{tag}.f_{offset} = {value};"),
+                    );
+                }
+                dst
+            }
+            HirExprKind::Match(value, arms) => {
+                let base = self.emit_expr(value, out, depth);
+                let dst = (expr.ty != Type::Unit).then(|| self.fresh("sang_t"));
+                if let Some(dst) = &dst {
+                    line(out, depth, format!("{} {dst};", c_type(expr.ty)));
+                }
+                line(out, depth, format!("switch ({base}.tag) {{"));
+                for (i, arm) in arms.iter().enumerate() {
+                    if i + 1 == arms.len() {
+                        line(out, depth, "default: {");
+                    } else if let Some(tag) = arm.tag {
+                        line(out, depth, format!("case {tag}: {{"));
+                    }
+                    if let Some(tag) = arm.tag {
+                        for (name, offset, ty) in &arm.bindings {
+                            line(
+                                out,
+                                depth + 1,
+                                format!(
+                                    "{} v_{name} = {base}.payload.v_{tag}.f_{offset};",
+                                    c_type(*ty)
+                                ),
+                            );
+                        }
+                    }
+                    self.emit_block(&arm.body, out, depth + 1, dst.as_deref());
+                    line(out, depth + 1, "break;");
+                    line(out, depth, "}");
+                }
+                line(out, depth, "}");
+                dst.unwrap_or_else(|| literal(0))
+            }
             HirExprKind::Struct(fields) => {
                 let dst = self.fresh("sang_t");
                 line(out, depth, format!("{} {dst} = {{0}};", c_type(expr.ty)));
@@ -438,7 +485,23 @@ impl Emitter {
 fn expr_cost(structs: &Structs, expr: &HirExpr) -> usize {
     structs.words(expr.ty)
         + match &expr.kind {
-            HirExprKind::Struct(fields) => fields.iter().map(|(_, e)| expr_cost(structs, e)).sum(),
+            HirExprKind::Match(value, arms) => {
+                expr_cost(structs, value)
+                    + arms
+                        .iter()
+                        .map(|arm| {
+                            block_cost(structs, &arm.body)
+                                + arm
+                                    .bindings
+                                    .iter()
+                                    .map(|(_, _, ty)| structs.words(*ty))
+                                    .sum::<usize>()
+                        })
+                        .sum::<usize>()
+            }
+            HirExprKind::Struct(fields) | HirExprKind::Variant(_, fields) => {
+                fields.iter().map(|(_, e)| expr_cost(structs, e)).sum()
+            }
             HirExprKind::Field(base, _) => expr_cost(structs, base),
             HirExprKind::ReadByte | HirExprKind::Int(_) | HirExprKind::Var(_) => 0,
             HirExprKind::Unary(_, value)
@@ -494,7 +557,11 @@ fn block_cost(structs: &Structs, block: &HirBlock) -> usize {
 
 fn max_call_args(expr: &HirExpr) -> usize {
     let nested = match &expr.kind {
-        HirExprKind::Struct(fields) => fields
+        HirExprKind::Match(value, arms) => arms
+            .iter()
+            .map(|arm| block_max_call_args(&arm.body))
+            .fold(max_call_args(value), usize::max),
+        HirExprKind::Struct(fields) | HirExprKind::Variant(_, fields) => fields
             .iter()
             .map(|(_, e)| max_call_args(e))
             .max()
@@ -577,6 +644,25 @@ pub fn generate_c(program: &HirProgram) -> String {
     let mut out = RUNTIME.to_owned();
     for (id, layout) in program.structs.layouts.iter().enumerate() {
         writeln!(out, "typedef struct {{").unwrap();
+        if !layout.variants.is_empty() {
+            writeln!(out, "    int64_t tag;").unwrap();
+            if layout.words > 1 {
+                writeln!(out, "    union {{").unwrap();
+                for (tag, variant) in layout.variants.iter().enumerate() {
+                    if variant.payload.is_empty() {
+                        continue;
+                    }
+                    writeln!(out, "        struct {{").unwrap();
+                    for (offset, ty) in &variant.payload {
+                        writeln!(out, "            {} f_{offset};", c_type(*ty)).unwrap();
+                    }
+                    writeln!(out, "        }} v_{tag};").unwrap();
+                }
+                writeln!(out, "    }} payload;").unwrap();
+            }
+            writeln!(out, "}} sang_enum_{id};").unwrap();
+            continue;
+        }
         if layout.fields.is_empty() {
             writeln!(out, "    int64_t empty;").unwrap();
         }

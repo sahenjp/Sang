@@ -186,7 +186,9 @@ extern "C" fn sangc_arg(index: i64) -> i64 {
 
 fn cl_type(ty: Type) -> ir::Type {
     match ty {
-        Type::Struct(_) | Type::I64 | Type::Buffer | Type::Slice | Type::Unit => types::I64,
+        Type::Struct(_) | Type::Enum(_) | Type::I64 | Type::Buffer | Type::Slice | Type::Unit => {
+            types::I64
+        }
         Type::Bool => types::I8,
     }
 }
@@ -197,7 +199,7 @@ fn signature(module: &JITModule, function: &MirFunction) -> ir::Signature {
         sig.params.push(AbiParam::new(cl_type(*ty)));
     }
     sig.params.push(AbiParam::new(types::I64));
-    if matches!(function.return_type, Type::Struct(_)) {
+    if function.return_type.is_aggregate() {
         // The caller owns the result slot. No address into a callee frame escapes.
         sig.params.push(AbiParam::new(types::I64));
     } else {
@@ -214,7 +216,7 @@ fn frame_cost(function: &MirFunction, structs: &Structs) -> i64 {
         .flat_map(|block| block.instructions.iter())
         .map(|inst| match inst {
             MirInst::Call { args, dst, .. } => {
-                args.len() + 1 + usize::from(matches!(function.values[*dst], Type::Struct(_)))
+                args.len() + 1 + usize::from(function.values[*dst].is_aggregate())
             }
             _ => 0,
         })
@@ -248,7 +250,7 @@ fn runtime_ref(
     Ok(module.declare_func_in_func(id, builder.func))
 }
 
-fn struct_slot(builder: &mut FunctionBuilder<'_>, words: usize) -> ir::Value {
+fn aggregate_slot(builder: &mut FunctionBuilder<'_>, words: usize) -> ir::Value {
     let slot = builder.create_sized_stack_slot(ir::StackSlotData::new(
         ir::StackSlotKind::ExplicitSlot,
         (words * 8) as u32,
@@ -257,7 +259,7 @@ fn struct_slot(builder: &mut FunctionBuilder<'_>, words: usize) -> ir::Value {
     builder.ins().stack_addr(types::I64, slot, 0)
 }
 
-// Struct SSA values point at immutable snapshots. Mutable locals and return
+// Aggregate SSA values point at immutable snapshots. Mutable locals and return
 // destinations have independent storage, including across loop backedges.
 fn store_value(
     module: &JITModule,
@@ -268,7 +270,7 @@ fn store_value(
     value: ir::Value,
 ) {
     let flags = ir::MemFlagsData::new();
-    if matches!(ty, Type::Struct(_)) {
+    if ty.is_aggregate() {
         builder.emit_small_memory_copy(
             module.target_config(),
             dest,
@@ -319,7 +321,9 @@ fn compile_function(
             prologue_args.push(builder.append_block_param(prologue, cl_type(*ty)));
         }
         let prologue_fuel = builder.append_block_param(prologue, types::I64);
-        let result_ptr = matches!(function.return_type, Type::Struct(_))
+        let result_ptr = function
+            .return_type
+            .is_aggregate()
             .then(|| builder.append_block_param(prologue, types::I64));
         let mut values: HashMap<ValueId, ir::Value> = HashMap::new();
         for (block_index, mir_block) in function.blocks.iter().enumerate() {
@@ -343,8 +347,8 @@ fn compile_function(
 
         builder.switch_to_block(prologue);
         for (&variable, &ty) in locals.iter().zip(&function.locals) {
-            if matches!(ty, Type::Struct(_)) {
-                let slot = struct_slot(&mut builder, structs.words(ty));
+            if ty.is_aggregate() {
+                let slot = aggregate_slot(&mut builder, structs.words(ty));
                 builder.def_var(variable, slot);
             }
         }
@@ -375,9 +379,28 @@ fn compile_function(
             builder.switch_to_block(blocks[block_index]);
             for inst in &mir_block.instructions {
                 match inst {
-                    MirInst::Struct { dst, fields } => {
-                        let slot = struct_slot(&mut builder, structs.words(function.values[*dst]));
-                        if fields.is_empty() {
+                    MirInst::Struct { dst, fields } | MirInst::Variant { dst, fields, .. } => {
+                        let words = structs.words(function.values[*dst]);
+                        let slot = aggregate_slot(&mut builder, words);
+                        if let MirInst::Variant { tag, .. } = inst {
+                            let tag = builder.ins().iconst(types::I64, *tag as i64);
+                            builder.ins().store(ir::MemFlagsData::new(), tag, slot, 0);
+                            // Whole-value copies also cover the inactive payload suffix.
+                            let used = fields.last().map_or(1, |&(offset, id)| {
+                                offset + structs.words(function.values[id])
+                            });
+                            if used < words {
+                                let padding = builder.ins().iadd_imm_s(slot, (used * 8) as i64);
+                                builder.emit_small_memset(
+                                    module.target_config(),
+                                    padding,
+                                    0,
+                                    ((words - used) * 8) as u64,
+                                    8,
+                                    ir::MemFlagsData::new(),
+                                );
+                            }
+                        } else if fields.is_empty() {
                             let zero = builder.ins().iconst(types::I64, 0);
                             builder.ins().store(ir::MemFlagsData::new(), zero, slot, 0);
                         }
@@ -394,10 +417,22 @@ fn compile_function(
                         }
                         values.insert(*dst, slot);
                     }
-                    MirInst::FieldGet { dst, base, offset } => {
+                    MirInst::Tag { dst, base } => {
+                        let tag = builder.ins().load(
+                            types::I64,
+                            ir::MemFlagsData::new(),
+                            values[base],
+                            0,
+                        );
+                        values.insert(*dst, tag);
+                    }
+                    MirInst::Payload {
+                        dst, base, offset, ..
+                    }
+                    | MirInst::FieldGet { dst, base, offset } => {
                         let address = builder.ins().iadd_imm_s(values[base], (offset * 8) as i64);
                         let ty = function.values[*dst];
-                        let value = if matches!(ty, Type::Struct(_)) {
+                        let value = if ty.is_aggregate() {
                             address
                         } else {
                             let word =
@@ -494,8 +529,8 @@ fn compile_function(
                         }
                         call_args.push(fuel);
                         let ty = function.values[*dst];
-                        let result = if matches!(ty, Type::Struct(_)) {
-                            let slot = struct_slot(&mut builder, structs.words(ty));
+                        let result = if ty.is_aggregate() {
+                            let slot = aggregate_slot(&mut builder, structs.words(ty));
                             call_args.push(slot);
                             builder.ins().call(local_callee, &call_args);
                             slot
@@ -512,8 +547,8 @@ fn compile_function(
                             .ok_or_else(|| Error::new("internal invalid MIR local"))?;
                         let value = builder.use_var(variable);
                         let ty = function.values[*dst];
-                        let snapshot = if matches!(ty, Type::Struct(_)) {
-                            let slot = struct_slot(&mut builder, structs.words(ty));
+                        let snapshot = if ty.is_aggregate() {
+                            let slot = aggregate_slot(&mut builder, structs.words(ty));
                             store_value(module, &mut builder, structs, ty, slot, value);
                             slot
                         } else {
@@ -531,7 +566,7 @@ fn compile_function(
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
                         let ty = function.locals[*local];
-                        if matches!(ty, Type::Struct(_)) {
+                        if ty.is_aggregate() {
                             let slot = builder.use_var(variable);
                             store_value(module, &mut builder, structs, ty, slot, value);
                         } else {

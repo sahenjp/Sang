@@ -25,7 +25,7 @@ struct OwnershipState {
     allocs: Vec<AllocState>,
     values: Vec<RefState>,
     locals: Vec<RefState>,
-    initialized_structs: Vec<bool>,
+    initialized_aggregates: Vec<bool>,
 }
 
 struct Allocation {
@@ -89,9 +89,9 @@ fn merge_state(left: &mut OwnershipState, right: &OwnershipState) -> bool {
     }
     // A partial write is legal only after a whole value was stored on every path.
     for (current, incoming) in left
-        .initialized_structs
+        .initialized_aggregates
         .iter_mut()
-        .zip(&right.initialized_structs)
+        .zip(&right.initialized_aggregates)
     {
         if *current && !incoming {
             *current = false;
@@ -209,10 +209,17 @@ fn transfer_inst(
             }
         }
         MirInst::FieldSet { local, .. } | MirInst::LocalGet { local, .. }
-            if matches!(function.locals[*local], Type::Struct(_)) =>
+            if function.locals[*local].is_aggregate() =>
         {
-            if validate && !state.initialized_structs[*local] {
-                return Err(error("internal MIR access to uninitialized struct local"));
+            if validate && !state.initialized_aggregates[*local] {
+                let kind = if matches!(function.locals[*local], Type::Enum(_)) {
+                    "enum"
+                } else {
+                    "struct"
+                };
+                return Err(error(format!(
+                    "internal MIR access to uninitialized {kind} local"
+                )));
             }
         }
         MirInst::LocalGet { dst, local } => {
@@ -224,8 +231,8 @@ fn transfer_inst(
             }
         }
         MirInst::LocalSet { local, value } => {
-            if matches!(function.locals[*local], Type::Struct(_)) {
-                state.initialized_structs[*local] = true;
+            if function.locals[*local].is_aggregate() {
+                state.initialized_aggregates[*local] = true;
             } else if value_type(function, *value) == Some(Type::Buffer) {
                 live_ref(state, function, *value, "local store", validate)?;
                 let incoming = ref_state(state, *value);
@@ -359,6 +366,9 @@ fn transfer_inst(
         // Layouts contain only plain values. Copies and field writes cannot
         // transfer a buffer owner or extend a borrow.
         MirInst::Struct { .. }
+        | MirInst::Variant { .. }
+        | MirInst::Tag { .. }
+        | MirInst::Payload { .. }
         | MirInst::FieldGet { .. }
         | MirInst::FieldSet { .. }
         | MirInst::Const { .. }
@@ -443,7 +453,7 @@ fn initial_state(function: &MirFunction, model: &Model) -> OwnershipState {
         allocs: vec![AllocState::Dead; model.allocations.len()],
         values: vec![RefState::Never; function.values.len()],
         locals: vec![RefState::Never; function.locals.len()],
-        initialized_structs: vec![false; function.locals.len()],
+        initialized_aggregates: vec![false; function.locals.len()],
     };
     for (allocation, allocation_model) in model.allocations.iter().enumerate() {
         if allocation_model.parameter {
@@ -619,7 +629,7 @@ fn note_use(
 ) {
     if matches!(
         value_type(function, value),
-        Some(Type::Buffer | Type::Struct(_))
+        Some(Type::Buffer | Type::Struct(_) | Type::Enum(_))
     ) {
         uses.push((value, position));
     }
@@ -637,12 +647,14 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
                 order: inst_index + 1,
             };
             match inst {
-                MirInst::Struct { fields, .. } => {
+                MirInst::Struct { fields, .. } | MirInst::Variant { fields, .. } => {
                     for (_, value) in fields {
                         uses.push((*value, position));
                     }
                 }
-                MirInst::FieldGet { base, .. } => note_use(function, &mut uses, *base, position),
+                MirInst::Tag { base, .. }
+                | MirInst::Payload { base, .. }
+                | MirInst::FieldGet { base, .. } => note_use(function, &mut uses, *base, position),
                 MirInst::FieldSet { value, .. } => uses.push((*value, position)),
                 MirInst::Unary { value, .. } => note_use(function, &mut uses, *value, position),
                 MirInst::Binary { left, right, .. } => {
@@ -713,6 +725,7 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
             let subject = match value_type(function, value) {
                 Some(Type::Buffer) => "owned buffer allocation or definition",
                 Some(Type::Struct(_)) => "struct definition",
+                Some(Type::Enum(_)) => "enum definition",
                 _ => "field value definition",
             };
             return Err(error(format!(
@@ -1095,6 +1108,44 @@ mod tests {
         let parsed = syntax::parse(source).unwrap();
         let hir = hir::lower(&parsed.program).unwrap();
         build(&hir).unwrap()
+    }
+
+    #[test]
+    fn enum_local_requires_initialization_in_every_match_arm() {
+        let mut mir = build_source(
+            "enum E { A, B }
+             fn main() i64 {
+                 mut e = E::A
+                 match E::B { E::A => { e = E::B }, E::B => {} }
+                 match e { E::A => 0, E::B => 1 }
+             }",
+        );
+        mir.functions[0].blocks[0]
+            .instructions
+            .retain(|inst| !matches!(inst, MirInst::LocalSet { .. }));
+        let err = validate(&mir).unwrap_err();
+        assert!(err.message.contains("uninitialized enum local"), "{err}");
+    }
+
+    #[test]
+    fn enum_payload_cannot_read_the_tag_or_another_variants_field() {
+        let original = build_source(
+            "enum E { A(i64), B }
+             fn main() i64 { match E::A(3) { E::A(n) => n, E::B => 0 } }",
+        );
+        for (invalid_tag, invalid_offset) in [(0, 0), (1, 1)] {
+            let mut mir = original.clone();
+            for block in &mut mir.functions[0].blocks {
+                for inst in &mut block.instructions {
+                    if let MirInst::Payload { tag, offset, .. } = inst {
+                        *tag = invalid_tag;
+                        *offset = invalid_offset;
+                    }
+                }
+            }
+            let err = validate(&mir).unwrap_err();
+            assert!(err.message.contains("invalid enum payload read"), "{err}");
+        }
     }
 
     #[test]

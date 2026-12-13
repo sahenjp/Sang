@@ -1,7 +1,7 @@
 use super::error::{Error, Result};
 use super::syntax::{
-    Assign, BinOp, Block, Expr, ExprKind, For, Function, IndexAssign, Let, ParamType, Program,
-    UnaryOp,
+    Assign, BinOp, Block, Expr, ExprKind, For, Function, IndexAssign, Let, MatchArm, Param,
+    ParamType, Program, UnaryOp, VariantDef,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -10,6 +10,7 @@ use std::ops::Range;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
     Struct(usize),
+    Enum(usize),
     I64,
     Bool,
     Buffer,
@@ -17,9 +18,16 @@ pub enum Type {
     Unit,
 }
 
+impl Type {
+    pub fn is_aggregate(self) -> bool {
+        matches!(self, Type::Struct(_) | Type::Enum(_))
+    }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Type::Enum(id) => write!(f, "enum #{id}"),
             Type::Struct(id) => write!(f, "struct #{id}"),
             Type::I64 => f.write_str("i64"),
             Type::Bool => f.write_str("bool"),
@@ -30,19 +38,27 @@ impl fmt::Display for Type {
     }
 }
 
-/// Structs are plain values. Only scalars and other plain values may be
+/// Structs and enums are plain values. Only scalars and other plain values may be
 /// embedded, so neither a borrowed slice nor an owned buffer can escape.
 #[derive(Clone, Debug, Default)]
 pub struct Structs {
     pub layouts: Vec<Layout>,
-    ids: HashMap<String, usize>,
+    ids: HashMap<String, Type>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub name: String,
     pub fields: Vec<Field>,
+    /// Nonempty for enums. The index is the tag in word zero.
+    pub variants: Vec<Variant>,
     pub words: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Variant {
+    pub name: String,
+    pub payload: Vec<(usize, Type)>,
 }
 
 #[derive(Clone, Debug)]
@@ -56,14 +72,14 @@ pub struct Field {
 impl Structs {
     pub fn words(&self, ty: Type) -> usize {
         match ty {
-            Type::Struct(id) => self.layouts[id].words,
+            Type::Struct(id) | Type::Enum(id) => self.layouts[id].words,
             _ => 1,
         }
     }
 
     pub fn type_name(&self, ty: Type) -> String {
         match ty {
-            Type::Struct(id) => self.layouts[id].name.clone(),
+            Type::Struct(id) | Type::Enum(id) => self.layouts[id].name.clone(),
             _ => ty.to_string(),
         }
     }
@@ -76,7 +92,6 @@ impl Structs {
                 .ids
                 .get(name)
                 .copied()
-                .map(Type::Struct)
                 .ok_or_else(|| Error::at(format!("unknown type {name}"), span)),
         }
     }
@@ -96,82 +111,180 @@ impl Structs {
             .ok_or_else(|| Error::at(format!("unknown field {name} on {}", layout.name), span))
     }
 
+    fn variant(
+        &self,
+        name: &str,
+        variant: &str,
+        arity: usize,
+        span: Range<usize>,
+    ) -> Result<(Type, usize, &Variant)> {
+        let Some(&ty @ Type::Enum(id)) = self.ids.get(name) else {
+            return Err(Error::at(format!("unknown enum {name}"), span));
+        };
+        let Some((tag, def)) = self.layouts[id]
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.name == variant)
+        else {
+            return Err(Error::at(
+                format!("unknown variant {name}::{variant}"),
+                span,
+            ));
+        };
+        if arity != def.payload.len() {
+            return Err(Error::at(
+                format!(
+                    "{name}::{variant} expects {} payload values, got {arity}",
+                    def.payload.len()
+                ),
+                span,
+            ));
+        }
+        Ok((ty, tag, def))
+    }
+
+    fn member_type(&self, ty: &ParamType, span: &Range<usize>, kind: &str) -> Result<Type> {
+        match ty {
+            ParamType::Named(name) if name == "bool" => Ok(Type::Bool),
+            ParamType::SliceI64 => Err(Error::at(
+                format!("{kind} fields cannot contain borrowed slices"),
+                span.clone(),
+            )),
+            _ => self.resolve(ty, span.clone()),
+        }
+    }
+
     fn collect(program: &Program) -> Result<Self> {
+        enum Members<'a> {
+            Fields(&'a [Param]),
+            Variants(&'a [VariantDef]),
+        }
+        let mut pending: Vec<_> = program
+            .structs
+            .iter()
+            .map(|d| (&d.name, &d.name_span, Members::Fields(&d.fields)))
+            .chain(
+                program
+                    .enums
+                    .iter()
+                    .map(|d| (&d.name, &d.name_span, Members::Variants(&d.variants))),
+            )
+            .collect();
         let mut names = HashSet::new();
-        for def in &program.structs {
-            if def.name == "bool" {
+        for &(name, span, ref members) in &pending {
+            let kind = match members {
+                Members::Fields(_) => "struct",
+                Members::Variants(_) => "enum",
+            };
+            if name == "bool" {
                 return Err(Error::at(
-                    "struct name bool is reserved",
-                    def.name_span.clone(),
+                    format!("{kind} name bool is reserved"),
+                    span.clone(),
                 ));
             }
-            if !names.insert(def.name.as_str()) {
-                return Err(Error::at(
-                    format!("duplicate struct {}", def.name),
-                    def.name_span.clone(),
-                ));
+            if !names.insert(name) {
+                return Err(Error::at(format!("duplicate {kind} {name}"), span.clone()));
             }
         }
         let mut result = Self::default();
-        // Resolve dependencies first, also giving C declarations a legal order.
-        let mut pending: Vec<_> = program.structs.iter().collect();
+        // Resolve both kinds together so nested by-value C types precede their uses.
         while !pending.is_empty() {
             let count = pending.len();
             let mut deferred = Vec::new();
-            for def in pending {
-                if def.fields.iter().any(|f| {
-                    matches!(&f.ty, ParamType::Named(name)
-                    if names.contains(name.as_str()) && !result.ids.contains_key(name))
-                }) {
-                    deferred.push(def);
+            for (name, span, members) in pending {
+                let unresolved = |ty: &ParamType| matches!(ty, ParamType::Named(n) if names.contains(n) && !result.ids.contains_key(n));
+                let wait = match members {
+                    Members::Fields(fields) => fields.iter().any(|f| unresolved(&f.ty)),
+                    Members::Variants(variants) => variants
+                        .iter()
+                        .any(|v| v.payload.iter().any(|(ty, _)| unresolved(ty))),
+                };
+                if wait {
+                    deferred.push((name, span, members));
                     continue;
                 }
-                let mut fields = Vec::new();
                 let mut seen = HashSet::new();
-                let mut words = 0;
-                for field in &def.fields {
-                    if !seen.insert(&field.name) {
-                        return Err(Error::at(
-                            format!("duplicate field {}", field.name),
-                            field.span.clone(),
-                        ));
+                let mut layout = Layout {
+                    name: name.clone(),
+                    fields: Vec::new(),
+                    variants: Vec::new(),
+                    words: 0,
+                };
+                let id = result.layouts.len();
+                let ty = match members {
+                    Members::Fields(fields) => {
+                        for field in fields {
+                            if !seen.insert(&field.name) {
+                                return Err(Error::at(
+                                    format!("duplicate field {}", field.name),
+                                    field.span.clone(),
+                                ));
+                            }
+                            let ty = result.member_type(&field.ty, &field.ty_span, "struct")?;
+                            layout.fields.push(Field {
+                                name: field.name.clone(),
+                                ty,
+                                offset: layout.words,
+                            });
+                            layout.words += result.words(ty);
+                        }
+                        layout.words = layout.words.max(1);
+                        Type::Struct(id)
                     }
-                    let ty = match &field.ty {
-                        ParamType::Named(name) if name == "bool" => Type::Bool,
-                        ty => result.resolve(ty, field.ty_span.clone())?,
+                    Members::Variants(variants) => {
+                        if variants.is_empty() {
+                            return Err(Error::at(
+                                "enum must have at least one variant",
+                                span.clone(),
+                            ));
+                        }
+                        for variant in variants {
+                            if !seen.insert(&variant.name) {
+                                return Err(Error::at(
+                                    format!("duplicate variant {name}::{}", variant.name),
+                                    variant.span.clone(),
+                                ));
+                            }
+                            let mut payload = Vec::new();
+                            let mut words = 1;
+                            for (ty, ty_span) in &variant.payload {
+                                let ty = result.member_type(ty, ty_span, "enum")?;
+                                payload.push((words, ty));
+                                words += result.words(ty);
+                            }
+                            layout.words = layout.words.max(words);
+                            layout.variants.push(Variant {
+                                name: variant.name.clone(),
+                                payload,
+                            });
+                        }
+                        Type::Enum(id)
+                    }
+                };
+                if layout.words > 1024 {
+                    let kind = if layout.variants.is_empty() {
+                        "struct"
+                    } else {
+                        "enum"
                     };
-                    if ty == Type::Slice {
-                        return Err(Error::at(
-                            "struct fields cannot contain borrowed slices",
-                            field.ty_span.clone(),
-                        ));
-                    }
-                    fields.push(Field {
-                        name: field.name.clone(),
-                        ty,
-                        offset: words,
-                    });
-                    words += result.words(ty);
-                    // Repeated nesting can otherwise grow exponentially within the token limit.
-                    if words > 1024 {
-                        return Err(Error::at(
-                            "struct exceeds 1024 word limit",
-                            def.name_span.clone(),
-                        ));
-                    }
+                    return Err(Error::at(
+                        format!("{kind} exceeds 1024 word limit"),
+                        span.clone(),
+                    ));
                 }
-                result.ids.insert(def.name.clone(), result.layouts.len());
-                result.layouts.push(Layout {
-                    name: def.name.clone(),
-                    fields,
-                    words: words.max(1),
-                });
+                result.ids.insert(name.clone(), ty);
+                result.layouts.push(layout);
             }
             if deferred.len() == count {
-                let def = deferred[0];
+                let (name, span, members) = &deferred[0];
+                let kind = match members {
+                    Members::Fields(_) => "struct",
+                    Members::Variants(_) => "enum",
+                };
                 return Err(Error::at(
-                    format!("recursive struct layout involving {}", def.name),
-                    def.name_span.clone(),
+                    format!("recursive {kind} layout involving {name}"),
+                    (*span).clone(),
                 ));
             }
             pending = deferred;
@@ -257,7 +370,16 @@ pub struct HirExpr {
 }
 
 #[derive(Clone, Debug)]
+pub struct HirMatchArm {
+    pub tag: Option<usize>,
+    pub bindings: Vec<(String, usize, Type)>,
+    pub body: HirBlock,
+}
+
+#[derive(Clone, Debug)]
 pub enum HirExprKind {
+    Variant(usize, Vec<(usize, HirExpr)>),
+    Match(Box<HirExpr>, Vec<HirMatchArm>),
     /// Keep initializer evaluation in source order, paired with layout offsets.
     Struct(Vec<(usize, HirExpr)>),
     Field(Box<HirExpr>, usize),
@@ -602,8 +724,33 @@ impl Lowering<'_> {
     ) -> Result<HirExpr> {
         let span = expr.span.clone();
         let (ty, kind) = match &expr.kind {
+            ExprKind::Variant(name, variant, args) => {
+                let (ty, tag, def) =
+                    self.structs
+                        .variant(name, variant, args.len(), span.clone())?;
+                let mut fields = Vec::new();
+                for (i, (arg, &(offset, expected))) in args.iter().zip(&def.payload).enumerate() {
+                    let value = self.lower_expr(arg, scopes, format!("{id}.arg{i}"), false)?;
+                    if value.ty != expected {
+                        return Err(Error::at(
+                            format!(
+                                "{name}::{variant} argument {} expects {}, got {}",
+                                i + 1,
+                                self.structs.type_name(expected),
+                                self.structs.type_name(value.ty)
+                            ),
+                            value.span,
+                        ));
+                    }
+                    fields.push((offset, value));
+                }
+                (ty, HirExprKind::Variant(tag, fields))
+            }
+            ExprKind::Match(value, arms) => {
+                self.lower_match(value, arms, scopes, &id, span.clone())?
+            }
             ExprKind::Struct(name, fields) => {
-                let Some(&index) = self.structs.ids.get(name) else {
+                let Some(&Type::Struct(index)) = self.structs.ids.get(name) else {
                     return Err(Error::at(format!("unknown struct {name}"), span));
                 };
                 let ty = Type::Struct(index);
@@ -702,7 +849,7 @@ impl Lowering<'_> {
                 }
                 if matches!(
                     left.ty,
-                    Type::Buffer | Type::Slice | Type::Unit | Type::Struct(_)
+                    Type::Buffer | Type::Slice | Type::Unit | Type::Struct(_) | Type::Enum(_)
                 ) {
                     return Err(Error::at(
                         format!(
@@ -808,6 +955,114 @@ impl Lowering<'_> {
             }
         };
         Ok(HirExpr { id, ty, kind, span })
+    }
+
+    fn lower_match(
+        &self,
+        value: &Expr,
+        arms: &[MatchArm],
+        scopes: &mut Vec<HashMap<String, Binding>>,
+        id: &str,
+        span: Range<usize>,
+    ) -> Result<(Type, HirExprKind)> {
+        let value = self.lower_expr(value, scopes, format!("{id}.value"), false)?;
+        let Type::Enum(index) = value.ty else {
+            return Err(Error::at(
+                format!(
+                    "match expects an enum, got {}",
+                    self.structs.type_name(value.ty)
+                ),
+                value.span,
+            ));
+        };
+        let layout = &self.structs.layouts[index];
+        let mut seen = HashSet::new();
+        let mut wildcard = false;
+        let mut result = None;
+        let mut lowered = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            if wildcard {
+                return Err(Error::at(
+                    "unreachable match arm after wildcard",
+                    arm.span.clone(),
+                ));
+            }
+            let mut bindings = Vec::new();
+            scopes.push(HashMap::new());
+            let tag = if let Some((name, variant)) = &arm.pattern {
+                let (ty, tag, def) =
+                    self.structs
+                        .variant(name, variant, arm.bindings.len(), arm.span.clone())?;
+                if ty != value.ty {
+                    return Err(Error::at(
+                        format!("match pattern expects {}, got {name}", layout.name),
+                        arm.span.clone(),
+                    ));
+                }
+                if !seen.insert(tag) {
+                    return Err(Error::at(
+                        format!("duplicate match arm {name}::{variant}"),
+                        arm.span.clone(),
+                    ));
+                }
+                for ((binding, span), &(offset, ty)) in arm.bindings.iter().zip(&def.payload) {
+                    if binding != "_" {
+                        self.bind(scopes, binding, ty, false, span.clone())?;
+                        bindings.push((binding.clone(), offset, ty));
+                    }
+                }
+                Some(tag)
+            } else {
+                wildcard = true;
+                None
+            };
+            let (body, ty) = self.lower_block(&arm.body, scopes, &format!("{id}.arm{i}"))?;
+            scopes.pop();
+            if matches!(ty, Type::Buffer | Type::Slice) {
+                return Err(Error::at(
+                    format!("match arms cannot produce {ty}"),
+                    arm.body.span.clone(),
+                ));
+            }
+            if let Some(expected) = result {
+                if expected != ty {
+                    return Err(Error::at(
+                        format!(
+                            "match arms differ: {} and {}",
+                            self.structs.type_name(expected),
+                            self.structs.type_name(ty)
+                        ),
+                        arm.body.span.clone(),
+                    ));
+                }
+            }
+            result = Some(ty);
+            lowered.push(HirMatchArm {
+                tag,
+                bindings,
+                body,
+            });
+        }
+        if !wildcard {
+            if let Some((_, missing)) = layout
+                .variants
+                .iter()
+                .enumerate()
+                .find(|(tag, _)| !seen.contains(tag))
+            {
+                return Err(Error::at(
+                    format!(
+                        "non-exhaustive match: missing {}::{}",
+                        layout.name, missing.name
+                    ),
+                    span,
+                ));
+            }
+        }
+        Ok((
+            result.expect("exhaustive match on a nonempty enum"),
+            HirExprKind::Match(Box::new(value), lowered),
+        ))
     }
 
     fn lower_call(
