@@ -1,0 +1,35 @@
+fn print_line(s str) i64 {
+    for i in 0..str_len(s) {
+        write_byte(str_byte_at(s, i))
+    }
+    write_byte(10)
+}
+
+fn sum(text str) str {
+    let size = str_len(text)
+    mut start = 0
+    mut total = 0
+    mut valid = true
+    while start < size {
+        mut end = start
+        while if end < size { str_byte_at(text, end) != 10 } else { false } {
+            end = end + 1
+        }
+        match parse_int(str_slice(text, start, end)) {
+            Result::Ok(n) => { total = total + n; start = end + 1; 0 },
+            Result::Err(_) => { valid = false; start = size; 0 },
+        }
+    }
+    if valid { int_to_str(total) } else { "invalid integer" }
+}
+
+fn main() i64 !io {
+    if args_len() == 2 {
+        match read_file(arg_at(1)) {
+            Result::Ok(text) => print_line(sum(text)),
+            Result::Err(message) => print_line(message),
+        }
+    } else {
+        print_line("usage: sg_sum FILE")
+    }
+}

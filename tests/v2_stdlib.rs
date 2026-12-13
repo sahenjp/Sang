@@ -264,3 +264,100 @@ fn wc_counts_newlines_and_bytes_including_unterminated_text() {
     });
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn byte_at_returns_unsigned_utf8_bytes_and_checks_bounds() {
+    both(
+        r#"fn main() i64 { str_byte_at("a🍎", 1) * 1000 + str_byte_at("a🍎", 4) }"#,
+        |out, _| success(out, "240142\n"),
+    );
+    for index in ["-1", "3"] {
+        both(
+            &format!(r#"fn main() i64 {{ str_byte_at("abc", {index}); 0 }}"#),
+            |out, _| {
+                assert_eq!(out.status.code(), Some(1));
+                assert!(String::from_utf8_lossy(&out.stderr)
+                    .contains("str_byte_at index out of bounds"));
+            },
+        );
+    }
+}
+
+#[test]
+fn decimal_conversions_cover_signed_limits_and_loop_lifetimes() {
+    both(
+        r#"
+fn check(s str, n i64) i64 {
+    match parse_int(s) {
+        Result::Ok(value) => if value == n { 1 } else { 0 },
+        _ => 0,
+    }
+}
+fn same(s str, n i64) i64 {
+    if str_eq(int_to_str(n), s) { check(s, n) } else { 0 }
+}
+fn main() i64 {
+    let max = 9223372036854775807
+    let min = 0 - max - 1
+    mut saved = ""
+    for i in 0..10 { saved = int_to_str(min + i) }
+    same("0", 0) + same("-42", -42) + same("9223372036854775807", max) +
+    same("-9223372036854775808", min) + check("+007", 7) + check(saved, min + 9)
+}"#,
+        |out, _| success(out, "6\n"),
+    );
+}
+
+#[test]
+fn formatting_alone_enables_loop_cleanup() {
+    // With no other allocating calls, int_to_str must trigger loop regions.
+    both_args(
+        r#"
+fn main() i64 {
+    mut last = ""
+    for i in 0..4000000 { last = int_to_str(i) }
+    if str_eq(last, "3999999") { 1 } else { 0 }
+}"#,
+        &[],
+        true,
+        |out, _| success(out, "1\n"),
+    );
+}
+
+#[test]
+fn parse_int_rejects_malformed_and_out_of_range_inputs() {
+    both(
+        r#"
+fn rejected(s str) i64 {
+    match parse_int(s) {
+        Result::Err(message) => if str_eq(message, "invalid integer") { 1 } else { 0 },
+        _ => 0,
+    }
+}
+fn main() i64 {
+    rejected("") + rejected("+") + rejected("-") + rejected(" 1") + rejected("1 ") +
+    rejected("12x") + rejected("1_0") + rejected("9223372036854775808") +
+    rejected("-9223372036854775809") + rejected(str_slice("🍎", 0, 1))
+}"#,
+        |out, _| success(out, "10\n"),
+    );
+}
+
+#[test]
+fn sum_reads_signed_lines_and_reports_invalid_input() {
+    let sum = include_str!("../examples/v2/sg_sum.sg");
+    both(sum, |out, _| success(out, "usage: sg_sum FILE\n"));
+    let path = std::env::temp_dir().join(format!("sang sum {}.txt", std::process::id()));
+    for (data, expected) in [
+        ("12\n-25\n+3", "-10\n"),
+        ("40\n2\n", "42\n"),
+        ("", "0\n"),
+        ("1\n\n2", "invalid integer\n"),
+    ] {
+        fs::write(&path, data).unwrap();
+        both_args(sum, &[path.to_str().unwrap()], false, |out, _| {
+            success(out, expected)
+        });
+    }
+    fs::remove_file(path).unwrap();
+}

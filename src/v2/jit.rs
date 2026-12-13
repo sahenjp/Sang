@@ -291,6 +291,26 @@ extern "C" fn str_len(s: i64) -> i64 {
     unsafe { bytes(s).len() as i64 }
 }
 
+extern "C" fn str_byte_at(s: i64, idx: i64) -> i64 {
+    unsafe { bytes(s) }
+        .get(idx as usize)
+        .copied()
+        .map(i64::from)
+        .unwrap_or_else(|| runtime_exit("str_byte_at index out of bounds"))
+}
+
+extern "C" fn int_to_str(n: i64) -> i64 {
+    keep_string(CString::new(n.to_string()).unwrap())
+}
+
+extern "C" fn parse_int(s: i64, out: *mut [i64; 2]) {
+    let result = std::str::from_utf8(unsafe { bytes(s) })
+        .ok()
+        .and_then(|text| text.parse::<i64>().ok())
+        .ok_or("invalid integer");
+    write_result(out, result);
+}
+
 extern "C" fn str_eq(a: i64, b: i64) -> i64 {
     unsafe { i64::from(bytes(a) == bytes(b)) }
 }
@@ -307,7 +327,7 @@ extern "C" fn str_slice(s: i64, start: i64, end: i64) -> i64 {
     keep_string(CString::new(data).expect("NUL-free operand"))
 }
 
-fn file_result(out: *mut [i64; 2], result: std::result::Result<i64, &'static str>) {
+fn write_result(out: *mut [i64; 2], result: std::result::Result<i64, &'static str>) {
     let words = match result {
         Ok(value) => [0, value],
         Err(message) => [1, keep_string(CString::new(message).unwrap())],
@@ -332,7 +352,7 @@ extern "C" fn read_file(path: i64, out: *mut [i64; 2]) {
         .ok_or("read_file failed")
         .and_then(|data| CString::new(data).map_err(|_| "file contains NUL"))
         .map(keep_string);
-    file_result(out, result);
+    write_result(out, result);
 }
 
 extern "C" fn write_file(path: i64, content: i64, out: *mut [i64; 2]) {
@@ -341,7 +361,7 @@ extern "C" fn write_file(path: i64, content: i64, out: *mut [i64; 2]) {
         .and_then(|p| std::fs::write(p, data).ok())
         .map(|()| data.len() as i64)
         .ok_or("write_file failed");
-    file_result(out, result);
+    write_result(out, result);
 }
 
 extern "C" fn sangc_read_byte() -> i64 {
@@ -427,6 +447,9 @@ fn prepare_module(
     jit_builder.symbol("sangc_v2_rt_str_keep", str_keep as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_reset", str_reset as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_len", str_len as *const u8);
+    jit_builder.symbol("sangc_v2_rt_str_byte_at", str_byte_at as *const u8);
+    jit_builder.symbol("sangc_v2_rt_int_to_str", int_to_str as *const u8);
+    jit_builder.symbol("sangc_v2_rt_parse_int", parse_int as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_eq", str_eq as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_concat", str_concat as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_slice", str_slice as *const u8);

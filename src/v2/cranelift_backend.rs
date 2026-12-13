@@ -945,7 +945,7 @@ pub fn declare_program<M: Module>(
         if name.starts_with("str_keep.") {
             sig.params.push(AbiParam::new(types::I64));
         }
-        // File results use the same caller-owned aggregate slot as Sang calls.
+        // Runtime results use the same caller-owned aggregate slot as Sang calls.
         if signature.result.is_aggregate() {
             sig.params.push(AbiParam::new(types::I64));
         } else {

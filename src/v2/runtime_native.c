@@ -155,6 +155,18 @@ int64_t sangc_v2_rt_str_len(const char *s) {
     return (int64_t)strlen(s);
 }
 
+int64_t sangc_v2_rt_str_byte_at(const char *s, int64_t idx) {
+    if (idx < 0 || (uint64_t)idx >= strlen(s))
+        sang_simple_error("str_byte_at index out of bounds");
+    return (unsigned char)s[idx];
+}
+
+char *sangc_v2_rt_int_to_str(int64_t n) {
+    char *data = sang_string(20); // Sign and up to 19 decimal digits.
+    snprintf(data, 21, "%" PRId64, n);
+    return keep_string(data);
+}
+
 int64_t sangc_v2_rt_str_eq(const char *a, const char *b) {
     return strcmp(a, b) == 0;
 }
@@ -177,15 +189,33 @@ char *sangc_v2_rt_str_slice(const char *s, int64_t start, int64_t end) {
 }
 
 // Result<T, str> uses tag 0 for Ok and 1 for Err, followed by one word.
-static void sang_file_error(int64_t *out, const char *message) {
+static void sang_result_error(int64_t *out, const char *message) {
     out[0] = 1;
     out[1] = (int64_t)(uintptr_t)message;
+}
+
+void sangc_v2_rt_parse_int(const char *s, int64_t *out) {
+    // Require an ASCII digit after the optional sign to reject leading space.
+    const char *digits = s + (*s == '+' || *s == '-');
+    if (*digits < '0' || *digits > '9') {
+        sang_result_error(out, "invalid integer");
+        return;
+    }
+    char *end;
+    errno = 0;
+    intmax_t value = strtoimax(s, &end, 10);
+    if (*end || errno == ERANGE || value < INT64_MIN || value > INT64_MAX) {
+        sang_result_error(out, "invalid integer");
+        return;
+    }
+    out[0] = 0;
+    out[1] = (int64_t)value;
 }
 
 void sangc_v2_rt_read_file(const char *path, int64_t *out) {
     FILE *file = fopen(path, "rb");
     if (!file) {
-        sang_file_error(out, "read_file failed");
+        sang_result_error(out, "read_file failed");
         return;
     }
     size_t len = 0, capacity = 4096;
@@ -203,12 +233,12 @@ void sangc_v2_rt_read_file(const char *path, int64_t *out) {
     int failed = ferror(file);
     if (fclose(file) || failed) {
         free(data);
-        sang_file_error(out, "read_file failed");
+        sang_result_error(out, "read_file failed");
         return;
     }
     if (memchr(data, 0, len)) {
         free(data);
-        sang_file_error(out, "file contains NUL");
+        sang_result_error(out, "file contains NUL");
         return;
     }
     data[len] = 0;
@@ -219,13 +249,13 @@ void sangc_v2_rt_read_file(const char *path, int64_t *out) {
 void sangc_v2_rt_write_file(const char *path, const char *content, int64_t *out) {
     FILE *file = fopen(path, "wb");
     if (!file) {
-        sang_file_error(out, "write_file failed");
+        sang_result_error(out, "write_file failed");
         return;
     }
     size_t len = strlen(content);
     size_t written = fwrite(content, 1, len, file);
     if (fclose(file) || written != len) {
-        sang_file_error(out, "write_file failed");
+        sang_result_error(out, "write_file failed");
         return;
     }
     out[0] = 0;

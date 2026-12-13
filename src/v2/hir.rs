@@ -850,11 +850,14 @@ pub enum HirExprKind {
     FrameLoad(usize),
 }
 
-const LIBRARY: [&str; 9] = [
+const LIBRARY: [&str; 12] = [
     "args_len",
     "arg_at",
     "str_count_byte",
     "str_len",
+    "str_byte_at",
+    "int_to_str",
+    "parse_int",
     "str_eq",
     "str_concat",
     "str_slice",
@@ -2149,22 +2152,23 @@ impl Lowering<'_, '_> {
         let (params, result) = match name {
             "args_len" => (vec![], I64),
             "arg_at" => (vec![I64], CStr),
-            "str_count_byte" => (vec![CStr, I64], I64),
+            "str_count_byte" | "str_byte_at" => (vec![CStr, I64], I64),
+            "int_to_str" => (vec![I64], CStr),
             "str_len" => (vec![CStr], I64),
             "str_eq" => (vec![CStr, CStr], Bool),
             "str_concat" => (vec![CStr, CStr], CStr),
             "str_slice" => (vec![CStr, I64, I64], CStr),
-            "read_file" | "write_file" => {
+            "parse_int" | "read_file" | "write_file" => {
                 if !self.mono.structs.builtin_result {
                     return Err(Error::at(
-                        "file I/O requires the built-in Result type",
+                        format!("{name} requires the built-in Result type"),
                         span.clone(),
                     ));
                 }
-                let (params, ok) = if name == "read_file" {
-                    (vec![CStr], CStr)
-                } else {
-                    (vec![CStr, CStr], I64)
+                let (params, ok) = match name {
+                    "parse_int" => (vec![CStr], I64),
+                    "read_file" => (vec![CStr], CStr),
+                    _ => (vec![CStr, CStr], I64),
                 };
                 let result = self
                     .mono

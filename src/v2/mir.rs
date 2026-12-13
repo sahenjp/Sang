@@ -1365,9 +1365,16 @@ pub fn build(hir: &HirProgram) -> Result<MirProgram> {
         .map(|function| function.name.clone())
         .collect();
     let mut structs = hir.structs.clone();
-    let regions = ["str_concat", "str_slice", "read_file", "write_file"]
-        .iter()
-        .any(|name| structs.runtime.contains_key(*name));
+    let regions = [
+        "str_concat",
+        "str_slice",
+        "int_to_str",
+        "parse_int",
+        "read_file",
+        "write_file",
+    ]
+    .iter()
+    .any(|name| structs.runtime.contains_key(*name));
     if regions {
         for (name, params) in [("str_mark.", vec![]), ("str_reset.", vec![Type::I64])] {
             structs.runtime.insert(
