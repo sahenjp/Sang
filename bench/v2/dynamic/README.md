@@ -12,7 +12,7 @@ is constant-foldable.
 | --- | --- |
 | `call_loop` | Looped helper calls: `mix` calls `twice`, which calls `inc` twice, accumulated over `n` iterations |
 | `dot_product` | Two `buffer(n, 0)` buffers filled from `n` and `seed`, then a dot product over a read-only slice |
-| `effects` | A `State` effect that is performed twice per iteration (`get`, then `set`) with a handler that keeps `total` and resumes; the state depends on `seed` and evolves with the loop counter |
+| `effects` | A `State` effect performed three times per iteration (`get` and `set` in `step`, then `get` in `main`) with a handler in `main` that keeps `total` and resumes; the state depends on `seed` and evolves with the loop counter |
 
 Each case has a `.sg`, `.cpp` and `.rs` file with the same algorithm, the same
 arithmetic widths and the same output: the signed result of `main` followed by a
@@ -250,11 +250,11 @@ python3 bench/v2/dynamic/run.py --rust-native --json /tmp/sang-dynamic.json
 The table on stderr then carries `Sang AOT`, `C++ -O3 -march=native`,
 `Rust rustc -O` and `Rust rustc -O -C target-cpu=native`, with one ratio per
 column. The top-level [README](../../../README.md#what-changed-since-5cd09d8)
-records one such run of this suite (`--trials 7`) on the same host: `call_loop`
-1.25 ms against 1.46 ms for C++ and 1.40 ms for Rust, `dot_product` 31.42 ms
-against 24.57 and 23.95, and `effects` 6.21 ms against 5.12 and 5.60. Treat that
-as a record of one machine too: compare the ratios inside your own run, on your
-own host, at `--trials 20` with `--cpu` when the host is busy.
+reports a `--trials 7` run of this suite on its own host without `--rust-native`,
+so its Rust column is the plain `rustc -O` one; the figures stay there instead of
+being copied here. That run is one machine's record too, so compare the ratios
+inside your own run, on your host, at `--trials 20` with `--cpu` when the host is
+busy.
 
 ## Caveats
 
@@ -262,16 +262,14 @@ own host, at `--trials 20` with `--cpu` when the host is busy.
   accumulation loop; Cranelift does not vectorize scalar loops. The `819018d`
   notes for this section recorded one rebuild of the C++ cases with
   `-fno-tree-vectorize` that moved `call_loop` from 2.11 ms to 2.65 ms against
-  `Sang AOT`'s 3.52 ms, and recorded `dot_product` as unchanged by the flag
-  (28.5 ms to 27.8 ms). Those are two single processes on one host, not a paired
-  experiment with repeats, and the spread the suite expects at low trial counts
-  is the same order as the difference between 2.11 and 2.65 ms, so they support
-  no split of the gap into "a third SIMD, the rest scalar code quality" and none
-  is claimed here. Rerun the flag comparison with `--trials 20` and `--cpu` if
-  such a split is needed. Note also that the affine reduction replaces a counted
-  accumulation loop with its closed form when it matches, in which case there is
-  no loop left to vectorize on either side; the suite does not report which
-  rewrites fired for a case.
+  `Sang AOT`'s 3.52 ms, and left `dot_product` unchanged (28.5 ms to 27.8 ms).
+  Those are single unpaired processes, and the spread this suite expects at low
+  trial counts is the same order as the difference between 2.11 and 2.65 ms, so
+  they support no split of the gap into "a third SIMD, the rest scalar code
+  quality" and none is claimed; rerun the flag comparison with `--trials 20` and
+  `--cpu` if a split is needed. When the affine reduction matches, there is no
+  loop left to vectorize on either side, and the suite does not report which
+  rewrites fired.
 - **Bounds checks are not equal work, but they are not absent on one side.**
   Sang's `a[i]` keeps the language's mandatory index check. The C++ case reads
   `std::vector::operator[]`, which does not check by definition. The Rust case
@@ -285,21 +283,19 @@ own host, at `--trials 20` with `--cpu` when the host is busy.
   languages check nothing at all. The per-element call to a runtime helper that
   the `819018d` numbers include is gone: since `a1c4522` the condition is applied
   inline and only the failure path calls the helper.
-- **Handler dispatch dominated `effects` at `819018d`.** That build kept one
-  handler frame per `handle` and walked the frame chain on every `perform`, so the
-  `effects` row there prices dispatch on each of its two performs, while the
-  hand-written equivalents keep the state in a `mut`/`&mut` scalar and call a
-  function. Dividing the row by the trip count gives about 39 ns per iteration at
-  that commit; the run does not attribute that figure to dispatch, arithmetic or
-  anything else, and it should not be used to price the current path. In the
-  current compiler a `perform` whose innermost handler is statically visible calls
-  the arm directly, and a frame that nothing can dispatch dynamically is elided.
-  The `handle` in `effects.sg` sits in the same function as the `perform`s it
-  serves, so this case reaches that path; the full protocol with the frame is
-  still used when a `perform` can only reach its handler at run time (typically
-  the handler is in a caller), when an arm aborts or escapes, or when the shape is
-  not recognised, and the suite does not try to report which happened. That is
-  why the row is marked historical above rather than described as a current cost.
+- **The `819018d` `effects` row is a cost at that commit, not a dispatch
+  price.** That build kept one handler frame per `handle` and walked the frame
+  chain on every `perform`, while the hand-written cases keep the state in a
+  `mut`/`&mut` scalar and call a function; the row is those two programs as a
+  whole, not a split into dispatch and arithmetic. The case performs three times
+  per trip: `State::get` and `State::set` in `step`, then `State::get` in `main`.
+  The `handle` serving them is in `main`, so it is not in the same source
+  function as the two performs in `step`; inlining `step` is what could put them
+  there, and only then can a site resolve statically. The suite reports no
+  rewrite list, and wall time cannot tell dispatch from arithmetic, so this row
+  supports no dispatch claim. The full protocol with the frame stays when a
+  `perform` only reaches its handler at run time (typically the handler is in a
+  caller), when an arm aborts or escapes, or when the shape is not recognised.
 - **Process startup is included.** In a short case, part of the wall time is
   dynamic linking and runtime setup rather than the loop. Compare with the
   `startup_floor` case in the parent directory before reading small differences.
