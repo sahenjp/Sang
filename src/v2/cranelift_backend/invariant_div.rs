@@ -49,10 +49,18 @@ fn edges(terminator: &Terminator) -> Vec<(BlockId, &[ValueId])> {
 /// to that value, so a loop-carried operand written as a block parameter is
 /// recognized as the preheader value it forwards.
 fn uniform_params(function: &MirFunction) -> HashMap<ValueId, ValueId> {
+    // A parameter is uniformly fed only while every predecessor edge agrees;
+    // once two edges disagree the agreement can never come back, even if a
+    // later edge repeats the first value.
+    enum Uniform {
+        Unknown,
+        Same(ValueId),
+        Mixed,
+    }
     let mut forward: HashMap<ValueId, ValueId> = HashMap::new();
     for (index, block) in function.blocks.iter().enumerate() {
         for (position, &param) in block.params.iter().enumerate() {
-            let mut common: Option<ValueId> = None;
+            let mut common = Uniform::Unknown;
             let mut fed = false;
             for other in &function.blocks {
                 if let Some(terminator) = &other.terminator {
@@ -60,22 +68,20 @@ fn uniform_params(function: &MirFunction) -> HashMap<ValueId, ValueId> {
                         if target != index {
                             continue;
                         }
+                        fed = true;
                         match args.get(position).copied() {
-                            Some(arg) => {
-                                fed = true;
-                                match common {
-                                    None => common = Some(arg),
-                                    Some(value) if value == arg => {}
-                                    _ => common = None,
-                                }
-                            }
-                            None => common = None,
+                            Some(arg) => match common {
+                                Uniform::Unknown => common = Uniform::Same(arg),
+                                Uniform::Same(value) if value == arg => {}
+                                _ => common = Uniform::Mixed,
+                            },
+                            None => common = Uniform::Mixed,
                         }
                     }
                 }
             }
             if fed {
-                if let Some(value) = common {
+                if let Uniform::Same(value) = common {
                     if value != param {
                         forward.insert(param, value);
                     }

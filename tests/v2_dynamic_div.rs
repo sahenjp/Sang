@@ -352,6 +352,84 @@ fn random_runtime_pairs_match_host_both_paths() {
     assert_backends_print_per_arg(&dir, narrow, &[args(&[&n.to_string()])], &[narrow_checksum]);
 }
 
+/// A loop-carried divisor forwarded through a block parameter whose
+/// predecessors all agree keeps the invariant optimization.
+#[test]
+fn uniformly_forwarded_parameter_divisor_stays_invariant() {
+    let source = "fn main() i64 {
+        let base = arg(0);
+        let n = arg(1);
+        mut sum = 0;
+        for i in 0..n {
+            let d = if i % 2 == 0 { base } else { base };
+            sum = sum + 100 / d
+        }
+        sum
+    }";
+    let dir = TempDir::new();
+    assert_backends_print_per_arg(&dir, source, &[args(&["5", "6"])], &[120]);
+}
+
+/// A block parameter whose predecessors feed A, B, A must not be treated as
+/// uniformly A: the mismatch on the middle predecessor is final, so the
+/// divisor must take the dynamic path and honor B where it is passed.
+#[test]
+fn mismatched_predecessor_arguments_are_not_resurrected() {
+    let source = "enum Tag { A, B, C }
+
+fn main() i64 {
+    let base = arg(0);
+    let n = arg(1);
+    mut sum = 0;
+    for i in 0..n {
+        let t = if i % 3 == 0 { Tag::A } else { if i % 3 == 1 { Tag::B } else { Tag::C } };
+        let d = match t {
+            Tag::A => base,
+            Tag::B => 7,
+            Tag::C => base,
+        };
+        sum = sum + 100 / d
+    }
+    sum
+}";
+    let dir = TempDir::new();
+    // d cycles base, 7, base, ... with base = 5: 20 + 14 + 20 + 14 + 20 + 14.
+    assert_backends_print_per_arg(&dir, source, &[args(&["5", "6"])], &[108]);
+    // A large base keeps every path outside the u32 fast path: the four
+    // base divisions give 0 and the two 7 divisions give 14 each.
+    assert_backends_print_per_arg(
+        &dir,
+        source,
+        &[args(&["10000000000", "6"])],
+        &[2 * (100 / 7)],
+    );
+}
+
+/// An A, B order (mismatch on the last predecessor) and a B, A order that
+/// never revisits A must both stay on the dynamic path.
+#[test]
+fn partial_parameter_mismatch_keeps_dynamic_divisor() {
+    let source = "enum Tag { A, B }
+
+fn main() i64 {
+    let base = arg(0);
+    let n = arg(1);
+    mut sum = 0;
+    for i in 0..n {
+        let t = if i % 2 == 0 { Tag::A } else { Tag::B };
+        let d = match t {
+            Tag::A => base,
+            Tag::B => 7,
+        };
+        sum = sum + 100 / d
+    }
+    sum
+}";
+    let dir = TempDir::new();
+    // d cycles base, 7, ... with base = 5: 20 + 14 over three pairs.
+    assert_backends_print_per_arg(&dir, source, &[args(&["5", "6"])], &[102]);
+}
+
 #[test]
 fn invariant_divisors_match_signed_edges_and_keep_traps_at_use() {
     let source = "fn main() i64 {
