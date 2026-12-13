@@ -399,8 +399,12 @@ pub fn compile_function<M: Backend>(
                                     constants[right],
                                 )
                             }
-                            BinOp::Div => builder.ins().sdiv(a, b),
-                            BinOp::Rem => builder.ins().srem(a, b),
+                            // A runtime divisor keeps the trapping 64-bit
+                            // `sdiv`/`srem`, but operands that fit a
+                            // non-negative `u32` divide exactly with the
+                            // shorter 32-bit unsigned sequence first.
+                            BinOp::Div => numeric::lower_dynamic(&mut builder, BinOp::Div, a, b),
+                            BinOp::Rem => numeric::lower_dynamic(&mut builder, BinOp::Rem, a, b),
                             BinOp::Eq => builder.ins().icmp(IntCC::Equal, a, b),
                             BinOp::Ne => builder.ins().icmp(IntCC::NotEqual, a, b),
                             BinOp::Lt => builder.ins().icmp(IntCC::SignedLessThan, a, b),

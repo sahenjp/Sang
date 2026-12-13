@@ -25,7 +25,7 @@
 
 use crate::v2::mir::{MirFunction, MirInst, ValueId};
 use crate::v2::syntax::BinOp;
-use cranelift_codegen::ir::{self, types, InstBuilder};
+use cranelift_codegen::ir::{self, condcodes::IntCC, types, InstBuilder};
 use cranelift_frontend::FunctionBuilder;
 use std::collections::HashMap;
 
@@ -118,6 +118,54 @@ pub(super) fn lower_positive_constant(
             builder.ins().isub(a, multiple)
         }
     }
+}
+
+/// Lowers signed `a op b` with a runtime divisor.
+///
+/// The checked-division blocks in the MIR route a zero divisor and the
+/// `i64::MIN / -1` pair away before this instruction, so the divisor here
+/// is never zero and the overflow pair cannot occur. When both operands
+/// fit a non-negative `u32` — `(a | b) <= 0xFFFFFFFF` read unsigned — the
+/// signed quotient and remainder equal the 32-bit unsigned results, which
+/// the machine computes with `div r32` instead of the 64-bit `idiv`
+/// sequence with its divisor-minus-one guard branch. Wider operands keep
+/// the trapping 64-bit `sdiv`/`srem` fallback, so every remaining trap
+/// edge stays reachable and the slow path keeps its exact results.
+pub(super) fn lower_dynamic(
+    builder: &mut FunctionBuilder<'_>,
+    op: BinOp,
+    a: ir::Value,
+    b: ir::Value,
+) -> ir::Value {
+    let both = builder.ins().bor(a, b);
+    // Branching on the inverse keeps the common narrow case on the
+    // fallthrough of the `brif`, with the wide fallback out of line.
+    let wide_operands = builder
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedGreaterThan, both, 0xFFFF_FFFF);
+    let fast = builder.create_block();
+    let slow = builder.create_block();
+    let merge = builder.create_block();
+    builder.set_cold_block(slow);
+    let result = builder.append_block_param(merge, types::I64);
+    builder.ins().brif(wide_operands, slow, &[], fast, &[]);
+    builder.switch_to_block(fast);
+    let a32 = builder.ins().ireduce(types::I32, a);
+    let b32 = builder.ins().ireduce(types::I32, b);
+    let narrow = match op {
+        BinOp::Div => builder.ins().udiv(a32, b32),
+        _ => builder.ins().urem(a32, b32),
+    };
+    let wide = builder.ins().uextend(types::I64, narrow);
+    builder.ins().jump(merge, &[wide.into()]);
+    builder.switch_to_block(slow);
+    let full = match op {
+        BinOp::Div => builder.ins().sdiv(a, b),
+        _ => builder.ins().srem(a, b),
+    };
+    builder.ins().jump(merge, &[full.into()]);
+    builder.switch_to_block(merge);
+    result
 }
 
 /// Returns `(m, shift)` with `umulhi(n, m) >> shift == n / d` for every
