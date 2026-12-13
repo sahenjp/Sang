@@ -110,3 +110,29 @@ fn byte_io_rejects_invalid_calls_and_conditions() {
         assert!(error.message.contains(message), "{error}");
     }
 }
+
+#[test]
+fn unreachable_write_byte_keeps_the_printed_main_result() {
+    // A library helper nobody calls must not silence the implicit `main`
+    // result, whichever backend runs the program.
+    for source in [
+        "fn unused_helper(x i64) i64 { write_byte(1) }\nfn main() i64 { 42 }\n",
+        "fn writer() i64 { write_byte(66) }\nfn unused(x i64) i64 { writer() + x }\nfn main() i64 { 42 }\n",
+    ] {
+        check_both(source, &[(&[], b"42\n")]);
+    }
+}
+
+#[test]
+fn reachable_write_byte_still_replaces_the_printed_main_result() {
+    check_both(
+        "fn writer(value i64) i64 { write_byte(value) }\nfn relay() i64 { writer(66) }\nfn main() i64 { relay() }\n",
+        &[(&[], b"B")],
+    );
+    // Reachability is static: a write that a reachable function cannot execute
+    // in this run still selects byte output, as it did before reachability.
+    check_both(
+        "fn maybe(flag bool) i64 { if flag { write_byte(65) } else { 0 } }\nfn main() i64 { maybe(false) }\n",
+        &[(&[], b"")],
+    );
+}

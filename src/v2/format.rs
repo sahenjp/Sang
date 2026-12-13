@@ -35,6 +35,8 @@ fn is_word(kind: TokenKind) -> bool {
             | TokenKind::In
             | TokenKind::If
             | TokenKind::Else
+            | TokenKind::True
+            | TokenKind::False
             | TokenKind::I64Ty
     )
 }
@@ -147,7 +149,7 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
             collect_expr_semicolons(base, insert);
             collect_expr_semicolons(index, insert);
         }
-        ExprKind::Int(_) | ExprKind::CStr(_) | ExprKind::Var(_) => {}
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::CStr(_) | ExprKind::Var(_) => {}
     }
 }
 

@@ -266,6 +266,7 @@ impl Emitter<'_> {
                 format!("{base}.f_{offset}")
             }
             HirExprKind::Int(value) => literal(*value),
+            HirExprKind::Bool(value) => literal(i64::from(*value)),
             HirExprKind::CStr(value) => {
                 // Fixed-width octal escapes preserve UTF-8 and keep source bytes
                 // out of the C preprocessor. C adds the trailing NUL.
@@ -524,6 +525,7 @@ fn expr_cost(structs: &Structs, expr: &HirExpr) -> usize {
             HirExprKind::Field(base, _) => expr_cost(structs, base),
             HirExprKind::ReadByte
             | HirExprKind::Int(_)
+            | HirExprKind::Bool(_)
             | HirExprKind::CStr(_)
             | HirExprKind::Var(_) => 0,
             HirExprKind::Unary(_, value)
@@ -591,6 +593,7 @@ fn max_call_args(expr: &HirExpr) -> usize {
         HirExprKind::Field(base, _) => max_call_args(base),
         HirExprKind::ReadByte
         | HirExprKind::Int(_)
+        | HirExprKind::Bool(_)
         | HirExprKind::CStr(_)
         | HirExprKind::Var(_) => 0,
         HirExprKind::Unary(_, value)

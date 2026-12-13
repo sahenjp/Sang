@@ -18,6 +18,8 @@ pub enum TokenKind {
     In,
     If,
     Else,
+    True,
+    False,
     I64Ty,
     LParen,
     RParen,
@@ -73,6 +75,8 @@ fn keyword(text: &str) -> TokenKind {
         "in" => TokenKind::In,
         "if" => TokenKind::If,
         "else" => TokenKind::Else,
+        "true" => TokenKind::True,
+        "false" => TokenKind::False,
         "i64" => TokenKind::I64Ty,
         _ => TokenKind::Ident,
     }

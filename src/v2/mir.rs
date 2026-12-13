@@ -706,6 +706,10 @@ impl Builder {
                 Ok((dst, end))
             }
             HirExprKind::Int(value) => Ok((self.const_int(current, *value), current)),
+            HirExprKind::Bool(value) => Ok((
+                self.const_typed(current, Type::Bool, i64::from(*value)),
+                current,
+            )),
             HirExprKind::CStr(value) => {
                 let dst = self.value(Type::CStr);
                 self.inst(

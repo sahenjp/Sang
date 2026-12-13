@@ -170,6 +170,7 @@ pub enum ExprKind {
     Struct(String, Vec<FieldInit>),
     Field(Box<Expr>, String, Range<usize>),
     Int(String),
+    Bool(bool),
     CStr(String),
     Var(String),
     Unary(UnaryOp, Box<Expr>),
@@ -454,7 +455,7 @@ fn missing_semicolons_in_expr(expr: &Expr) -> usize {
         ExprKind::Index(base, index) => {
             missing_semicolons_in_expr(base).saturating_add(missing_semicolons_in_expr(index))
         }
-        ExprKind::Int(_) | ExprKind::CStr(_) | ExprKind::Var(_) => 0,
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::CStr(_) | ExprKind::Var(_) => 0,
     }
 }
 
@@ -1188,6 +1189,15 @@ impl<'a> Parser<'a> {
                 self.complete();
                 Ok(Expr {
                     kind: ExprKind::Int(token.text),
+                    span: token.span,
+                })
+            }
+            Some(kind @ (TokenKind::True | TokenKind::False)) => {
+                self.start(NodeKind::Literal);
+                let token = self.expect(kind, "boolean")?.clone();
+                self.complete();
+                Ok(Expr {
+                    kind: ExprKind::Bool(kind == TokenKind::True),
                     span: token.span,
                 })
             }

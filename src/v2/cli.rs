@@ -135,6 +135,9 @@ fn unique_staging_dir(parent: &Path) -> std::result::Result<PathBuf, String> {
 
 fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
     let analysis = analyze_file(file)?;
+    // The C optimizer drops unreachable callers, which would otherwise hide a
+    // missing symbol that `check` and `run` reject.
+    jit::check_externs(&analysis.hir).map_err(|e| format!("{file}: {}", e.message))?;
     let requested_output = PathBuf::from(output);
     if requested_output.as_os_str().is_empty() {
         return Err("output path is empty".into());
@@ -178,6 +181,7 @@ fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
 
 fn run_file(file: &str, args: &[String]) -> std::result::Result<i32, String> {
     let analysis = analyze_file(file)?;
+    jit::check_externs(&analysis.hir).map_err(|e| format!("{file}: {}", e.message))?;
     let value = jit::execute_with_args(&analysis.mir, args)
         .map_err(|e| format!("{file}: {}", e.message))?;
     if analysis.hir.writes_bytes {
@@ -198,6 +202,7 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
         }
         [command, file] if command == "check" => {
             let analysis = analyze_file(file)?;
+            jit::check_externs(&analysis.hir).map_err(|e| format!("{file}: {}", e.message))?;
             jit::compile_check(&analysis.mir).map_err(|e| format!("{file}: {}", e.message))?;
             Ok(0)
         }

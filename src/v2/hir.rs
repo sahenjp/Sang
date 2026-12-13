@@ -3,7 +3,7 @@ use super::syntax::{
     Assign, BinOp, Block, Expr, ExprKind, For, Function, IndexAssign, Let, MatchArm, Param,
     ParamType, Program, UnaryOp, VariantDef,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::fmt;
 use std::ops::Range;
@@ -91,6 +91,7 @@ impl Structs {
         match ty {
             ParamType::I64 => Ok(Type::I64),
             ParamType::SliceI64 => Ok(Type::Slice),
+            ParamType::Named(name) if name == "bool" => Ok(Type::Bool),
             ParamType::Named(name) => self
                 .ids
                 .get(name)
@@ -148,14 +149,13 @@ impl Structs {
     }
 
     fn member_type(&self, ty: &ParamType, span: &Range<usize>, kind: &str) -> Result<Type> {
-        match ty {
-            ParamType::Named(name) if name == "bool" => Ok(Type::Bool),
-            ParamType::SliceI64 => Err(Error::at(
+        if matches!(ty, ParamType::SliceI64) {
+            return Err(Error::at(
                 format!("{kind} fields cannot contain borrowed slices"),
                 span.clone(),
-            )),
-            _ => self.resolve(ty, span.clone()),
+            ));
         }
+        self.resolve(ty, span.clone())
     }
 
     fn collect(modules: &[&Program]) -> Result<Self> {
@@ -300,7 +300,9 @@ impl Structs {
 pub struct HirProgram {
     pub structs: Structs,
     pub externs: BTreeMap<String, ExternSignature>,
-    /// Explicit byte output replaces the implicit printed main result, even for empty streams.
+    /// Byte output reachable from `main` replaces the implicit printed result,
+    /// even for empty streams. Output only reachable from unused functions does
+    /// not, so a library helper cannot change the program's own output.
     pub writes_bytes: bool,
     pub functions: Vec<HirFunction>,
 }
@@ -388,6 +390,7 @@ pub enum HirExprKind {
     Struct(Vec<(usize, HirExpr)>),
     Field(Box<HirExpr>, usize),
     Int(i64),
+    Bool(bool),
     CStr(CString),
     Var(String),
     Unary(UnaryOp, Box<HirExpr>),
@@ -466,7 +469,6 @@ struct Binding {
 
 struct Lowering<'a> {
     structs: &'a Structs,
-    writes_bytes: std::cell::Cell<bool>,
     signatures: &'a HashMap<String, Signature>,
 }
 
@@ -855,6 +857,7 @@ impl Lowering<'_> {
                     .map_err(|_| Error::at("integer literal out of range", span.clone()))?;
                 (Type::I64, HirExprKind::Int(value))
             }
+            ExprKind::Bool(value) => (Type::Bool, HirExprKind::Bool(*value)),
             ExprKind::Var(name) => {
                 let binding = self.lookup(scopes, name, span.clone())?;
                 (binding.ty, HirExprKind::Var(name.clone()))
@@ -1222,7 +1225,6 @@ impl Lowering<'_> {
                     ));
                 }
                 let kind = if name == "write_byte" {
-                    self.writes_bytes.set(true);
                     HirExprKind::WriteByte(Box::new(value))
                 } else {
                     HirExprKind::Arg(Box::new(value))
@@ -1344,7 +1346,6 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
     let lowering = Lowering {
         structs: &structs,
         signatures: &signatures,
-        writes_bytes: std::cell::Cell::new(false),
     };
     let mut functions = Vec::new();
     for function in declarations() {
@@ -1363,9 +1364,9 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
         return Err(Error::new("missing fn main"));
     }
     Ok(HirProgram {
+        writes_bytes: reachable_writes_bytes(&functions),
         functions,
         externs,
-        writes_bytes: lowering.writes_bytes.get(),
         structs,
     })
 }
@@ -1405,4 +1406,133 @@ fn lower_function(function: &Function, lowering: &Lowering<'_>) -> Result<Option
         body,
         span: function.span.clone(),
     }))
+}
+
+/// What one function body does on its own, before any call edge is followed.
+#[derive(Default)]
+struct Effects {
+    calls: HashSet<String>,
+    writes_bytes: bool,
+}
+
+fn block_effects(block: &HirBlock, effects: &mut Effects) {
+    for statement in &block.statements {
+        match statement {
+            HirStmt::Let(binding) => expr_effects(&binding.value, effects),
+            HirStmt::Assign(assign) => expr_effects(&assign.value, effects),
+            HirStmt::IndexAssign(assign) => {
+                expr_effects(&assign.index, effects);
+                expr_effects(&assign.value, effects);
+            }
+            HirStmt::While(condition, body) => {
+                expr_effects(condition, effects);
+                block_effects(body, effects);
+            }
+            HirStmt::For(loop_stmt) => {
+                expr_effects(&loop_stmt.start, effects);
+                expr_effects(&loop_stmt.end, effects);
+                block_effects(&loop_stmt.body, effects);
+            }
+            HirStmt::Eval(value) => expr_effects(value, effects),
+        }
+    }
+    if let Some(tail) = &block.tail {
+        expr_effects(tail, effects);
+    }
+}
+
+fn expr_effects(expr: &HirExpr, effects: &mut Effects) {
+    match &expr.kind {
+        HirExprKind::Call(name, args) => {
+            effects.calls.insert(name.clone());
+            for arg in args {
+                expr_effects(arg, effects);
+            }
+        }
+        HirExprKind::WriteByte(value) => {
+            effects.writes_bytes = true;
+            expr_effects(value, effects);
+        }
+        HirExprKind::Variant(_, values) | HirExprKind::Struct(values) => {
+            for (_, value) in values {
+                expr_effects(value, effects);
+            }
+        }
+        HirExprKind::Match(value, arms) => {
+            expr_effects(value, effects);
+            for arm in arms {
+                block_effects(&arm.body, effects);
+            }
+        }
+        HirExprKind::Field(value, _)
+        | HirExprKind::Unary(_, value)
+        | HirExprKind::Len(value)
+        | HirExprKind::Arg(value) => expr_effects(value, effects),
+        HirExprKind::Binary(_, left, right)
+        | HirExprKind::Index(left, right)
+        | HirExprKind::Buffer(left, right) => {
+            expr_effects(left, effects);
+            expr_effects(right, effects);
+        }
+        HirExprKind::If(condition, then_block, else_block) => {
+            expr_effects(condition, effects);
+            block_effects(then_block, effects);
+            block_effects(else_block, effects);
+        }
+        HirExprKind::Int(_)
+        | HirExprKind::Bool(_)
+        | HirExprKind::CStr(_)
+        | HirExprKind::Var(_)
+        | HirExprKind::ReadByte => {}
+    }
+}
+
+fn function_effects(functions: &[HirFunction]) -> HashMap<&str, Effects> {
+    functions
+        .iter()
+        .map(|function| {
+            let mut effects = Effects::default();
+            block_effects(&function.body, &mut effects);
+            (function.name.as_str(), effects)
+        })
+        .collect()
+}
+
+/// Byte output only replaces the printed `main` result when `main` can reach it,
+/// so a library helper nobody calls cannot silence the program's own output.
+fn reachable_writes_bytes(functions: &[HirFunction]) -> bool {
+    let effects = function_effects(functions);
+    let mut pending = vec!["main"];
+    let mut seen = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        let Some(effect) = effects.get(name) else {
+            continue;
+        };
+        if effect.writes_bytes {
+            return true;
+        }
+        pending.extend(effect.calls.iter().map(String::as_str));
+    }
+    false
+}
+
+impl HirProgram {
+    /// Extern symbols called from any function body. A declaration alone is not
+    /// a use, and an unreachable caller still binds its symbol at link time.
+    pub fn called_externs(&self) -> BTreeSet<&str> {
+        let mut called = BTreeSet::new();
+        for function in &self.functions {
+            let mut effects = Effects::default();
+            block_effects(&function.body, &mut effects);
+            for call in &effects.calls {
+                if let Some((name, _)) = self.externs.get_key_value(call.as_str()) {
+                    called.insert(name.as_str());
+                }
+            }
+        }
+        called
+    }
 }

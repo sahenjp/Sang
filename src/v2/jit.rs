@@ -1,5 +1,5 @@
 use super::error::{Error, Result};
-use super::hir::{CType, Structs, Type};
+use super::hir::{CType, HirProgram, Structs, Type};
 use super::mir::{MirFunction, MirInst, MirProgram, Terminator, ValueId};
 use super::syntax::{BinOp, UnaryOp};
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -476,7 +476,7 @@ fn compile_function(
                         values.insert(*dst, builder.ins().iconst(types::I64, address));
                     }
                     MirInst::Const { dst, value } => {
-                        let v = builder.ins().iconst(types::I64, *value);
+                        let v = builder.ins().iconst(cl_type(function.values[*dst]), *value);
                         values.insert(*dst, v);
                     }
                     MirInst::Unary { dst, op, value } => {
@@ -906,6 +906,44 @@ fn compile(program: &MirProgram) -> Result<(JITModule, FuncId)> {
 /// Validate the complete Cranelift SSA/codegen path without executing `main`.
 pub fn compile_check(program: &MirProgram) -> Result<()> {
     compile(program).map(|_| ())
+}
+
+/// Resolve every extern symbol the program calls, whether or not `main` can
+/// reach the caller. Both backends bind these names in this process, so one
+/// lookup keeps `check`, `run` and `build` in agreement instead of letting the
+/// C optimizer drop an unreachable caller and hide a missing symbol.
+pub fn check_externs(program: &HirProgram) -> Result<()> {
+    for name in program.called_externs() {
+        if !symbol_is_resolvable(name) {
+            return Err(Error::new(format!("unresolved extern C symbol {name}")));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn symbol_is_resolvable(name: &str) -> bool {
+    use std::ffi::{c_char, c_void, CString};
+    // glibc and musl spell the default handle as a null pointer; Darwin uses -2.
+    #[cfg(target_os = "macos")]
+    let handle = -2isize as *mut c_void;
+    #[cfg(not(target_os = "macos"))]
+    let handle = std::ptr::null_mut();
+    extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    let Ok(name) = CString::new(name) else {
+        return false;
+    };
+    // SAFETY: `handle` is the platform default handle and `name` is a live
+    // NUL-terminated string; dlsym only reads both.
+    !unsafe { dlsym(handle, name.as_ptr()) }.is_null()
+}
+
+/// Non-unix hosts expose no process symbol table; the platform linker decides.
+#[cfg(not(unix))]
+fn symbol_is_resolvable(_name: &str) -> bool {
+    true
 }
 
 /// Compile all functions to native code with Cranelift and execute `main`.

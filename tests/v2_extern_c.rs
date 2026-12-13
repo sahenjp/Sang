@@ -162,3 +162,45 @@ fn main() i64 { sang_test_no_such_symbol() }
         .message
         .contains("unresolved extern C symbol sang_test_no_such_symbol"));
 }
+
+#[test]
+fn missing_symbol_is_rejected_identically_by_check_run_and_build() {
+    // An unreachable caller still binds its symbol at link time, so the C
+    // optimizer must not let `build` accept what `check` and `run` reject.
+    static ID: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "sang-extern-consistency-{}-{}",
+        std::process::id(),
+        ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("main.sg"),
+        r#"extern "C" fn sang_test_no_such_symbol_xyz() i64
+fn unreachable_caller() i64 { sang_test_no_such_symbol_xyz() }
+fn main() i64 { 7 }
+"#,
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sangc"))
+            .current_dir(&dir)
+            .arg("v2")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let expected = "main.sg: unresolved extern C symbol sang_test_no_such_symbol_xyz\n";
+    for args in [
+        vec!["check", "main.sg"],
+        vec!["run", "main.sg"],
+        vec!["build", "main.sg", "-o", "program"],
+    ] {
+        let out = cli(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?} accepted the program");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), expected, "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    assert!(!dir.join("program").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
