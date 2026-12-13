@@ -111,7 +111,8 @@ expression. Expressions may also be evaluated as statements and discarded when
 separated by a semicolon or newline. An `if` remains an expression, so an `if`
 whose branches only perform assignments has the internal unit type; it is valid
 in discarded statement position but cannot be bound, returned, or used as an
-operand. The current grammar has no `break`, `continue`, or `while`.
+operand. `while` tests its condition before every trip. The current grammar has
+no `break` or `continue`.
 
 ## Active scopes and shadowing
 

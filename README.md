@@ -1,164 +1,269 @@
-# Sang 1.0.0
+# Sang
 
-Sang is an experimental statically typed language with indentation-based blocks
-and left-to-right pipelines. Its dependency-free Rust compiler emits C11 and
-calls a native C compiler. There is no garbage collector.
+Sang is a small statically typed language with its own compiler, written in Rust
+with no dependencies beyond the Cranelift crates. A program goes through a
+lossless token CST, typed HIR and CFG MIR, and the same verified MIR is lowered
+straight to machine code: `run` and `check` use the Cranelift JIT, `build` emits
+an ELF object and links it against a fixed runtime shim. No translation unit is
+generated from the program, and there is no garbage collector.
 
 ```sg
-fn scale(x i64, factor i64) -> i64:
-    return x * factor
+fn add(a, b i64) i64 { a + b }
 
-fn main():
-    21 |> scale(2) |> println
+fn main() i64 { add(20, 22) }
 ```
 
-The pipeline passes each result as the next call's first argument. This program
-prints `42`.
+That program prints `42`.
 
 ## Quickstart
 
-Install stable Rust (1.89 or later) with Cargo and GCC or Clang with LTO support.
-Run from the repository root.
+Install stable Rust with Cargo and a C linker driver (`cc` by default, `CC`
+overrides it). Run these from the repository root.
 
 ```sh
 cargo build --release
-export PATH="$PWD/target/release:$PATH"
-sangc --version
-sangc run examples/hello.sg
-sangc check examples/fib.sg
-sangc build examples/dot_product.sg -o dot
-./dot
-cargo test
+cargo run --release -- v2 run examples/v2/answer.sg          # JIT, prints 42
+cargo run --release -- v2 check examples/v2/answer.sg        # type check and compile check
+cargo run --release -- v2 build examples/v2/dot_product.sg -o dot
+./dot 2000000
+cargo test --locked
 ```
 
-`check` stops after type checking. Both `build` and `run` use `cc` by default.
-Set `CC=clang` to select Clang. Native builds use
-`-O3 -march=native -flto -funroll-loops -fwrapv`. Signed addition, subtraction
-and multiplication wrap. Rebuild for a different CPU. For floating-point
-reductions that tolerate reassociation, append `--fast-math` to `run` or
-`build`. This enables `-ffast-math` for the entire program and can change
-rounding, signed zero, infinity and NaN behavior. It is off by default.
+`build` writes a native executable whose `main` returns the program's `i64`
+result; runtime failures print a diagnostic and exit with status 1. `check` is
+quiet on success. Programs that read input take their integers from the command
+line after `--` under the JIT, as in `v2 run examples/v2/dot_product.sg -- 1000`.
 
-## Diagnostics and function patches
+## Core design
 
-`sangc check --json file.sg` writes one JSON object to stdout. Success exits
-with 0 and prints `{"ok":true,"diagnostics":[]}`. Failure exits with 1 and
-reports the first error. Lines start at 1, with `null` for errors without a
-source location.
+### Canonical syntax, lossless front end
 
-```json
-{"ok":false,"diagnostics":[{"severity":"error","file":"file.sg","line":4,"message":"use after move: a"}]}
+Indentation, comments and whitespace are tokens in the CST, so concatenating the
+leaves reproduces the input exactly and `v2 fmt FILE` can print one canonical
+layout without losing a byte of meaning. Types are `i64` and `bool`, plus
+`buffer`/`[i64]` arrays, declared `struct` and `enum` types, and `T` in generic
+code. Arithmetic wraps, division and remainder are checked.
+
+### Structural editing for agents
+
+`v2 inspect FILE` prints a deterministic content revision and one line per
+expression, each with a structural ID rather than a byte offset:
+
+```text
+revision: 995a8ce48505e9eb
+expr add:tail type=i64 kind=binary span=23..28 text=a + b
+expr add:tail.l type=i64 kind=variable span=23..24 text=a
+expr add:tail.r type=i64 kind=variable span=27..28 text=b
+expr main:tail type=i64 kind=call span=48..59 text=add(20, 22)
+expr main:tail.arg0 type=i64 kind=int span=52..54 text=20
+expr main:tail.arg1 type=i64 kind=int span=56..58 text=22
 ```
 
-Replace a complete function by name, keeping surrounding source intact.
-This example works in Bash or Zsh.
+`v2 patch FILE ID REV EXPR` replaces exactly that expression, re-parses,
+type-checks, lowers and compile-checks the whole candidate, then prints it. The
+input file is never modified, stale revisions and type errors are rejected with
+empty stdout, and formatting or comments do not change IDs. An edit is one
+expression instead of one rewrite of the file.
 
 ```sh
-cp examples/hello.sg greeting.sg
-sangc patch greeting.sg --fn greet --code $'fn greet(name str) !io:\n    println(name)'
-sangc run greeting.sg
+REV=$(sangc v2 inspect example.sg | sed -n 's/^revision: //p')
+sangc v2 patch example.sg add:tail "$REV" 'a * b' > candidate.sg
 ```
 
-The replacement must define exactly one function of the same name. The
-compiler checks the resulting program before writing. It edits the file in
-place, moving the following bytes only when the function changes size.
-Validation failures leave the file unchanged. The write is not crash-atomic.
+### Ownership and lifetime verification
 
-## Language
+Buffers are owned by one binding. `let b = a` is therefore a compile error, a
+`[i64]` parameter is a read-only borrow for the duration of the call, and every
+allocation is freed at the end of its scope. A dataflow pass over the MIR —
+after optimization, not only after type checking — proves each allocation is
+freed exactly once and that no borrow outlives its owner; a violation is a
+compiler error rather than undefined behaviour.
 
-- Indent blocks with spaces. Use one statement per line and `#` for comments.
-  Lines support up to 128 tokens and 128 spaces of indentation.
-- Bind immutable values with `let` and writable ones with `mut`. Scalars are
-  `i64`, `f64`, `bool` and `str`. Numeric types never mix implicitly.
-- Functions are pure by default. Only `main` and functions declared with
-  `!io` can call `print`, `println` or other I/O functions. I/O functions
-  return no value. See [hello](examples/hello.sg).
-- Use `if` with optional `else`, `while` and half-open ranges such as
-  `for i in 0..len(a):`. Value-returning functions require an explicit
-  `return` on every path. See [Fibonacci](examples/fib.sg).
+```text
+$ sangc v2 run moved.sg
+moved.sg:9:17: cannot copy or move buffer binding moved
+```
 
-### Generic functions
+### Zero-heap algebraic effects
 
 ```sg
-fn id<T>(x T) -> T:
-    return x
+effect Counter { op bump(n i64) i64 }
 
-fn first<T>(xs [T]) -> T:
-    return xs[0]
+fn add_one() i64 !Counter { perform Counter::bump(1) }
 
-fn main():
-    let a = [2.5, 3.0]
-    first(a) |> id |> println
-    42 |> id |> println
+fn main() i64 {
+    mut total = 0;
+    mut i = 0
+    while i < 3 {
+        handle {
+            add_one()
+        } with {
+            Counter::bump(n) => { total = total + n; resume(total) }
+        }
+        i = i + 1
+    }
+    total
+}
 ```
 
-The compiler infers type parameters from arguments. Each distinct combination
-gets one checked, concrete function, also used by recursive calls. Generic
-bodies are type checked when instantiated. Use `T` for scalar or tagged values,
-`[T]` for read-only numeric slices and `<T, U>` for multiple parameters.
-Repeated uses of a parameter must agree.
+This prints `3`. `handle` puts one frame on its own stack and links it into the
+handler chain; `perform` walks that chain and calls a dispatch function generated
+for that operation, which calls the arm directly. No heap, no continuation
+capture, no indirect call: a resumed `perform` costs two calls and a load. An arm
+either ends in `resume(value)`, returning to the performing expression, or
+produces a value directly and abandons the rest of the block. Captured `mut`
+bindings are written back, so handler state is visible after the block. Call
+sites in functions that never `perform` pay nothing.
 
-The supported tagged types are `Option<i64>` with `some(x)` and `none()`,
-and `Result<i64, str>` with `ok(x)` and `err(message)`. Test them with
-`is_some` or `is_ok`, read a value with `unwrap_or(value, fallback)`, or
-read an error with `error_or(result, fallback)`.
-
-### Array ownership and views
+### Generics with monomorphization
 
 ```sg
-fn main():
-    mut a = buffer(3, 0)
-    a[1] = 42
-    let b = a
-    let view = slice(b, 1, 3)
-    println(view[0])
+fn id<T>(x T) T { x }
+
+struct Box<T> { val T }
+
+enum Maybe<T> { Some(T), None }
+
+fn unwrap_or<T>(m Maybe<T>, fallback T) T {
+    match m {
+        Maybe::Some(value) => value
+        Maybe::None => fallback
+    }
+}
 ```
 
-- Allocate numeric arrays with `[1, 2, 3]` or `buffer(n, 0.0)` in the outer
-  block of `main`. Each allocation is freed once when `main` finishes.
-- Binding `let b = a` transfers ownership. Using `a` again is a compile error,
-  including after a branch that may have moved it. A loop cannot repeatedly
-  move an outer binding.
-- Passing an array to a function taking `[i64]` or `[f64]` borrows it for
-  the call. See [dot product](examples/dot_product.sg).
-- Bind read-only views with `let v = borrow(a)` or `let v = slice(a, start, end)`.
-  Views prevent writes and moves of the owner until the end of their block.
-  Arrays and views cannot be returned. Index and half-open slice bounds are
-  checked at runtime.
+Type arguments are inferred from arguments and each concrete combination gets
+its own checked function body, struct layout and enum layout before codegen, so
+the JIT and a built binary run identical code.
+
+### struct, enum and match
+
+Fields are read and written with `p.x` and assigned with `p.x = 30`; enums carry
+positional payloads and `match` destructures them exhaustively.
+
+```sg
+enum Shape { Circle(i64), Rect(i64, i64), Empty }
+
+fn area(s Shape) i64 {
+    match s {
+        Shape::Circle(r) => r * r * 3,
+        Shape::Rect(w, h) => w * h,
+        Shape::Empty => 0,
+    }
+}
+```
+
+### extern "C"
+
+```sg
+extern "C" fn labs(x i64) i64
+
+fn main() i64 { labs(-42) }
+```
+
+Declared symbols must resolve before the program runs, so a missing or mistyped
+library function is a compile or link error instead of a failure at the first
+call.
+
+### Multi-file programs
+
+A file may `import "math.sg"`; imports are resolved relative to the importing
+file, merged before type checking, and diagnostics keep per-file positions.
+`build` refuses an output path that resolves to one of its own inputs.
+
+### Two backends, one MIR
+
+Verified MIR is optimized first: small non-recursive scalar functions are
+inlined, constants are folded, constant branches and the blocks they disable are
+removed, unused pure instructions are dropped and SSA values are compacted. The
+optimized program is verified again with the same checks, ownership included, so
+a rewrite cannot introduce unchecked MIR. Bodies that own handler frames are
+never inlined, because a handler must stay in the function whose stack holds its
+frame. The JIT and the object emitter share one Cranelift lowering, which is why
+`v2 run` and `v2 build` print the same result for every example.
 
 ## Benchmarks
 
-Run `python3 bench/run_bench.py` with Python 3, GCC, G++ and Rust installed.
-The script checks every native result, discards one warm-up and reports the
-median of five runs in rotating order. Wall time includes process startup,
-allocation, initialization and output. Compilation is excluded.
+`bench/v2/run.py` builds every implementation of a case once, checks that all of
+them print the same result, discards a warm-up, then times 25 rotating runs of
+each command. The table reports the smallest child CPU time (`user + sys`) of
+those runs. CPU time is used because the host was also running other work (load
+average above 40 on 16 threads), which moved wall time by up to 30% between runs
+while CPU time stayed within about 10% across repeats. Every figure covers a
+whole process, including argument parsing, allocation, initialization and
+printing. Compilation is excluded except in the JIT column, where the compiler
+runs inside the timed process, so its compile time is listed separately.
 
-Sample on a Ryzen 7 5700X with GCC 16.2.1 and rustc 1.100.1, using native CPU
-tuning for all three compilers, G++ at `-O3` and Rust at `-O`.
+Host: Ryzen 7 5700X (8 cores, 16 threads), Linux, GCC 16.2.1, rustc 1.100.1,
+Cranelift 0.138. C++ is `g++ -std=c++20 -O3 -march=native`; Rust is `rustc -O`.
 
-| Program | Sang | C++ | Rust | Output |
+| Program | Sang AOT | Sang JIT | C++ | Rust |
 |---|---:|---:|---:|---:|
-| Recursive fib(42) | 1.61 ms | 259.45 ms | 466.92 ms | 267914296 |
-| 10 million i64 pairs | 27.63 ms | 86.13 ms | 66.02 ms | 879999047 |
+| `twice`/`inc` call chain, 2M iterations | 3.08 ms | 5.75 ms | 1.71 ms | 1.69 ms |
+| Dot product, 2M elements | 38.56 ms | 44.26 ms | 25.21 ms | 24.90 ms |
+| `Counter` effect resumed, 1M iterations | 17.54 ms | 25.78 ms | 1.83 ms | 1.80 ms |
 
-Sang had the lowest median for both programs in this run. The Fibonacci
-programs perform different amounts of work. For pure `i64 -> i64` functions
-whose final return combines two self-calls, Sang caches completed results for
-arguments 0 through 255. The C++ and Rust implementations use plain recursion.
-These timings cover each program from start to finish.
+The JIT spends 2.51, 2.90 and 3.21 ms compiling those three programs before it
+runs them. An empty `main` costs 1.35 ms (Sang AOT), 2.24 ms (Sang JIT), 1.39 ms
+(C++) and 1.64 ms (Rust) by the same protocol; that is process startup, and it is
+why the first row compresses a larger difference than its totals suggest.
 
-Sang emits inline functions, restricted pointers and a GCC `ivdep` hint for
-independent indexed stores. On Linux it requests transparent huge pages for
-large arrays when supported. The dot product uses integer arithmetic.
-Performance depends on the host, compiler, memory configuration and workload.
+MIR inlining is worth the most on that row. The same compiler built with the
+inliner disabled — one constant, everything else identical — takes 13.58 ms
+there instead of 3.08 ms, so inlining turns 12.2 ms of work into 1.7 ms, about
+seven times faster.
 
-Source size below counts complete files as **characters / estimated pieces**.
-The heuristic splits letters into groups of up to four, digits into groups of
-up to three, and counts each punctuation mark and newline once. It ignores
-other whitespace. Actual model token counts depend on the tokenizer.
-Python is included only in the source comparison.
+The call chain is also the clearest scalar-versus-vector case. Run for 20M
+iterations to get startup out of the way, Sang takes 20.4 ms, C++ 1.3 ms and
+Rust 1.6 ms: about 1.0 ns per iteration against 0.07 ns, because gcc and LLVM
+turn the loop into vector code and Sang emits one scalar add chain per
+iteration. The dot product shows the same gap with checked access on top. Every
+`a[i]` is a call to a bounds-checked runtime helper, so the whole program costs
+19 ns per element against 13 ns for the C++ version, which gcc vectorizes and
+which is then memory-bound.
 
-| Program | Sang | C++ | Rust | Python |
-|---|---:|---:|---:|---:|
-| Fibonacci | 125 / 55 | 178 / 88 | 137 / 68 | 95 / 44 |
-| Dot product | 293 / 131 | 446 / 217 | 345 / 169 | 153 / 80 |
+The effect row compares real dispatch with a hand-written equivalent. Sang pays
+about 16 ns per resumed `perform` because the handler chain is walked and
+dispatched at run time; the same loop in Sang without effects takes 0.9 ms for
+1M iterations, and the C++ and Rust versions inline the operation away entirely.
+That is the intended cost of zero-heap handlers, not an accident.
+
+Source size matters when a model writes the program, so here are the same three
+files as characters and as tokens (tiktoken 0.14.0; `o200k_base` counts, and
+`cl100k_base` differs by at most two tokens).
+
+| Program | Sang | C++ | Rust |
+|---|---:|---:|---:|
+| Call chain | 67 tokens / 178 chars | 111 / 323 | 80 / 213 |
+| Dot product | 120 / 291 | 264 / 781 | 160 / 404 |
+| Effects | 111 / 392 | 147 / 488 | 118 / 393 |
+
+Reproduce with `python3 bench/v2/run.py`, or add
+`--sangc-noninline PATH` to a compiler built with inlining disabled for the
+inlining row. Token counts come from `uv run --offline --with tiktoken python
+bench/v2/tokens.py`.
+
+## Limits
+
+- Scalars are `i64` and `bool`; there is no floating point and no string type.
+- Buffers hold `i64` only, cannot be copied, moved to another binding, replaced
+  or returned, and are checked on every access.
+- Effects carry `i64` values, arms capture `i64` bindings, and `resume` is
+  one-shot and immediate: an arm cannot suspend the caller.
+- There is no `break`, `continue`, closure, trait or concurrency; the runtime
+  keeps one global handler stack, so programs are single-threaded.
+- Input is limited to 1 MiB, 1024 meaningful tokens and 256 nested expressions,
+  which keeps malformed input from overflowing the process stack.
+- Signed division and remainder are checked; addition, subtraction,
+  multiplication and negation wrap in two's complement.
+
+## Development
+
+```sh
+cargo fmt --check
+cargo test --locked
+```
+
+Examples live in [examples/v2](examples/v2); the design notes and the exact
+ownership and limit rules are in [docs/v2.md](docs/v2.md) and
+[docs/v2-limits.md](docs/v2-limits.md).
