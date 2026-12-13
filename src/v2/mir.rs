@@ -643,7 +643,29 @@ impl Builder<'_> {
     ) -> Result<BlockId> {
         let (buffer, current) = self.lower_var(&assign.name, current, env)?;
         let (index, current) = self.lower_expr(&assign.index, current, env)?;
-        let (value, end) = self.lower_expr(&assign.value, current, env)?;
+        let (value, current) = self.lower_expr(&assign.value, current, env)?;
+        let (value, end) = match assign.op {
+            Some(op) => {
+                let loaded = self.value(Type::I64);
+                self.inst(
+                    current,
+                    MirInst::BufferLoad {
+                        dst: loaded,
+                        buffer,
+                        index,
+                    },
+                );
+                if matches!(op, BinOp::Div | BinOp::Rem) {
+                    self.checked_division(op, Type::I64, loaded, value, current)?
+                } else {
+                    (
+                        self.binary_inst(current, Type::I64, op, loaded, value),
+                        current,
+                    )
+                }
+            }
+            None => (value, current),
+        };
         self.inst(
             end,
             MirInst::BufferStore {

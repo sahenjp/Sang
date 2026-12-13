@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const USAGE: &str = "usage: sangc v2 run FILE [-- PROGRAM_ARGS...] | check FILE | build FILE -o OUTPUT | fmt FILE | inspect FILE | patch FILE ID REV EXPR";
+pub const USAGE: &str = "usage: sangc v2 run FILE [-- PROGRAM_ARGS...] | check FILE [--canonical] | build FILE -o OUTPUT [--canonical] | fmt FILE | inspect FILE | patch FILE ID REV EXPR | patch FILE --batch JSON_OR_PATH | patch --batch JSON_OR_PATH FILE";
 
 pub struct Analysis {
     pub parsed: Parsed,
@@ -206,7 +206,90 @@ fn run_file(file: &str, args: &[String]) -> std::result::Result<i32, String> {
     Ok(0)
 }
 
+/// Reject a source file that `sangc v2 fmt` would rewrite, with the position
+/// of the first differing byte.
+fn require_canonical(file: &str, project: &Project) -> std::result::Result<(), String> {
+    let formatted = super::format::format(&project.parsed);
+    if formatted == project.source {
+        return Ok(());
+    }
+    let position = project
+        .source
+        .bytes()
+        .zip(formatted.bytes())
+        .position(|(left, right)| left != right)
+        .unwrap_or(project.source.len().min(formatted.len()));
+    let (line, column) = super::error::line_col(&project.source, position);
+    Err(format!(
+        "{file}:{line}:{column}: source is not canonical; first difference at byte {position}; \
+         run `sangc v2 fmt {file}` to rewrite it"
+    ))
+}
+
+fn run_batch_patch(file: &str, batch_arg: &str) -> std::result::Result<i32, String> {
+    let analysis = analyze_file(file)?;
+    // The batch argument is inline JSON, or a path to a JSON document.
+    let requests_text = match fs::read_to_string(batch_arg) {
+        Ok(text) => text,
+        Err(_) => batch_arg.to_owned(),
+    };
+    let report = edit::patch_batch(
+        &analysis.source,
+        &requests_text,
+        &analysis.hir,
+        |candidate| {
+            let updated = modules::load(file, candidate.to_owned()).map_err(Error::new)?;
+            jit::compile_check(&updated.mir).map_err(|e| Error::new(e.message))?;
+            Ok(updated.hir)
+        },
+    );
+    print!("{}", report.to_json(file));
+    Ok(if report.ok { 0 } else { 1 })
+}
+
+/// Recognize `patch [--batch JSON_OR_PATH] FILE` in either argument order.
+fn batch_patch_args(args: &[String]) -> Option<std::result::Result<i32, String>> {
+    if args.first().map(String::as_str) != Some("patch") {
+        return None;
+    }
+    let mut positional: Vec<String> = Vec::new();
+    let mut batch: Option<String> = None;
+    let mut index = 1;
+    while index < args.len() {
+        if args[index] == "--batch" {
+            if batch.is_some() || index + 1 >= args.len() {
+                return Some(Err(USAGE.into()));
+            }
+            batch = Some(args[index + 1].clone());
+            index += 2;
+        } else {
+            positional.push(args[index].clone());
+            index += 1;
+        }
+    }
+    let Some(batch) = batch else {
+        return None;
+    };
+    if positional.len() != 1 {
+        return Some(Err(USAGE.into()));
+    }
+    Some(run_batch_patch(&positional[0], &batch))
+}
+
 pub fn run(args: &[String]) -> std::result::Result<i32, String> {
+    if let Some(outcome) = batch_patch_args(args) {
+        return outcome;
+    }
+    let mut canonical = false;
+    let mut rest: Vec<String> = Vec::new();
+    for arg in args {
+        if arg == "--canonical" {
+            canonical = true;
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    let args = &rest[..];
     match args {
         [command, file] if command == "run" => run_file(file, &[]),
         [command, file, separator, program_args @ ..] if command == "run" && separator == "--" => {
@@ -214,10 +297,17 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
         }
         [command, file] if command == "check" => {
             let analysis = analyze_file(file)?;
+            if canonical {
+                require_canonical(file, &analysis)?;
+            }
             jit::compile_check(&analysis.mir).map_err(|e| format!("{file}: {}", e.message))?;
             Ok(0)
         }
         [command, file, output_flag, output] if command == "build" && output_flag == "-o" => {
+            if canonical {
+                let analysis = analyze_file(file)?;
+                require_canonical(file, &analysis)?;
+            }
             build(file, output)
         }
         [command, file] if command == "fmt" => {

@@ -160,6 +160,8 @@ pub struct Assign {
     pub fields: Vec<(String, Range<usize>)>,
     pub name: String,
     pub name_span: Range<usize>,
+    /// `Some(op)` for a compound assignment such as `name += value`.
+    pub op: Option<BinOp>,
     pub value: Expr,
     pub span: Range<usize>,
 }
@@ -169,6 +171,8 @@ pub struct IndexAssign {
     pub name: String,
     pub name_span: Range<usize>,
     pub index: Expr,
+    /// `Some(op)` for a compound assignment such as `name[i] += value`.
+    pub op: Option<BinOp>,
     pub value: Expr,
     pub span: Range<usize>,
 }
@@ -255,6 +259,18 @@ impl BinOp {
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 2,
             BinOp::Add | BinOp::Sub => 3,
             BinOp::Mul | BinOp::Div | BinOp::Rem => 4,
+        }
+    }
+
+    /// The binary operator behind a compound assignment token, if any.
+    pub(crate) fn from_assign_token(kind: TokenKind) -> Option<BinOp> {
+        match kind {
+            TokenKind::PlusEq => Some(BinOp::Add),
+            TokenKind::MinusEq => Some(BinOp::Sub),
+            TokenKind::StarEq => Some(BinOp::Mul),
+            TokenKind::SlashEq => Some(BinOp::Div),
+            TokenKind::PercentEq => Some(BinOp::Rem),
+            _ => None,
         }
     }
 }
@@ -1115,7 +1131,10 @@ impl<'a> Parser<'a> {
                             return self
                                 .significant_after(index)
                                 .and_then(|next| self.tokens.get(next))
-                                .is_some_and(|next| next.kind == TokenKind::Eq);
+                                .is_some_and(|next| {
+                                    next.kind == TokenKind::Eq
+                                        || BinOp::from_assign_token(next.kind).is_some()
+                                });
                         }
                     }
                     TokenKind::LParen => paren_depth += 1,
@@ -1166,7 +1185,30 @@ impl<'a> Parser<'a> {
         {
             next += 2;
         }
-        self.significant_kind(next) == Some(TokenKind::Eq)
+        self.significant_kind(next)
+            .is_some_and(|kind| kind == TokenKind::Eq || BinOp::from_assign_token(kind).is_some())
+    }
+
+    /// `=` or a compound assignment operator, returning the binary operator
+    /// for compound forms.
+    fn assignment_operator(&mut self) -> Result<Option<BinOp>> {
+        self.eat_trivia();
+        let Some(kind) = self.significant_kind(0) else {
+            return Err(Error::new("expected = or a compound assignment operator"));
+        };
+        if kind == TokenKind::Eq {
+            self.bump();
+            return Ok(None);
+        }
+        let Some(op) = BinOp::from_assign_token(kind) else {
+            let span = self.significant_span().unwrap_or(0..0);
+            return Err(Error::at(
+                "expected = or a compound assignment operator",
+                span,
+            ));
+        };
+        self.bump();
+        Ok(Some(op))
     }
 
     fn assign_stmt(&mut self) -> Result<Assign> {
@@ -1176,7 +1218,7 @@ impl<'a> Parser<'a> {
         while self.eat(TokenKind::Dot) {
             fields.push(self.expect_ident()?);
         }
-        self.expect(TokenKind::Eq, "=")?;
+        let op = self.assignment_operator()?;
         let value = self.expr(0, false)?;
         let end = self.finish_statement(value.span.end, "assignment")?;
         self.complete();
@@ -1184,6 +1226,7 @@ impl<'a> Parser<'a> {
             fields,
             name,
             name_span: name_span.clone(),
+            op,
             value,
             span: name_span.start..end,
         })
@@ -1195,7 +1238,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LBracket, "[")?;
         let index = self.expr(0, false)?;
         self.expect(TokenKind::RBracket, "]")?;
-        self.expect(TokenKind::Eq, "=")?;
+        let op = self.assignment_operator()?;
         let value = self.expr(0, false)?;
         let end = self.finish_statement(value.span.end, "indexed assignment")?;
         self.complete();
@@ -1203,6 +1246,7 @@ impl<'a> Parser<'a> {
             name,
             name_span: name_span.clone(),
             index,
+            op,
             value,
             span: name_span.start..end,
         })

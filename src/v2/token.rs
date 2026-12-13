@@ -47,6 +47,11 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
     EqEq,
     BangEq,
     Lt,
@@ -190,10 +195,30 @@ pub fn lex(source: &str) -> Vec<Token> {
                         TokenKind::Dot
                     }
                 }
+                '+' if rest.starts_with("+=") => {
+                    end += 1;
+                    TokenKind::PlusEq
+                }
                 '+' => TokenKind::Plus,
+                '-' if rest.starts_with("-=") => {
+                    end += 1;
+                    TokenKind::MinusEq
+                }
                 '-' => TokenKind::Minus,
+                '*' if rest.starts_with("*=") => {
+                    end += 1;
+                    TokenKind::StarEq
+                }
                 '*' => TokenKind::Star,
+                '/' if rest.starts_with("/=") => {
+                    end += 1;
+                    TokenKind::SlashEq
+                }
                 '/' => TokenKind::Slash,
+                '%' if rest.starts_with("%=") => {
+                    end += 1;
+                    TokenKind::PercentEq
+                }
                 '%' => TokenKind::Percent,
                 '=' if rest.starts_with("=>") => {
                     end += 1;
@@ -255,6 +280,53 @@ mod tests {
         assert_eq!(
             tokens.iter().map(|t| t.text.as_str()).collect::<String>(),
             src
+        );
+    }
+
+    #[test]
+    fn compound_assignment_operators_lex_as_single_tokens() {
+        let src = "a += 1; b -= 2; c *= 3; d /= 4; e %= 5; a + = 6; a <= b; a == b";
+        let kinds: Vec<TokenKind> = lex(src)
+            .into_iter()
+            .filter(|token| !token.kind.is_trivia())
+            .map(|token| token.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::Ident,
+                TokenKind::PlusEq,
+                TokenKind::Int,
+                TokenKind::Semicolon,
+                TokenKind::Ident,
+                TokenKind::MinusEq,
+                TokenKind::Int,
+                TokenKind::Semicolon,
+                TokenKind::Ident,
+                TokenKind::StarEq,
+                TokenKind::Int,
+                TokenKind::Semicolon,
+                TokenKind::Ident,
+                TokenKind::SlashEq,
+                TokenKind::Int,
+                TokenKind::Semicolon,
+                TokenKind::Ident,
+                TokenKind::PercentEq,
+                TokenKind::Int,
+                TokenKind::Semicolon,
+                TokenKind::Ident,
+                TokenKind::Plus,
+                TokenKind::Eq,
+                TokenKind::Int,
+                TokenKind::Semicolon,
+                TokenKind::Ident,
+                TokenKind::LtEq,
+                TokenKind::Ident,
+                TokenKind::Semicolon,
+                TokenKind::Ident,
+                TokenKind::EqEq,
+                TokenKind::Ident,
+            ]
         );
     }
 }

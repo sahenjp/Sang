@@ -1,7 +1,10 @@
 use super::error::{Error, Result};
 use super::hir::{HirBlock, HirExpr, HirExprKind, HirProgram, HirStmt, Type};
+use super::json::{self, Json};
 use super::syntax::{parse, parse_expression, BinOp, Cst, Expr, ExprKind};
 use super::token::{lex, TokenKind};
+use std::collections::HashSet;
+use std::ops::Range;
 
 pub fn revision(source: &str) -> String {
     // FNV-1a, used as a deterministic optimistic-concurrency token rather
@@ -372,7 +375,7 @@ pub(super) fn prepare_patch(
     expected_revision: &str,
     replacement: &str,
     program: &HirProgram,
-) -> Result<(String, std::ops::Range<usize>)> {
+) -> Result<(String, Range<usize>)> {
     let actual_revision = revision(source);
     if expected_revision != actual_revision {
         return Err(Error::new(format!(
@@ -383,6 +386,22 @@ pub(super) fn prepare_patch(
     if target.expr.span.end > source.len() {
         return Err(Error::new("patch target belongs to an imported module"));
     }
+    splice(
+        source,
+        target.expr.span.clone(),
+        target.context,
+        replacement,
+    )
+}
+
+/// Replace the expression at `span` with `replacement`, returning the new source
+/// and the span the replacement occupies in it.
+fn splice(
+    source: &str,
+    span: Range<usize>,
+    context: OperandContext,
+    replacement: &str,
+) -> Result<(String, Range<usize>)> {
     let replacement = replacement.trim();
     if replacement.is_empty() {
         return Err(Error::new("replacement expression is empty"));
@@ -399,11 +418,11 @@ pub(super) fn prepare_patch(
     }
 
     let mut insertion = replacement.to_owned();
-    if replacement_needs_parentheses(&replacement_expr, replacement, target.context) {
+    if replacement_needs_parentheses(&replacement_expr, replacement, context) {
         insertion = format!("({insertion})");
     } else {
-        let before = source.as_bytes()[..target.expr.span.start].last().copied();
-        let after = source.as_bytes()[target.expr.span.end..].first().copied();
+        let before = source.as_bytes()[..span.start].last().copied();
+        let after = source.as_bytes()[span.end..].first().copied();
         if word_merge(before, insertion.as_bytes().first().copied()) {
             insertion.insert(0, ' ');
         }
@@ -412,8 +431,8 @@ pub(super) fn prepare_patch(
         }
     }
 
-    let before = &source[..target.expr.span.start];
-    let after = &source[target.expr.span.end..];
+    let before = &source[..span.start];
+    let after = &source[span.end..];
     // The parser looks across newlines for binary minus and calls. Seal only
     // ambiguous boundaries, placing separators before any trailing comment.
     let mut candidate = before.to_owned();
@@ -454,14 +473,14 @@ pub(super) fn verify_patch(
     qualified_id: &str,
     program: &HirProgram,
     updated: &HirProgram,
-    expected: std::ops::Range<usize>,
+    expected: Range<usize>,
 ) -> Result<()> {
     // Compilation alone can accept an edit that consumed a sibling. Require
     // the same path to cover exactly the replacement and retain the ordered
     // expression paths and kinds outside the edited subtree.
     let target = find_expression(program, qualified_id)?;
     let actual = find_expression(updated, qualified_id)?;
-    let outside = |program: &HirProgram, span: std::ops::Range<usize>| {
+    let outside = |program: &HirProgram, span: Range<usize>| {
         // Omit source text since ancestor text and byte offsets can change.
         expressions(program, "")
             .into_iter()
@@ -474,4 +493,335 @@ pub(super) fn verify_patch(
         return Err(Error::new("patch changes surrounding expression structure"));
     }
     Ok(())
+}
+
+/// One `(id, rev, expr)` edit in a `--batch` request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchEdit {
+    pub id: String,
+    pub rev: String,
+    pub expr: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchDiagnostic {
+    pub id: Option<String>,
+    pub message: String,
+    pub span: Option<Range<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppliedEdit {
+    pub id: String,
+    pub expr: String,
+    pub span: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchApplied {
+    pub source: String,
+    pub patched_revision: String,
+    pub edits: Vec<AppliedEdit>,
+}
+
+/// Outcome of a batch patch transaction. On success `applied` carries the
+/// patched source; on any failure `diagnostics` lists every problem and nothing
+/// is applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchReport {
+    pub ok: bool,
+    pub revision: String,
+    pub diagnostics: Vec<BatchDiagnostic>,
+    pub applied: Option<BatchApplied>,
+}
+
+/// Parse a batch request document: a JSON array of `{"id", "rev", "expr"}`
+/// objects, or an object with an `"edits"` array of them.
+pub fn parse_batch(text: &str) -> std::result::Result<Vec<BatchEdit>, String> {
+    let value = json::parse(text)?;
+    let items: &[Json] = match &value {
+        Json::Arr(items) => items,
+        Json::Obj(_) => value.get("edits").and_then(Json::as_array).ok_or_else(|| {
+            "batch must be a JSON array of {\"id\", \"rev\", \"expr\"} objects \
+                 or an object with an \"edits\" array"
+                .to_owned()
+        })?,
+        _ => {
+            return Err(
+                "batch must be a JSON array of {\"id\", \"rev\", \"expr\"} objects".to_owned(),
+            )
+        }
+    };
+    let mut edits = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let field = |name: &str| -> std::result::Result<String, String> {
+            item.get(name)
+                .and_then(Json::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("edit {index} needs a string \"{name}\""))
+        };
+        edits.push(BatchEdit {
+            id: field("id")?,
+            rev: field("rev")?,
+            expr: field("expr")?,
+        });
+    }
+    Ok(edits)
+}
+
+/// Apply every edit against the original source in one transaction: all
+/// revisions must match, all ids must resolve to distinct non-overlapping
+/// expressions, and the combined result must pass `validate` plus a structural
+/// check before anything is reported as applied.
+pub fn patch_batch(
+    source: &str,
+    requests_text: &str,
+    program: &HirProgram,
+    validate: impl FnOnce(&str) -> Result<HirProgram>,
+) -> BatchReport {
+    let current_revision = revision(source);
+    let fail = |diagnostics: Vec<BatchDiagnostic>| BatchReport {
+        ok: false,
+        revision: current_revision.clone(),
+        diagnostics,
+        applied: None,
+    };
+    let requests = match parse_batch(requests_text) {
+        Ok(requests) => requests,
+        Err(message) => {
+            return fail(vec![BatchDiagnostic {
+                id: None,
+                message,
+                span: None,
+            }])
+        }
+    };
+    let mut diagnostics = Vec::new();
+    for request in &requests {
+        if request.rev != current_revision {
+            diagnostics.push(BatchDiagnostic {
+                id: Some(request.id.clone()),
+                message: format!(
+                    "stale revision: expected {}, current {current_revision}",
+                    request.rev
+                ),
+                span: None,
+            });
+        }
+    }
+    let mut resolved: Vec<(&BatchEdit, TargetExpr<'_>)> = Vec::new();
+    let mut seen = HashSet::new();
+    for request in &requests {
+        if !seen.insert(request.id.clone()) {
+            diagnostics.push(BatchDiagnostic {
+                id: Some(request.id.clone()),
+                message: "duplicate edit id in batch".to_owned(),
+                span: None,
+            });
+            continue;
+        }
+        match find_expression(program, &request.id) {
+            Ok(target) => {
+                if target.expr.span.end > source.len() {
+                    diagnostics.push(BatchDiagnostic {
+                        id: Some(request.id.clone()),
+                        message: "patch target belongs to an imported module".to_owned(),
+                        span: Some(target.expr.span.clone()),
+                    });
+                } else {
+                    resolved.push((request, target));
+                }
+            }
+            Err(error) => diagnostics.push(BatchDiagnostic {
+                id: Some(request.id.clone()),
+                message: error.message,
+                span: error.span,
+            }),
+        }
+    }
+    resolved.sort_by_key(|(_, target)| target.expr.span.start);
+    for window in resolved.windows(2) {
+        let (left, left_target) = &window[0];
+        let (right, right_target) = &window[1];
+        if left_target.expr.span.end > right_target.expr.span.start {
+            diagnostics.push(BatchDiagnostic {
+                id: Some(right.id.clone()),
+                message: format!("edit overlaps {}", left.id),
+                span: Some(right_target.expr.span.clone()),
+            });
+        }
+    }
+    if !diagnostics.is_empty() {
+        return fail(diagnostics);
+    }
+
+    // Edits are disjoint, so applying them in source order against the evolving
+    // candidate keeps every later span shifted by the accumulated delta.
+    let mut candidate = source.to_owned();
+    let mut delta = 0usize;
+    let mut applied: Vec<(String, Range<usize>, Range<usize>)> = Vec::new();
+    let mut applied_edits = Vec::new();
+    for (request, target) in &resolved {
+        let span = (target.expr.span.start + delta)..(target.expr.span.end + delta);
+        match splice(&candidate, span, target.context, &request.expr) {
+            Ok((next, expected)) => {
+                delta += next.len() - candidate.len();
+                applied.push((
+                    request.id.clone(),
+                    target.expr.span.clone(),
+                    expected.clone(),
+                ));
+                applied_edits.push(AppliedEdit {
+                    id: request.id.clone(),
+                    expr: request.expr.clone(),
+                    span: expected,
+                });
+                candidate = next;
+            }
+            Err(error) => diagnostics.push(BatchDiagnostic {
+                id: Some(request.id.clone()),
+                message: error.message,
+                span: error.span,
+            }),
+        }
+    }
+    if !diagnostics.is_empty() {
+        return fail(diagnostics);
+    }
+
+    let updated = match validate(&candidate) {
+        Ok(updated) => updated,
+        Err(error) => {
+            return fail(vec![BatchDiagnostic {
+                id: None,
+                message: error.message,
+                span: error.span,
+            }])
+        }
+    };
+    if let Err(error) = verify_batch(program, &updated, &applied) {
+        return fail(vec![BatchDiagnostic {
+            id: None,
+            message: error.message,
+            span: error.span,
+        }]);
+    }
+    BatchReport {
+        ok: true,
+        revision: current_revision,
+        diagnostics: Vec::new(),
+        applied: Some(BatchApplied {
+            patched_revision: revision(&candidate),
+            source: candidate,
+            edits: applied_edits,
+        }),
+    }
+}
+
+/// Structural check for a batch: every edited path must cover exactly its
+/// replacement, and the ordered expression paths and kinds outside all edited
+/// subtrees must be unchanged.
+fn verify_batch(
+    program: &HirProgram,
+    updated: &HirProgram,
+    applied: &[(String, Range<usize>, Range<usize>)],
+) -> Result<()> {
+    for (id, _, expected) in applied {
+        let actual = find_expression(updated, id)?;
+        if actual.expr.span != *expected {
+            return Err(Error::new(format!(
+                "patch of {id} changes surrounding expression structure"
+            )));
+        }
+    }
+    fn outside<'a>(
+        program: &'a HirProgram,
+        spans: &'a [Range<usize>],
+    ) -> impl Iterator<Item = (String, &'static str)> + 'a {
+        expressions(program, "")
+            .into_iter()
+            .filter(|e| {
+                spans
+                    .iter()
+                    .all(|span| e.span.start < span.start || e.span.end > span.end)
+            })
+            .map(|e| (e.qualified_id, e.kind))
+    }
+    let original_spans: Vec<Range<usize>> =
+        applied.iter().map(|(_, span, _)| span.clone()).collect();
+    let expected_spans: Vec<Range<usize>> =
+        applied.iter().map(|(_, _, span)| span.clone()).collect();
+    if !outside(program, &original_spans).eq(outside(updated, &expected_spans)) {
+        return Err(Error::new(
+            "batch patch changes surrounding expression structure",
+        ));
+    }
+    Ok(())
+}
+
+impl BatchReport {
+    /// Structured JSON diagnostics for the batch transaction, printed on
+    /// stdout whether the transaction succeeded or failed.
+    pub fn to_json(&self, file: &str) -> String {
+        fn span_json(span: &Option<Range<usize>>) -> String {
+            match span {
+                Some(span) => format!("[{}, {}]", span.start, span.end),
+                None => "null".to_owned(),
+            }
+        }
+        let mut out = String::from("{\n");
+        out.push_str(&format!("  \"ok\": {},\n", self.ok));
+        out.push_str(&format!("  \"file\": \"{}\",\n", json::escape(file)));
+        out.push_str(&format!("  \"revision\": \"{}\",\n", self.revision));
+        if let Some(applied) = &self.applied {
+            out.push_str(&format!(
+                "  \"patched_revision\": \"{}\",\n",
+                applied.patched_revision
+            ));
+            out.push_str("  \"edits\": [");
+            for (index, edit) in applied.edits.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "\n    {{\"id\": \"{}\", \"expr\": \"{}\", \"span\": [{}, {}]}}",
+                    json::escape(&edit.id),
+                    json::escape(&edit.expr),
+                    edit.span.start,
+                    edit.span.end
+                ));
+            }
+            if !applied.edits.is_empty() {
+                out.push_str("\n  ");
+            }
+            out.push_str("],\n");
+            out.push_str(&format!(
+                "  \"source\": \"{}\"\n",
+                json::escape(&applied.source)
+            ));
+        } else {
+            out.push_str("  \"diagnostics\": [");
+            for (index, diagnostic) in self.diagnostics.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "\n    {{\"id\": {}, \"message\": \"{}\", \"span\": {}}}",
+                    diagnostic
+                        .id
+                        .as_ref()
+                        .map(|id| format!("\"{}\"", json::escape(id)))
+                        .unwrap_or_else(|| "null".to_owned()),
+                    json::escape(&diagnostic.message),
+                    span_json(&diagnostic.span)
+                ));
+            }
+            if !self.diagnostics.is_empty() {
+                out.push_str("\n  ");
+            }
+            out.push_str("]\n");
+        }
+        out.push_str("}\n");
+        out
+    }
 }

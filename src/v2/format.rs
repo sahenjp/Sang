@@ -1,4 +1,4 @@
-use super::syntax::{Block, CstElement, CstNode, Expr, ExprKind, NodeKind, Parsed, Stmt};
+use super::syntax::{Block, Cst, CstElement, CstNode, Expr, ExprKind, NodeKind, Parsed, Stmt};
 use super::token::{Token, TokenKind};
 
 fn newline(out: &mut String) {
@@ -57,12 +57,29 @@ fn is_operator(kind: TokenKind) -> bool {
             | TokenKind::Star
             | TokenKind::Slash
             | TokenKind::Percent
+            | TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::SlashEq
+            | TokenKind::PercentEq
             | TokenKind::EqEq
             | TokenKind::BangEq
             | TokenKind::Lt
             | TokenKind::LtEq
             | TokenKind::Gt
             | TokenKind::GtEq
+    )
+}
+
+/// Compound assignment operators: after one of these a `-` is unary.
+fn is_compound_assign(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::SlashEq
+            | TokenKind::PercentEq
     )
 }
 
@@ -236,10 +253,107 @@ fn generic_angles(tokens: &[Token]) -> std::collections::HashSet<usize> {
     tight
 }
 
+/// Token indices of one `Param` node's type: everything after the leading
+/// `Ident (, Ident)*` name run. Trivia between names is skipped, so a name is
+/// never mistaken for part of the type.
+fn param_type_tokens(cst: &Cst, param: &CstNode) -> Vec<usize> {
+    let children = &param.children;
+    let kind = |child: Option<&CstElement>| match child {
+        Some(CstElement::Token(index)) => cst.tokens[*index].kind,
+        _ => TokenKind::Unknown,
+    };
+    let trivia = |child: Option<&CstElement>| match child {
+        Some(CstElement::Token(index)) => cst.tokens[*index].kind.is_trivia(),
+        _ => false,
+    };
+    // Skip leading trivia, then the first name.
+    let mut index = 0usize;
+    while trivia(children.get(index)) {
+        index += 1;
+    }
+    if matches!(children.get(index), Some(CstElement::Token(_))) {
+        index += 1;
+    }
+    // More names: trivia, Comma, trivia, Ident.
+    loop {
+        let mut lookahead = index;
+        while trivia(children.get(lookahead)) {
+            lookahead += 1;
+        }
+        if kind(children.get(lookahead)) != TokenKind::Comma {
+            break;
+        }
+        lookahead += 1;
+        while trivia(children.get(lookahead)) {
+            lookahead += 1;
+        }
+        if kind(children.get(lookahead)) != TokenKind::Ident {
+            break;
+        }
+        index = lookahead + 1;
+    }
+    children[index..]
+        .iter()
+        .filter_map(|child| match child {
+            CstElement::Token(token) if !cst.tokens[*token].kind.is_trivia() => Some(*token),
+            _ => None,
+        })
+        .collect()
+}
+
+fn param_type_text(cst: &Cst, param: &CstNode) -> String {
+    param_type_tokens(cst, param)
+        .iter()
+        .map(|index| cst.tokens[*index].text.as_str())
+        .collect()
+}
+
+/// Canonical grouped parameters: consecutive parameters sharing one type print
+/// as `a, b i64`, so every type but the last in a run is dropped.
+fn grouped_param_drops(cst: &Cst) -> std::collections::HashSet<usize> {
+    use std::collections::HashSet;
+
+    fn walk(node: &CstNode, cst: &Cst, drop: &mut HashSet<usize>) {
+        if node.kind == NodeKind::ParamList {
+            let params: Vec<&CstNode> = node
+                .children
+                .iter()
+                .filter_map(|child| match child {
+                    CstElement::Node(child) if child.kind == NodeKind::Param => Some(child),
+                    _ => None,
+                })
+                .collect();
+            let mut start = 0usize;
+            while start < params.len() {
+                let mut end = start;
+                while end + 1 < params.len()
+                    && param_type_text(cst, params[end]) == param_type_text(cst, params[end + 1])
+                {
+                    end += 1;
+                }
+                for param in &params[start..end] {
+                    drop.extend(param_type_tokens(cst, param));
+                }
+                start = end + 1;
+            }
+        }
+        for child in &node.children {
+            if let CstElement::Node(child) = child {
+                walk(child, cst, drop);
+            }
+        }
+    }
+
+    let mut drop = HashSet::new();
+    walk(&cst.root, cst, &mut drop);
+    drop
+}
+
 /// Print a canonical token-level layout. Trivia is not copied wholesale, but
 /// every comment token is retained exactly once and in source order. Optional
 /// semicolons are normalized: `let`, `mut`, and assignment statements always
-/// end with one and block tail expressions never do.
+/// end with one and block tail expressions never do. Consecutive parameters
+/// of the same type are grouped as `a, b i64`.
 pub fn format(parsed: &Parsed) -> String {
     fn line_starts(node: &CstNode, starts: &mut Vec<usize>) {
         if matches!(
@@ -273,6 +387,7 @@ pub fn format(parsed: &Parsed) -> String {
         }
     }
     let tight_angles = generic_angles(&cst.tokens);
+    let dropped_params = grouped_param_drops(cst);
     let mut out = String::new();
     let mut depth = 0usize;
     let mut previous: Option<TokenKind> = None;
@@ -281,6 +396,9 @@ pub fn format(parsed: &Parsed) -> String {
     for (index, token) in tokens.iter().enumerate() {
         if token.kind == TokenKind::Whitespace {
             newline_before |= token.text.contains('\n') || token.text.contains('\r');
+            continue;
+        }
+        if dropped_params.contains(&index) {
             continue;
         }
         if starts.binary_search(&token.span.start).is_ok() {
@@ -400,7 +518,8 @@ pub fn format(parsed: &Parsed) -> String {
                                 | TokenKind::Gt
                                 | TokenKind::GtEq
                         )
-                    );
+                    )
+                    || (kind == TokenKind::Minus && previous.is_some_and(is_compound_assign));
                 if !unary_minus && !out.ends_with(' ') && !out.ends_with('\n') && !out.is_empty() {
                     out.push(' ');
                 }

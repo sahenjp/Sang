@@ -758,6 +758,9 @@ pub struct HirAssign {
 pub struct HirIndexAssign {
     pub name: String,
     pub index: HirExpr,
+    /// `Some(op)` for `name[index] op= value`, lowered in MIR so the index is
+    /// evaluated exactly once.
+    pub op: Option<BinOp>,
     pub value: HirExpr,
     pub span: Range<usize>,
 }
@@ -1154,7 +1157,16 @@ impl Lowering<'_, '_> {
                     assign.name_span.clone(),
                 ));
             }
-            let value = self.lower_expr(&assign.value, scopes, id, false)?;
+            let value = self.lower_expr(
+                &assign.value,
+                scopes,
+                if assign.op.is_some() {
+                    format!("{id}.r")
+                } else {
+                    id.clone()
+                },
+                false,
+            )?;
             if value.ty != Type::I64 {
                 return Err(Error::at(
                     format!(
@@ -1165,6 +1177,15 @@ impl Lowering<'_, '_> {
                     assign.value.span.clone(),
                 ));
             }
+            let value = match assign.op {
+                Some(op) => self.compound_value(op, id, value, |lhs| HirExpr {
+                    id: format!("{lhs}.l"),
+                    ty: Type::I64,
+                    kind: HirExprKind::FrameLoad(offset),
+                    span: assign.name_span.clone(),
+                }),
+                None => value,
+            };
             return Ok(HirStmt::FrameStore { offset, value });
         }
         if !target.mutable {
@@ -1175,9 +1196,11 @@ impl Lowering<'_, '_> {
         }
         let mut expected = target.ty;
         let mut offsets = Vec::new();
+        let mut field_tys = Vec::new();
         for (name, span) in &assign.fields {
             let field = self.mono.structs.field(expected, name, span.clone())?;
             offsets.push(field.offset);
+            field_tys.push(field.ty);
             expected = field.ty;
         }
         if target.ty == Type::Buffer {
@@ -1186,8 +1209,36 @@ impl Lowering<'_, '_> {
                 assign.name_span.clone(),
             ));
         }
-        let value = self.lower_expr(&assign.value, scopes, id, false)?;
-        if value.ty != expected {
+        if assign.op.is_some() && expected != Type::I64 {
+            let mut path = assign.name.clone();
+            for (name, _) in &assign.fields {
+                path.push('.');
+                path.push_str(name);
+            }
+            return Err(Error::at(
+                format!(
+                    "compound assignment to {path} expects i64, got {}",
+                    self.type_name(expected)
+                ),
+                assign.name_span.clone(),
+            ));
+        }
+        let value = self.lower_expr(
+            &assign.value,
+            scopes,
+            if assign.op.is_some() {
+                format!("{id}.r")
+            } else {
+                id.clone()
+            },
+            false,
+        )?;
+        let expected_value = if assign.op.is_some() {
+            Type::I64
+        } else {
+            expected
+        };
+        if value.ty != expected_value {
             let mut path = assign.name.clone();
             for (name, _) in &assign.fields {
                 path.push('.');
@@ -1196,18 +1247,59 @@ impl Lowering<'_, '_> {
             return Err(Error::at(
                 format!(
                     "assignment to {path} expects {}, got {}",
-                    self.type_name(expected),
+                    self.type_name(expected_value),
                     self.type_name(value.ty)
                 ),
                 assign.value.span.clone(),
             ));
         }
+        let value = match assign.op {
+            Some(op) => {
+                let mut read = HirExpr {
+                    id: format!("{id}.l"),
+                    ty: target.ty,
+                    kind: HirExprKind::Var(assign.name.clone()),
+                    span: assign.name_span.clone(),
+                };
+                for (index, ((_, span), field_ty)) in
+                    assign.fields.iter().zip(&field_tys).enumerate()
+                {
+                    read = HirExpr {
+                        id: format!("{id}.l.{index}"),
+                        ty: *field_ty,
+                        kind: HirExprKind::Field(Box::new(read), offsets[index]),
+                        span: span.clone(),
+                    };
+                }
+                self.compound_value(op, id, value, |_| read)
+            }
+            None => value,
+        };
         Ok(HirStmt::Assign(HirAssign {
             offsets,
             name: assign.name.clone(),
             value,
             span: assign.span.clone(),
         }))
+    }
+
+    /// Wrap `lhs op value` around a compound assignment's operands, keeping the
+    /// statement's own expression id on the resulting binary.
+    fn compound_value(
+        &self,
+        op: BinOp,
+        id: String,
+        value: HirExpr,
+        read: impl FnOnce(&str) -> HirExpr,
+    ) -> HirExpr {
+        let lhs = read(&id);
+        let span = lhs.span.start..value.span.end;
+        HirExpr {
+            id,
+            ty: value.ty,
+            kind: HirExprKind::Binary(op, Box::new(lhs), Box::new(value)),
+            span,
+        }
     }
 
     fn lower_index_assign(
@@ -1252,6 +1344,7 @@ impl Lowering<'_, '_> {
         Ok(HirStmt::IndexAssign(HirIndexAssign {
             name: assign.name.clone(),
             index,
+            op: assign.op,
             value,
             span: assign.span.clone(),
         }))

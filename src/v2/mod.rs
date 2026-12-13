@@ -20,6 +20,7 @@ pub mod error;
 pub mod format;
 pub mod hir;
 pub mod jit;
+pub mod json;
 pub mod mir;
 mod modules;
 pub mod syntax;
