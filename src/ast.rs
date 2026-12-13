@@ -9,6 +9,8 @@ pub enum Ty {
     Floats,
     Option,
     Result,
+    Param(usize),
+    SliceParam(usize),
 }
 impl Ty {
     pub fn element(self) -> Option<Self> {
@@ -19,8 +21,10 @@ impl Ty {
         }
     }
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Function {
+    pub line: usize,
+    pub params: Vec<String>,
     pub name: String,
     pub args: Vec<(String, Ty)>,
     pub ret: Ty,
@@ -28,7 +32,7 @@ pub struct Function {
     pub body: Block,
 }
 pub type Block = Vec<(usize, Stmt)>;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Stmt {
     Bind(bool, String, Expr),
     Set(Expr, Expr),
@@ -38,12 +42,12 @@ pub enum Stmt {
     For(String, Expr, Expr, Block),
     While(Expr, Block),
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Expr {
     pub kind: Kind,
     pub ty: Ty,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Kind {
     Lit(String, Ty),
     Var(String),

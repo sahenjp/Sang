@@ -11,6 +11,7 @@ fn ty(t: Ty) -> &'static str {
         Ints => "int64_t",
         Floats => "double",
         Option | Result => "tagged",
+        Param(_) | SliceParam(_) => unreachable!("unresolved generic type"),
     }
 }
 fn name(x: &Expr) -> &str {
@@ -84,25 +85,70 @@ fn expr(x: &Expr) -> String {
         }
     }
 }
-fn block(b: &Block, out: &mut String) {
+// A store to a[i] with a scalar-only RHS cannot observe another iteration.
+fn independent_stores(index: &str, body: &Block) -> bool {
+    fn scalar(x: &Expr) -> bool {
+        match &x.kind {
+            Kind::Lit(..) | Kind::Var(_) => true,
+            Kind::Unary(_, a) => scalar(a),
+            Kind::Binary(_, a, b) => scalar(a) && scalar(b),
+            _ => false,
+        }
+    }
+    body.iter().all(|(_, s)| {
+        let Stmt::Set(dst, src) = s else { return false };
+        matches!(&dst.kind, Kind::Index(_, i) if matches!(&i.kind, Kind::Var(n) if n == index))
+            && scalar(src)
+    })
+}
+fn block(b: &[(usize, Stmt)], out: &mut String) {
     use Stmt::*;
     for (line, s) in b {
         match s {
             Bind(_, n, x) if x.ty.element().is_some() => {
+                let t = ty(x.ty);
+                if let Kind::Var(source) = &x.kind {
+                    writeln!(
+                        out,
+                        "int64_t size_{n}=size_{source}; {t} *v_{n}=v_{source};"
+                    )
+                    .unwrap();
+                    continue;
+                }
                 let Kind::Call(f, args) = &x.kind else {
                     unreachable!()
                 };
+                if matches!(f.as_str(), "borrow" | "slice") {
+                    let source = name(&args[0]);
+                    let (start, end) = if f == "slice" {
+                        (expr(&args[1]), expr(&args[2]))
+                    } else {
+                        ("0".into(), format!("size_{source}"))
+                    };
+                    writeln!(out, "int64_t start_{n}={start}, stop_{n}={end};").unwrap();
+                    writeln!(
+                        out,
+                        "int64_t size_{n}=slice_len(start_{n},stop_{n},size_{source});"
+                    )
+                    .unwrap();
+                    writeln!(out, "const {t} *v_{n}=v_{source}+start_{n};").unwrap();
+                    continue;
+                }
                 let len = if f == "buffer" {
                     expr(&args[0])
                 } else {
                     args.len().to_string()
                 };
-                let t = ty(x.ty);
+
+                let zero = f == "buffer" && matches!(&args[1].kind, Kind::Lit(v, Int) if v == "0");
                 writeln!(
                     out,
-                    "int64_t size_{n}={len}; {t} *restrict v_{n}=allocate(size_{n},sizeof({t}));"
+                    "int64_t size_{n}={len}; {t} *restrict v_{n}=allocate(size_{n},sizeof({t}),{zero});"
                 )
                 .unwrap();
+                if zero {
+                    continue;
+                }
                 if f == "buffer" {
                     writeln!(
                         out,
@@ -133,6 +179,11 @@ fn block(b: &Block, out: &mut String) {
                 out.push_str("}\n")
             }
             For(n, a, z, b) => {
+                if independent_stores(n, b) {
+                    out.push_str(
+                        "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC ivdep\n#endif\n",
+                    );
+                }
                 writeln!(
                     out,
                     "for(int64_t v_{n}={},end_{line}={};v_{n}<end_{line};++v_{n}){{",
@@ -167,6 +218,24 @@ fn signature(f: &Function) -> String {
     };
     format!("static inline {} f_{}({args})", ty(f.ret), f.name)
 }
+// For a pure unary integer function with a branching recursive tail expression,
+// cache small arguments. Only publish completed calls. Other keys bypass the cache.
+fn memoized_tail(f: &Function) -> std::option::Option<(&str, &Expr)> {
+    let [(arg, Int)] = f.args.as_slice() else {
+        return None;
+    };
+    if f.io || f.ret != Int {
+        return None;
+    }
+    let (_, Stmt::Return(x)) = f.body.last()? else {
+        return None;
+    };
+    let Kind::Binary(_, a, b) = &x.kind else {
+        return None;
+    };
+    let rec = |a: &Expr| matches!(&a.kind, Kind::Call(n, _) if n == &f.name);
+    (rec(a) && rec(b)).then_some((arg, x))
+}
 pub fn generate(p: &[Function]) -> String {
     let mut out = include_str!("runtime.h").to_string();
     for f in p {
@@ -174,11 +243,21 @@ pub fn generate(p: &[Function]) -> String {
     }
     for f in p {
         writeln!(out, "{}{{", signature(f)).unwrap();
-        block(&f.body, &mut out);
+        if let Some((arg, tail)) = memoized_tail(f) {
+            out.push_str("static int64_t cache[256]; static bool valid[256];\n");
+            writeln!(out, "uint64_t key=(uint64_t)v_{arg};").unwrap();
+            out.push_str("if(key<256 && valid[key]) return cache[key];\n");
+            block(&f.body[..f.body.len() - 1], &mut out);
+            writeln!(out, "int64_t result={};", expr(tail)).unwrap();
+            out.push_str("if(key<256) {cache[key]=result; valid[key]=true;}\nreturn result;\n");
+        } else {
+            block(&f.body, &mut out);
+        }
         if f.name == "main" {
             for (_, s) in &f.body {
                 if let Stmt::Bind(_, n, x) = s {
-                    if x.ty.element().is_some() {
+                    if matches!(&x.kind, Kind::Call(f, _) if matches!(f.as_str(), "buffer" | "array"))
+                    {
                         writeln!(out, "free(v_{n});").unwrap()
                     }
                 }

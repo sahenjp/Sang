@@ -52,7 +52,7 @@ impl Tokens {
             Ok(s)
         }
     }
-    fn ty(&mut self) -> Res<Ty> {
+    fn ty(&mut self, params: &[String]) -> Res<Ty> {
         Ok(match self.next()?.as_str() {
             "i64" => Ty::Int,
             "f64" => Ty::Float,
@@ -62,7 +62,12 @@ impl Tokens {
                 let t = match self.next()?.as_str() {
                     "i64" => Ty::Ints,
                     "f64" => Ty::Floats,
-                    _ => return Err("expected numeric element".into()),
+                    s => Ty::SliceParam(
+                        params
+                            .iter()
+                            .position(|p| p == s)
+                            .ok_or("expected numeric element")?,
+                    ),
                 };
                 self.need("]")?;
                 t
@@ -81,7 +86,12 @@ impl Tokens {
                 self.need(">")?;
                 Ty::Result
             }
-            s => return Err(format!("unknown type {s}")),
+            s => Ty::Param(
+                params
+                    .iter()
+                    .position(|p| p == s)
+                    .ok_or_else(|| format!("unknown type {s}"))?,
+            ),
         })
     }
     fn args(&mut self, mut args: Vec<Expr>, close: &str) -> Res<Vec<Expr>> {
@@ -265,18 +275,40 @@ pub fn parse(input: Vec<Line>) -> Res<Vec<Function>> {
             }
             t.need("fn")?;
             let name = t.id()?;
+            let mut params = vec![];
+            if t.eat("<") {
+                loop {
+                    let param = t.id()?;
+                    if matches!(
+                        param.as_str(),
+                        "i64" | "f64" | "bool" | "str" | "Option" | "Result"
+                    ) || params.contains(&param)
+                    {
+                        return Err(format!("invalid type parameter {param}"));
+                    }
+                    params.push(param);
+                    if t.eat(">") {
+                        break;
+                    }
+                    t.need(",")?;
+                }
+            }
             t.need("(")?;
             let mut args = vec![];
             if !t.eat(")") {
                 loop {
-                    args.push((t.id()?, t.ty()?));
+                    args.push((t.id()?, t.ty(&params)?));
                     if t.eat(")") {
                         break;
                     }
                     t.need(",")?
                 }
             }
-            let ret = if t.eat("->") { t.ty()? } else { Ty::Unit };
+            let ret = if t.eat("->") {
+                t.ty(&params)?
+            } else {
+                Ty::Unit
+            };
             let io = if t.eat("!") {
                 t.need("io")?;
                 true
@@ -284,6 +316,8 @@ pub fn parse(input: Vec<Line>) -> Res<Vec<Function>> {
                 name == "main"
             };
             Ok(Function {
+                line: l.number,
+                params,
                 name,
                 args,
                 ret,

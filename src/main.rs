@@ -1,10 +1,11 @@
+mod tooling;
 use sangc::Res;
 use std::{
     env, fs,
     path::PathBuf,
     process::{self, Command},
 };
-const USAGE: &str = "usage: sangc build FILE -o OUTPUT | run FILE | check FILE | --version";
+const USAGE: &str = "usage: sangc build FILE -o OUTPUT [--fast-math] | run FILE [--fast-math] | check [--json] FILE | patch FILE --fn NAME --code CODE | --version";
 struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -12,7 +13,12 @@ impl Drop for Temp {
     }
 }
 fn cli() -> Res<i32> {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let fast_math = matches!(args.first().map(String::as_str), Some("run" | "build"))
+        && args.last().is_some_and(|x| x == "--fast-math");
+    if fast_math {
+        args.pop();
+    }
     let (file, output) = match args.as_slice() {
         [v] if v == "--version" => {
             println!("sangc {}", env!("CARGO_PKG_VERSION"));
@@ -21,6 +27,15 @@ fn cli() -> Res<i32> {
         [v] if v == "--help" => {
             println!("{USAGE}");
             return Ok(0);
+        }
+        [cmd, flag, file] if cmd == "check" && flag == "--json" => {
+            return Ok(tooling::check_json(file))
+        }
+        [cmd, file, flag] if cmd == "check" && flag == "--json" => {
+            return Ok(tooling::check_json(file))
+        }
+        [cmd, file, f, name, c, code] if cmd == "patch" && f == "--fn" && c == "--code" => {
+            return tooling::patch(file, name, code).map_err(|e| format!("{file}: {e}"))
         }
         [cmd, file] if cmd == "run" || cmd == "check" => (file, None),
         [cmd, file, o, path] if cmd == "build" && o == "-o" => (file, Some(PathBuf::from(path))),
@@ -41,7 +56,15 @@ fn cli() -> Res<i32> {
         return Err("output would overwrite source".into());
     }
     let status = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
-        .args(["-std=c11", "-O3", "-march=native", "-fwrapv"])
+        .args([
+            "-std=c11",
+            "-O3",
+            "-march=native",
+            "-flto",
+            "-funroll-loops",
+            "-fwrapv",
+        ])
+        .args(fast_math.then_some("-ffast-math"))
         .arg(c)
         .arg("-o")
         .arg(&bin)
