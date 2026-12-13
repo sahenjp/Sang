@@ -1168,7 +1168,7 @@ mod tests {
             let mut mir = build_source(&format!(
                 "struct P {{ x i64 }} fn main() i64 {{
                     mut p = P {{ x: 1 }}
-                    if 1 == 1 {{ p = P {{ x: 2 }} }} else {{}}
+                    if arg(0) == 0 {{ p = P {{ x: 2 }} }} else {{}}
                     {tail}
                 }}"
             ));

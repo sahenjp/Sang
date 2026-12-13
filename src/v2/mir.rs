@@ -6,6 +6,7 @@ use super::hir::{
 use super::syntax::{BinOp, UnaryOp};
 use std::collections::{BTreeMap, HashMap};
 
+mod opt;
 mod ownership;
 
 pub type BlockId = usize;
@@ -868,11 +869,16 @@ pub fn build(program: &HirProgram) -> Result<MirProgram> {
     for function in &program.functions {
         functions.push(build_function(function)?);
     }
-    let program = MirProgram {
+    let mut program = MirProgram {
         functions,
         externs: program.externs.clone(),
         structs: program.structs.clone(),
     };
+    validate(&program)?;
+    // Optimizing rewrites SSA numbering and the control-flow graph, so the
+    // optimized program is proven again against the same verifier and the same
+    // ownership analysis instead of trusting the passes.
+    opt::optimize(&mut program);
     validate(&program)?;
     Ok(program)
 }
