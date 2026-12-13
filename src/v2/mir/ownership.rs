@@ -1,4 +1,4 @@
-use super::{BlockId, MirFunction, MirInst, MirProgram, Terminator, ValueId};
+use super::{BlockId, MirFunction, MirInst, MirProgram, Signatures, Terminator, ValueId};
 use crate::v2::error::{Error, Result};
 use crate::v2::hir::Type;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -171,7 +171,7 @@ fn transfer_inst(
     state: &mut OwnershipState,
     function: &MirFunction,
     model: &Model,
-    signatures: &HashMap<&str, &MirFunction>,
+    signatures: &Signatures<'_>,
     inst: &MirInst,
     validate: bool,
 ) -> Result<()> {
@@ -317,9 +317,9 @@ fn transfer_inst(
             args,
             ..
         } => {
-            let Some(signature) = signatures.get(callee.as_str()).copied() else {
-                return Ok(());
-            };
+            let signature = signatures
+                .get(callee.as_str())
+                .ok_or_else(|| error("internal MIR call to missing function"))?;
             let mut borrowed = Vec::new();
             let mut moved = Vec::new();
             for (arg, expected) in args.iter().zip(&signature.params) {
@@ -372,6 +372,7 @@ fn transfer_inst(
         | MirInst::FieldGet { .. }
         | MirInst::FieldSet { .. }
         | MirInst::Const { .. }
+        | MirInst::CStr { .. }
         | MirInst::Unary { .. }
         | MirInst::Binary { .. }
         | MirInst::ReadByte { .. }
@@ -469,7 +470,7 @@ fn initial_state(function: &MirFunction, model: &Model) -> OwnershipState {
 fn analyze(
     function: &MirFunction,
     model: &Model,
-    signatures: &HashMap<&str, &MirFunction>,
+    signatures: &Signatures<'_>,
 ) -> Result<Vec<Option<OwnershipState>>> {
     if function.blocks.is_empty() {
         return Err(error("internal MIR function without an entry block"));
@@ -629,7 +630,7 @@ fn note_use(
 ) {
     if matches!(
         value_type(function, value),
-        Some(Type::Buffer | Type::Struct(_) | Type::Enum(_))
+        Some(Type::Buffer | Type::CStr | Type::Struct(_) | Type::Enum(_))
     ) {
         uses.push((value, position));
     }
@@ -678,6 +679,7 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
                 }
                 MirInst::BufferFree { buffer } => note_use(function, &mut uses, *buffer, position),
                 MirInst::Const { .. }
+                | MirInst::CStr { .. }
                 | MirInst::LocalGet { .. }
                 | MirInst::BufferAlloc { .. }
                 | MirInst::ReadByte { .. }
@@ -724,6 +726,7 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
         {
             let subject = match value_type(function, value) {
                 Some(Type::Buffer) => "owned buffer allocation or definition",
+                Some(Type::CStr) => "cstr definition",
                 Some(Type::Struct(_)) => "struct definition",
                 Some(Type::Enum(_)) => "enum definition",
                 _ => "field value definition",
@@ -786,7 +789,7 @@ fn validate_terminator(
 fn validate_analysis(
     function: &MirFunction,
     model: &Model,
-    signatures: &HashMap<&str, &MirFunction>,
+    signatures: &Signatures<'_>,
     inputs: &[Option<OwnershipState>],
 ) -> Result<()> {
     for (block_index, input) in inputs.iter().enumerate() {
@@ -813,17 +816,12 @@ fn validate_analysis(
     Ok(())
 }
 
-pub(super) fn verify_program(program: &MirProgram) -> Result<()> {
-    let signatures = program
-        .functions
-        .iter()
-        .map(|function| (function.name.as_str(), function))
-        .collect::<HashMap<_, _>>();
+pub(super) fn verify_program(program: &MirProgram, signatures: &Signatures<'_>) -> Result<()> {
     for function in &program.functions {
         verify_dominance(function)?;
         let model = build_model(function);
-        let inputs = analyze(function, &model, &signatures)?;
-        validate_analysis(function, &model, &signatures, &inputs)?;
+        let inputs = analyze(function, &model, signatures)?;
+        validate_analysis(function, &model, signatures, &inputs)?;
     }
     Ok(())
 }
@@ -851,6 +849,7 @@ mod tests {
 
     fn verify(function: MirFunction) -> Result<()> {
         validate(&MirProgram {
+            externs: Default::default(),
             structs: Default::default(),
             functions: vec![function],
         })
@@ -1108,6 +1107,21 @@ mod tests {
         let parsed = syntax::parse(source).unwrap();
         let hir = hir::lower(&parsed.program).unwrap();
         build(&hir).unwrap()
+    }
+
+    #[test]
+    fn extern_c_string_must_be_defined_before_the_call() {
+        let mut mir = build_source(
+            r#"extern "C" fn strlen(s cstr) i64
+               fn main() i64 { strlen("abc") }"#,
+        );
+        mir.functions[0].blocks[0].instructions.swap(0, 1);
+        let err = validate(&mir).unwrap_err();
+        assert!(
+            err.message
+                .contains("cstr definition does not dominate use"),
+            "{err}"
+        );
     }
 
     #[test]

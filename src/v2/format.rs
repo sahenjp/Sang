@@ -22,6 +22,7 @@ fn is_word(kind: TokenKind) -> bool {
     matches!(
         kind,
         TokenKind::Ident
+            | TokenKind::Quoted
             | TokenKind::Int
             | TokenKind::Fn
             | TokenKind::Struct
@@ -146,7 +147,7 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
             collect_expr_semicolons(base, insert);
             collect_expr_semicolons(index, insert);
         }
-        ExprKind::Int(_) | ExprKind::Var(_) => {}
+        ExprKind::Int(_) | ExprKind::CStr(_) | ExprKind::Var(_) => {}
     }
 }
 
@@ -155,25 +156,32 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
 /// semicolons are normalized: `let`, `mut`, and assignment statements always
 /// end with one and block tail expressions never do.
 pub fn format(parsed: &Parsed) -> String {
-    fn field_starts(node: &CstNode, starts: &mut Vec<usize>) {
+    fn line_starts(node: &CstNode, starts: &mut Vec<usize>) {
         if matches!(
             node.kind,
-            NodeKind::Field | NodeKind::VariantDef | NodeKind::MatchArm
+            NodeKind::Field
+                | NodeKind::VariantDef
+                | NodeKind::MatchArm
+                | NodeKind::Function
+                | NodeKind::StructDef
+                | NodeKind::EnumDef
         ) {
             starts.push(node.span.start);
         }
         for child in &node.children {
             if let CstElement::Node(child) = child {
-                field_starts(child, starts);
+                line_starts(child, starts);
             }
         }
     }
     let cst = &parsed.cst;
-    let mut fields = Vec::new();
-    field_starts(&cst.root, &mut fields);
+    let mut starts = Vec::new();
+    line_starts(&cst.root, &mut starts);
     let mut inserted_semicolons = Vec::new();
     for function in &parsed.program.functions {
-        collect_block_semicolons(&function.body, &mut inserted_semicolons);
+        if let Some(body) = &function.body {
+            collect_block_semicolons(body, &mut inserted_semicolons);
+        }
     }
     let mut out = String::new();
     let mut depth = 0usize;
@@ -185,7 +193,7 @@ pub fn format(parsed: &Parsed) -> String {
             newline_before |= token.text.contains('\n') || token.text.contains('\r');
             continue;
         }
-        if fields.binary_search(&token.span.start).is_ok() {
+        if starts.binary_search(&token.span.start).is_ok() {
             newline(&mut out);
         }
         // Layout follows the normalized separators, including after a loop

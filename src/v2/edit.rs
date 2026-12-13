@@ -30,6 +30,7 @@ fn kind(expr: &HirExpr) -> &'static str {
         HirExprKind::Match(..) => "match",
         HirExprKind::Field(..) => "field",
         HirExprKind::Int(_) => "int",
+        HirExprKind::CStr(_) => "cstr",
         HirExprKind::Var(_) => "variable",
         HirExprKind::Unary(_, _) => "unary",
         HirExprKind::Binary(_, _, _) => "binary",
@@ -125,7 +126,10 @@ fn collect_expr(function: &str, expr: &HirExpr, source: &str, out: &mut Vec<Expr
             collect_expr(function, len, source, out);
             collect_expr(function, fill, source, out);
         }
-        HirExprKind::ReadByte | HirExprKind::Int(_) | HirExprKind::Var(_) => {}
+        HirExprKind::ReadByte
+        | HirExprKind::Int(_)
+        | HirExprKind::CStr(_)
+        | HirExprKind::Var(_) => {}
     }
 }
 
@@ -246,7 +250,10 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
             }
             HirExprKind::Buffer(len, fill) => find_in_expr(len, local, OperandContext::None)
                 .or_else(|| find_in_expr(fill, local, OperandContext::None)),
-            HirExprKind::ReadByte | HirExprKind::Int(_) | HirExprKind::Var(_) => None,
+            HirExprKind::ReadByte
+            | HirExprKind::Int(_)
+            | HirExprKind::CStr(_)
+            | HirExprKind::Var(_) => None,
         }
     }
 

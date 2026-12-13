@@ -1,4 +1,6 @@
-use super::hir::{HirBlock, HirExpr, HirExprKind, HirFunction, HirProgram, HirStmt, Structs, Type};
+use super::hir::{
+    CType, HirBlock, HirExpr, HirExprKind, HirFunction, HirProgram, HirStmt, Structs, Type,
+};
 use super::syntax::{BinOp, UnaryOp};
 use std::fmt::Write;
 
@@ -160,6 +162,7 @@ static int64_t sang_arg(int64_t index) {
 fn c_type(ty: Type) -> String {
     match ty {
         Type::I64 | Type::Bool | Type::Unit => "int64_t".into(),
+        Type::CStr => "const char *".into(),
         Type::Buffer => "sang_buffer *".into(),
         Type::Slice => "const sang_buffer *".into(),
         Type::Struct(id) => format!("sang_struct_{id}"),
@@ -189,11 +192,12 @@ fn line(out: &mut String, depth: usize, text: impl AsRef<str>) {
     out.push('\n');
 }
 
-struct Emitter {
+struct Emitter<'a> {
+    program: &'a HirProgram,
     temp: usize,
 }
 
-impl Emitter {
+impl Emitter<'_> {
     fn fresh(&mut self, prefix: &str) -> String {
         let id = self.temp;
         self.temp += 1;
@@ -262,6 +266,16 @@ impl Emitter {
                 format!("{base}.f_{offset}")
             }
             HirExprKind::Int(value) => literal(*value),
+            HirExprKind::CStr(value) => {
+                // Fixed-width octal escapes preserve UTF-8 and keep source bytes
+                // out of the C preprocessor. C adds the trailing NUL.
+                let mut literal = String::from("\"");
+                for byte in value.as_bytes() {
+                    write!(literal, "\\{byte:03o}").unwrap();
+                }
+                literal.push('"');
+                literal
+            }
             HirExprKind::Var(name) => {
                 let dst = self.fresh("sang_t");
                 line(out, depth, format!("{} {dst} = v_{name};", c_type(expr.ty)));
@@ -301,13 +315,18 @@ impl Emitter {
                 for arg in args {
                     values.push(self.emit_expr(arg, out, depth));
                 }
-                values.push("sang_fuel".to_owned());
+                let prefix = if self.program.externs.contains_key(function) {
+                    "sang_ext_"
+                } else {
+                    values.push("sang_fuel".to_owned());
+                    "sang_fn_"
+                };
                 let dst = self.fresh("sang_t");
                 line(
                     out,
                     depth,
                     format!(
-                        "{} {dst} = sang_fn_{function}({});",
+                        "{} {dst} = {prefix}{function}({});",
                         c_type(expr.ty),
                         values.join(", ")
                     ),
@@ -503,7 +522,10 @@ fn expr_cost(structs: &Structs, expr: &HirExpr) -> usize {
                 fields.iter().map(|(_, e)| expr_cost(structs, e)).sum()
             }
             HirExprKind::Field(base, _) => expr_cost(structs, base),
-            HirExprKind::ReadByte | HirExprKind::Int(_) | HirExprKind::Var(_) => 0,
+            HirExprKind::ReadByte
+            | HirExprKind::Int(_)
+            | HirExprKind::CStr(_)
+            | HirExprKind::Var(_) => 0,
             HirExprKind::Unary(_, value)
             | HirExprKind::Len(value)
             | HirExprKind::Arg(value)
@@ -567,7 +589,10 @@ fn max_call_args(expr: &HirExpr) -> usize {
             .max()
             .unwrap_or(0),
         HirExprKind::Field(base, _) => max_call_args(base),
-        HirExprKind::ReadByte | HirExprKind::Int(_) | HirExprKind::Var(_) => 0,
+        HirExprKind::ReadByte
+        | HirExprKind::Int(_)
+        | HirExprKind::CStr(_)
+        | HirExprKind::Var(_) => 0,
         HirExprKind::Unary(_, value)
         | HirExprKind::Len(value)
         | HirExprKind::Arg(value)
@@ -642,6 +667,28 @@ fn prototype(function: &HirFunction) -> String {
 /// shell interaction.
 pub fn generate_c(program: &HirProgram) -> String {
     let mut out = RUNTIME.to_owned();
+    if !program.externs.is_empty() {
+        // Use a private C identifier so system headers, macros and C keywords
+        // cannot change an extern declaration. Keep the platform symbol prefix.
+        out.push_str("#define SANG_STR_(x) #x\n#define SANG_STR(x) SANG_STR_(x)\n");
+        let abi_type = |ty: CType| match ty {
+            CType::I32 => "int32_t",
+            CType::I64 => "int64_t",
+            CType::CStr => "const char *",
+        };
+        for (name, external) in &program.externs {
+            let mut params = external
+                .params
+                .iter()
+                .copied()
+                .map(abi_type)
+                .collect::<Vec<_>>();
+            if params.is_empty() {
+                params.push("void");
+            }
+            writeln!(out, "extern {} sang_ext_{name}({}) __asm__(SANG_STR(__USER_LABEL_PREFIX__) \"{name}\");", abi_type(external.result), params.join(", ")).unwrap();
+        }
+    }
     for (id, layout) in program.structs.layouts.iter().enumerate() {
         writeln!(out, "typedef struct {{").unwrap();
         if !layout.variants.is_empty() {
@@ -685,7 +732,7 @@ pub fn generate_c(program: &HirProgram) -> String {
         .unwrap();
         writeln!(out, "    sang_fuel = sang_sub(sang_fuel, INT64_C({cost}));").unwrap();
         writeln!(out, "    {} sang_result;", c_type(function.return_type)).unwrap();
-        let mut emitter = Emitter { temp: 0 };
+        let mut emitter = Emitter { program, temp: 0 };
         emitter.emit_block(&function.body, &mut out, 0, Some("sang_result"));
         writeln!(out, "    return sang_result;").unwrap();
         writeln!(out, "}}\n").unwrap();

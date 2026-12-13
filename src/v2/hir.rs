@@ -3,7 +3,8 @@ use super::syntax::{
     Assign, BinOp, Block, Expr, ExprKind, For, Function, IndexAssign, Let, MatchArm, Param,
     ParamType, Program, UnaryOp, VariantDef,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::CString;
 use std::fmt;
 use std::ops::Range;
 
@@ -12,6 +13,7 @@ pub enum Type {
     Struct(usize),
     Enum(usize),
     I64,
+    CStr,
     Bool,
     Buffer,
     Slice,
@@ -30,6 +32,7 @@ impl fmt::Display for Type {
             Type::Enum(id) => write!(f, "enum #{id}"),
             Type::Struct(id) => write!(f, "struct #{id}"),
             Type::I64 => f.write_str("i64"),
+            Type::CStr => f.write_str("cstr"),
             Type::Bool => f.write_str("bool"),
             Type::Buffer => f.write_str("i64 buffer"),
             Type::Slice => f.write_str("[i64]"),
@@ -296,6 +299,7 @@ impl Structs {
 #[derive(Clone, Debug)]
 pub struct HirProgram {
     pub structs: Structs,
+    pub externs: BTreeMap<String, ExternSignature>,
     /// Explicit byte output replaces the implicit printed main result, even for empty streams.
     pub writes_bytes: bool,
     pub functions: Vec<HirFunction>,
@@ -384,6 +388,7 @@ pub enum HirExprKind {
     Struct(Vec<(usize, HirExpr)>),
     Field(Box<HirExpr>, usize),
     Int(i64),
+    CStr(CString),
     Var(String),
     Unary(UnaryOp, Box<HirExpr>),
     Binary(BinOp, Box<HirExpr>, Box<HirExpr>),
@@ -399,9 +404,50 @@ pub enum HirExprKind {
 
 const BUILTINS: [&str; 5] = ["buffer", "len", "arg", "read_byte", "write_byte"];
 
-struct Signature {
-    result: Type,
-    params: Vec<Type>,
+pub(crate) struct Signature {
+    pub result: Type,
+    pub params: Vec<Type>,
+}
+
+/// C integer widths apply only at the call boundary. Sang integers are i64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CType {
+    I32,
+    I64,
+    CStr,
+}
+
+impl CType {
+    fn parse(ty: &ParamType, span: Range<usize>) -> Result<Self> {
+        match ty {
+            ParamType::I64 => Ok(Self::I64),
+            ParamType::Named(name) if name == "i32" => Ok(Self::I32),
+            ParamType::Named(name) if name == "cstr" => Ok(Self::CStr),
+            _ => Err(Error::at("extern C type must be i32, i64 or cstr", span)),
+        }
+    }
+
+    fn sang_type(self) -> Type {
+        match self {
+            Self::I32 | Self::I64 => Type::I64,
+            Self::CStr => Type::CStr,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternSignature {
+    pub params: Vec<CType>,
+    pub result: CType,
+}
+
+impl ExternSignature {
+    pub(crate) fn signature(&self) -> Signature {
+        Signature {
+            params: self.params.iter().map(|ty| ty.sang_type()).collect(),
+            result: self.result.sang_type(),
+        }
+    }
 }
 
 fn child_path(base: &str, segment: &str) -> String {
@@ -798,6 +844,11 @@ impl Lowering<'_> {
                 let field = self.structs.field(base.ty, name, field_span.clone())?;
                 (field.ty, HirExprKind::Field(Box::new(base), field.offset))
             }
+            ExprKind::CStr(text) => {
+                let value = CString::new(text.as_bytes())
+                    .map_err(|_| Error::at("cstr cannot contain NUL", span.clone()))?;
+                (Type::CStr, HirExprKind::CStr(value))
+            }
             ExprKind::Int(text) => {
                 let value = text
                     .parse::<i64>()
@@ -849,7 +900,12 @@ impl Lowering<'_> {
                 }
                 if matches!(
                     left.ty,
-                    Type::Buffer | Type::Slice | Type::Unit | Type::Struct(_) | Type::Enum(_)
+                    Type::Buffer
+                        | Type::Slice
+                        | Type::Unit
+                        | Type::CStr
+                        | Type::Struct(_)
+                        | Type::Enum(_)
                 ) {
                     return Err(Error::at(
                         format!(
@@ -1216,7 +1272,7 @@ impl Lowering<'_> {
 pub fn lower(program: &Program) -> Result<HirProgram> {
     let structs = Structs::collect(program)?;
     let mut signatures = HashMap::new();
-    let mut names = HashSet::new();
+    let mut externs = BTreeMap::new();
     for function in &program.functions {
         if BUILTINS.contains(&function.name.as_str()) {
             return Err(Error::at(
@@ -1224,11 +1280,35 @@ pub fn lower(program: &Program) -> Result<HirProgram> {
                 function.name_span.clone(),
             ));
         }
-        if !names.insert(function.name.as_str()) {
+        if signatures.contains_key(&function.name) {
             return Err(Error::at(
                 format!("duplicate function {}", function.name),
                 function.name_span.clone(),
             ));
+        }
+        if function.body.is_none() {
+            if function.name == "main" {
+                return Err(Error::at(
+                    "main cannot be extern",
+                    function.name_span.clone(),
+                ));
+            }
+            let params = function
+                .params
+                .iter()
+                .map(|param| CType::parse(&param.ty, param.ty_span.clone()))
+                .collect::<Result<Vec<_>>>()?;
+            let result = CType::parse(&function.return_type, function.return_span.clone())?;
+            if result == CType::CStr {
+                return Err(Error::at(
+                    "extern C result must be i32 or i64",
+                    function.return_span.clone(),
+                ));
+            }
+            let external = ExternSignature { params, result };
+            signatures.insert(function.name.clone(), external.signature());
+            externs.insert(function.name.clone(), external);
+            continue;
         }
         let result = structs.resolve(&function.return_type, function.return_span.clone())?;
         if result == Type::Slice {
@@ -1257,7 +1337,9 @@ pub fn lower(program: &Program) -> Result<HirProgram> {
     };
     let mut functions = Vec::new();
     for function in &program.functions {
-        functions.push(lower_function(function, &lowering)?);
+        if let Some(definition) = lower_function(function, &lowering)? {
+            functions.push(definition);
+        }
     }
     if let Some(main) = functions.iter().find(|f| f.name == "main") {
         if !main.params.is_empty() {
@@ -1271,12 +1353,13 @@ pub fn lower(program: &Program) -> Result<HirProgram> {
     }
     Ok(HirProgram {
         functions,
+        externs,
         writes_bytes: lowering.writes_bytes.get(),
         structs,
     })
 }
 
-fn lower_function(function: &Function, lowering: &Lowering<'_>) -> Result<HirFunction> {
+fn lower_function(function: &Function, lowering: &Lowering<'_>) -> Result<Option<HirFunction>> {
     let mut scopes = vec![HashMap::new()];
     let mut params = Vec::new();
     let signature = &lowering.signatures[&function.name];
@@ -1284,14 +1367,16 @@ fn lower_function(function: &Function, lowering: &Lowering<'_>) -> Result<HirFun
         lowering.bind(&mut scopes, &param.name, ty, false, param.span.clone())?;
         params.push((param.name.clone(), ty));
     }
-    let (body, body_type) = lowering.lower_block(&function.body, &mut scopes, "")?;
+    let Some(block) = &function.body else {
+        return Ok(None);
+    };
+    let (body, body_type) = lowering.lower_block(block, &mut scopes, "")?;
     if body_type != signature.result {
-        let span = function
-            .body
+        let span = block
             .tail
             .as_ref()
             .map(|tail| tail.span.clone())
-            .unwrap_or(function.body.span.clone());
+            .unwrap_or(block.span.clone());
         return Err(Error::at(
             format!(
                 "{} returns {}, got {}",
@@ -1302,11 +1387,11 @@ fn lower_function(function: &Function, lowering: &Lowering<'_>) -> Result<HirFun
             span,
         ));
     }
-    Ok(HirFunction {
+    Ok(Some(HirFunction {
         name: function.name.clone(),
         params,
         return_type: signature.result,
         body,
         span: function.span.clone(),
-    })
+    }))
 }

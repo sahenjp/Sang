@@ -1,10 +1,10 @@
 use super::error::{Error, Result};
 use super::hir::{
-    HirBlock, HirExpr, HirExprKind, HirFor, HirFunction, HirIndexAssign, HirLet, HirProgram,
-    HirStmt, Structs, Type,
+    ExternSignature, HirBlock, HirExpr, HirExprKind, HirFor, HirFunction, HirIndexAssign, HirLet,
+    HirProgram, HirStmt, Signature, Structs, Type,
 };
 use super::syntax::{BinOp, UnaryOp};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 mod ownership;
 
@@ -15,6 +15,7 @@ pub type LocalId = usize;
 #[derive(Clone, Debug)]
 pub struct MirProgram {
     pub structs: Structs,
+    pub externs: BTreeMap<String, ExternSignature>,
     pub functions: Vec<MirFunction>,
 }
 
@@ -65,6 +66,10 @@ pub enum MirInst {
         local: LocalId,
         offsets: Vec<usize>,
         value: ValueId,
+    },
+    CStr {
+        dst: ValueId,
+        value: std::ffi::CString,
     },
     Const {
         dst: ValueId,
@@ -138,6 +143,7 @@ impl MirInst {
             | MirInst::Payload { dst, .. }
             | MirInst::FieldGet { dst, .. }
             | MirInst::Const { dst, .. }
+            | MirInst::CStr { dst, .. }
             | MirInst::Unary { dst, .. }
             | MirInst::Binary { dst, .. }
             | MirInst::Call { dst, .. }
@@ -700,6 +706,17 @@ impl Builder {
                 Ok((dst, end))
             }
             HirExprKind::Int(value) => Ok((self.const_int(current, *value), current)),
+            HirExprKind::CStr(value) => {
+                let dst = self.value(Type::CStr);
+                self.inst(
+                    current,
+                    MirInst::CStr {
+                        dst,
+                        value: value.clone(),
+                    },
+                );
+                Ok((dst, current))
+            }
             HirExprKind::Var(name) => self.lower_var(name, current, env),
             HirExprKind::Unary(op, input) => {
                 let (input, end) = self.lower_expr(input, current, env)?;
@@ -849,6 +866,7 @@ pub fn build(program: &HirProgram) -> Result<MirProgram> {
     }
     let program = MirProgram {
         functions,
+        externs: program.externs.clone(),
         structs: program.structs.clone(),
     };
     validate(&program)?;
@@ -881,11 +899,27 @@ fn build_function(function: &HirFunction) -> Result<MirFunction> {
     })
 }
 
+type Signatures<'a> = HashMap<&'a str, Signature>;
+
 fn validate(program: &MirProgram) -> Result<()> {
-    let signatures: HashMap<&str, &MirFunction> = program
+    let signatures: Signatures = program
         .functions
         .iter()
-        .map(|function| (function.name.as_str(), function))
+        .map(|function| {
+            (
+                function.name.as_str(),
+                Signature {
+                    params: function.params.clone(),
+                    result: function.return_type,
+                },
+            )
+        })
+        .chain(
+            program
+                .externs
+                .iter()
+                .map(|(name, external)| (name.as_str(), external.signature())),
+        )
         .collect();
     for function in &program.functions {
         // Expression values remain SSA even though mutable user variables are
@@ -1036,6 +1070,11 @@ fn validate(program: &MirProgram) -> Result<()> {
                             return Err(Error::new("internal MIR field write type mismatch"));
                         }
                     }
+                    MirInst::CStr { dst, .. } => {
+                        if value_type(*dst)? != Type::CStr {
+                            return Err(Error::new("internal MIR invalid cstr type"));
+                        }
+                    }
                     MirInst::Const { dst, .. } => {
                         if !matches!(value_type(*dst)?, Type::I64 | Type::Bool | Type::Unit) {
                             return Err(Error::new("internal MIR invalid constant type"));
@@ -1078,7 +1117,7 @@ fn validate(program: &MirProgram) -> Result<()> {
                         let signature = signatures
                             .get(callee.as_str())
                             .ok_or_else(|| Error::new("internal MIR call to missing function"))?;
-                        if value_type(*dst)? != signature.return_type {
+                        if value_type(*dst)? != signature.result {
                             return Err(Error::new("internal MIR call return type mismatch"));
                         }
                         if signature.params.len() != args.len() {
@@ -1233,6 +1272,6 @@ fn validate(program: &MirProgram) -> Result<()> {
             }
         }
     }
-    ownership::verify_program(program)?;
+    ownership::verify_program(program, &signatures)?;
     Ok(())
 }

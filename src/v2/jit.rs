@@ -1,5 +1,5 @@
 use super::error::{Error, Result};
-use super::hir::{Structs, Type};
+use super::hir::{CType, Structs, Type};
 use super::mir::{MirFunction, MirInst, MirProgram, Terminator, ValueId};
 use super::syntax::{BinOp, UnaryOp};
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -186,9 +186,13 @@ extern "C" fn sangc_arg(index: i64) -> i64 {
 
 fn cl_type(ty: Type) -> ir::Type {
     match ty {
-        Type::Struct(_) | Type::Enum(_) | Type::I64 | Type::Buffer | Type::Slice | Type::Unit => {
-            types::I64
-        }
+        Type::Struct(_)
+        | Type::Enum(_)
+        | Type::I64
+        | Type::Buffer
+        | Type::Slice
+        | Type::Unit
+        | Type::CStr => types::I64,
         Type::Bool => types::I8,
     }
 }
@@ -294,11 +298,12 @@ fn store_value(
 fn compile_function(
     module: &mut JITModule,
     function: &MirFunction,
-    structs: &Structs,
+    program: &MirProgram,
     func_id: FuncId,
     ids: &HashMap<String, FuncId>,
     sig: ir::Signature,
 ) -> Result<()> {
+    let structs = &program.structs;
     let mut ctx = module.make_context();
     ctx.func.signature = sig;
     ctx.func.name = UserFuncName::user(0, func_id.as_u32());
@@ -465,6 +470,11 @@ fn compile_function(
                             values[value],
                         );
                     }
+                    MirInst::CStr { dst, value } => {
+                        // Execution borrows the MIR, which owns the NUL-terminated bytes.
+                        let address = value.as_ptr() as i64;
+                        values.insert(*dst, builder.ins().iconst(types::I64, address));
+                    }
                     MirInst::Const { dst, value } => {
                         let v = builder.ins().iconst(types::I64, *value);
                         values.insert(*dst, v);
@@ -526,6 +536,25 @@ fn compile_function(
                                     .copied()
                                     .ok_or_else(|| Error::new("internal unresolved MIR value"))?,
                             );
+                        }
+                        if let Some(external) = program.externs.get(callee) {
+                            if module.get_address(&callee_id.into()).is_null() {
+                                return Err(Error::new(format!(
+                                    "unresolved extern C symbol {callee}"
+                                )));
+                            }
+                            for (arg, ty) in call_args.iter_mut().zip(&external.params) {
+                                if *ty == CType::I32 {
+                                    *arg = builder.ins().ireduce(types::I32, *arg);
+                                }
+                            }
+                            let call = builder.ins().call(local_callee, &call_args);
+                            let mut result = builder.inst_results(call)[0];
+                            if external.result == CType::I32 {
+                                result = builder.ins().sextend(types::I64, result);
+                            }
+                            values.insert(*dst, result);
+                            continue;
                         }
                         call_args.push(fuel);
                         let ty = function.values[*dst];
@@ -829,6 +858,22 @@ fn compile(program: &MirProgram) -> Result<(JITModule, FuncId)> {
     let mut ids = HashMap::new();
     let mut signatures = HashMap::new();
     declare_runtime(&mut module, &mut ids)?;
+    for (name, external) in &program.externs {
+        let abi_param = |ty: CType| match ty {
+            CType::I32 => AbiParam::new(types::I32).sext(),
+            CType::I64 | CType::CStr => AbiParam::new(types::I64),
+        };
+        let mut sig = module.make_signature();
+        sig.params
+            .extend(external.params.iter().copied().map(abi_param));
+        sig.returns.push(abi_param(external.result));
+        // An unresolved Import panics during relocation. Preemptible uses the
+        // same process lookup but lets us diagnose a missing symbol first.
+        let id = module
+            .declare_function(name, Linkage::Preemptible, &sig)
+            .map_err(|e| Error::new(format!("Cranelift extern declaration failed: {e}")))?;
+        ids.insert(name.clone(), id);
+    }
     for function in &program.functions {
         let sig = signature(&module, function);
         let id = module
@@ -846,7 +891,7 @@ fn compile(program: &MirProgram) -> Result<(JITModule, FuncId)> {
             .get(&function.name)
             .cloned()
             .ok_or_else(|| Error::new("internal missing function signature"))?;
-        compile_function(&mut module, function, &program.structs, id, &ids, sig)?;
+        compile_function(&mut module, function, program, id, &ids, sig)?;
     }
     module
         .finalize_definitions()

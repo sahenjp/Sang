@@ -46,7 +46,8 @@ pub struct Function {
     pub params: Vec<Param>,
     pub return_type: ParamType,
     pub return_span: Range<usize>,
-    pub body: Block,
+    /// Only an extern "C" declaration has no body.
+    pub body: Option<Block>,
     pub span: Range<usize>,
 }
 
@@ -162,6 +163,7 @@ pub enum ExprKind {
     Struct(String, Vec<FieldInit>),
     Field(Box<Expr>, String, Range<usize>),
     Int(String),
+    CStr(String),
     Var(String),
     Unary(UnaryOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
@@ -307,7 +309,7 @@ pub fn parse(source: &str) -> Result<Parsed> {
         if parser.is_eof() {
             break;
         }
-        if parser.at(TokenKind::Fn) {
+        if parser.at(TokenKind::Fn) || tokens[parser.pos].text == "extern" {
             functions.push(parser.function()?);
         } else if parser.at(TokenKind::Struct) {
             structs.push(parser.struct_def()?);
@@ -317,7 +319,10 @@ pub fn parse(source: &str) -> Result<Parsed> {
             let span = parser
                 .significant_span()
                 .unwrap_or(source.len()..source.len());
-            return Err(Error::at("expected fn, struct or enum declaration", span));
+            return Err(Error::at(
+                "expected fn, extern, struct or enum declaration",
+                span,
+            ));
         }
     }
     parser.complete();
@@ -325,7 +330,12 @@ pub fn parse(source: &str) -> Result<Parsed> {
         return Err(Error::new("expected at least one function"));
     }
     let separator_adjusted_tokens = functions.iter().fold(meaningful_tokens, |count, function| {
-        count.saturating_add(missing_semicolons_in_block(&function.body))
+        count.saturating_add(
+            function
+                .body
+                .as_ref()
+                .map_or(0, missing_semicolons_in_block),
+        )
     });
     if separator_adjusted_tokens > 1024 {
         return Err(Error::new("input exceeds 1024 token limit"));
@@ -414,7 +424,7 @@ fn missing_semicolons_in_expr(expr: &Expr) -> usize {
         ExprKind::Index(base, index) => {
             missing_semicolons_in_expr(base).saturating_add(missing_semicolons_in_expr(index))
         }
-        ExprKind::Int(_) | ExprKind::Var(_) => 0,
+        ExprKind::Int(_) | ExprKind::CStr(_) | ExprKind::Var(_) => 0,
     }
 }
 
@@ -431,8 +441,11 @@ fn build_cst<'a>(
         match event {
             Event::Start(child_kind) => {
                 let child = build_cst(*child_kind, tokens, events)?;
-                start = start.min(child.span.start);
-                end = end.max(child.span.end);
+                // Empty parameter lists carry no tokens and have a 0..0 span.
+                if !child.span.is_empty() {
+                    start = start.min(child.span.start);
+                    end = end.max(child.span.end);
+                }
                 children.push(CstElement::Node(child));
             }
             Event::Token(index) => {
@@ -699,7 +712,15 @@ impl<'a> Parser<'a> {
 
     fn function(&mut self) -> Result<Function> {
         self.start(NodeKind::Function);
-        let fn_token = self.expect(TokenKind::Fn, "fn")?.clone();
+        let start = self.tokens[self.pos].span.start;
+        let external = self.eat(TokenKind::Ident);
+        if external {
+            let abi = self.expect(TokenKind::Quoted, r#""C""#)?;
+            if abi.text != r#""C""# {
+                return Err(Error::at("only the C ABI is supported", abi.span.clone()));
+            }
+        }
+        self.expect(TokenKind::Fn, "fn")?;
         let (name, name_span) = self.expect_ident()?;
         self.expect(TokenKind::LParen, "(")?;
         self.start(NodeKind::ParamList);
@@ -735,8 +756,19 @@ impl<'a> Parser<'a> {
         self.complete();
         self.expect(TokenKind::RParen, ")")?;
         let (return_type, return_span) = self.param_type()?;
-        let body = self.block()?;
-        let end = body.span.end;
+        let body = if external {
+            if self.at(TokenKind::LBrace) {
+                return Err(Error::at(
+                    "extern function cannot have a body",
+                    self.significant_span().unwrap(),
+                ));
+            }
+            self.eat(TokenKind::Semicolon);
+            None
+        } else {
+            Some(self.block()?)
+        };
+        let end = self.last_significant_end;
         self.complete();
         Ok(Function {
             name,
@@ -745,7 +777,7 @@ impl<'a> Parser<'a> {
             return_type,
             return_span,
             body,
-            span: fn_token.span.start..end,
+            span: start..end,
         })
     }
 
@@ -1111,6 +1143,15 @@ impl<'a> Parser<'a> {
     fn atom(&mut self, before_block: bool) -> Result<Expr> {
         self.eat_trivia();
         match self.significant_kind(0) {
+            Some(TokenKind::Quoted) => {
+                self.start(NodeKind::Literal);
+                let token = self.expect(TokenKind::Quoted, "string")?;
+                self.complete();
+                Ok(Expr {
+                    kind: ExprKind::CStr(token.text[1..token.text.len() - 1].to_owned()),
+                    span: token.span.clone(),
+                })
+            }
             Some(TokenKind::Int) => {
                 self.start(NodeKind::Literal);
                 let token = self.expect(TokenKind::Int, "integer")?.clone();

@@ -6,6 +6,7 @@ pub enum TokenKind {
     Comment,
     Ident,
     Int,
+    Quoted,
     Fn,
     Struct,
     Enum,
@@ -100,6 +101,19 @@ pub fn lex(source: &str) -> Vec<Token> {
                 end += ch.len_utf8();
             }
             TokenKind::Whitespace
+        } else if first == '"' {
+            let mut kind = TokenKind::Unknown;
+            for ch in rest[1..].chars() {
+                if matches!(ch, '\r' | '\n') {
+                    break;
+                }
+                end += ch.len_utf8();
+                if ch == '"' {
+                    kind = TokenKind::Quoted;
+                    break;
+                }
+            }
+            kind
         } else if first == '#' || rest.starts_with("//") {
             if rest.starts_with("//") {
                 end = offset + 2;
