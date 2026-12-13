@@ -241,8 +241,7 @@ fn division_traps_remain_runtime_diagnostics() {
         &[args(&["-9223372036854775808"])],
         "integer division overflow",
     );
-    // Runtime divisors are never strength-reduced, so their traps and their
-    // truncating results both stay exact.
+    // Runtime operands preserve the same diagnostics and truncation.
     let dir = TempDir::new();
     assert_backends_error_per_arg(
         &dir,
@@ -380,4 +379,62 @@ fn numeric_loops_match_the_host_on_runtime_inputs() {
         .map(|&n| (0..n).map(|i| (i % 17) * (i % 23)).sum())
         .collect();
     assert_backends_print_per_arg(&dir, source, &arg_lists, &expected);
+}
+
+#[test]
+fn forward_fresh_buffer_elements_in_store_order() {
+    let source = "fn reduce(y, x [i64]) i64 {
+        mut state = 7;
+        for j in 0..len(x) { state = state * 3 + x[j] - y[j] + j }
+        state
+    }
+    fn main() i64 {
+        let n = arg(0); let scale = arg(1);
+        mut a = buffer(n, 0); mut b = buffer(n, 0);
+        for i in 0..n { b[i] = i + scale; a[i] = scale * i }
+        reduce(b, a)
+    }";
+    use sangc::v2::{hir, mir, syntax};
+    let parsed = syntax::parse(source).unwrap();
+    let program = mir::build(&hir::lower(&parsed.program).unwrap()).unwrap();
+    let main = program.functions.iter().find(|f| f.name == "main").unwrap();
+    assert!(!main
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|inst| matches!(
+            inst,
+            mir::MirInst::BufferStore { .. } | mir::MirInst::Call { .. }
+        )));
+    let dir = TempDir::new();
+    let mut inputs = Vec::new();
+    let mut expected = Vec::new();
+    for n in [0i64, 1, 31] {
+        for scale in [-7i64, 0, i64::MAX] {
+            inputs.push(vec![n.to_string(), scale.to_string()]);
+            expected.push((0..n).fold(7i64, |state, i| {
+                state
+                    .wrapping_mul(3)
+                    .wrapping_add(scale.wrapping_mul(i))
+                    .wrapping_sub(i.wrapping_add(scale))
+                    .wrapping_add(i)
+            }));
+        }
+    }
+    assert_backends_print_per_arg(&dir, source, &inputs, &expected);
+    assert_backends_error_per_arg(&dir, source, &[args(&["-1", "0"])], "invalid buffer size");
+    let shorter = source.replace("b = buffer(n,", "b = buffer(n - 1,");
+    assert_backends_error_per_arg(&dir, &shorter, &[args(&["3", "0"])], "index out of bounds");
+    let shifted = source.replace("y[j]", "y[j + 1]");
+    assert_backends_error_per_arg(&dir, &shifted, &[args(&["3", "0"])], "index out of bounds");
+    // A fault in a later producer iteration precedes every consumer operation.
+    let trapping = source
+        .replace("i + scale;", "-9223372036854775808 / (i - 3);")
+        .replace("state * 3", "state / j");
+    assert_backends_error_per_arg(
+        &dir,
+        &trapping,
+        &[args(&["3", "0"])],
+        "integer division overflow",
+    );
 }

@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 
 mod buffer_access;
+mod invariant_div;
 mod numeric;
 
 pub const RUNTIME_ERROR_SYMBOL: &str = "sangc_v2_rt_error";
@@ -201,6 +202,8 @@ pub fn compile_function<M: Backend>(
             .then(|| builder.append_block_param(prologue, types::I64));
         let mut values: HashMap<ValueId, ir::Value> = HashMap::new();
         let constants = numeric::constant_values(function);
+        let invariant_divisors = invariant_div::entry_divisors(function);
+        let mut prepared = HashMap::new();
         for (block_index, mir_block) in function.blocks.iter().enumerate() {
             for param in &mir_block.params {
                 let ty = function
@@ -376,6 +379,9 @@ pub fn compile_function<M: Backend>(
                             BinOp::Add => builder.ins().iadd(a, b),
                             BinOp::Sub => builder.ins().isub(a, b),
                             BinOp::Mul => builder.ins().imul(a, b),
+                            BinOp::Div | BinOp::Rem if prepared.contains_key(right) => {
+                                invariant_div::lower(&mut builder, &prepared[right], *op, a, b)
+                            }
                             BinOp::Div | BinOp::Rem => match constants.get(right) {
                                 Some(&c) if c != 0 => {
                                     numeric::lower_constant(&mut builder, *op, a, c)
@@ -732,6 +738,11 @@ pub fn compile_function<M: Backend>(
                             (*offset * 8) as i32,
                         );
                     }
+                }
+            }
+            if block_index == 0 && !invariant_divisors.is_empty() {
+                for &id in &invariant_divisors {
+                    prepared.insert(id, invariant_div::prepare(&mut builder, values[&id]));
                 }
             }
             match mir_block

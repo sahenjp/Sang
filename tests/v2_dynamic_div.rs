@@ -351,3 +351,63 @@ fn random_runtime_pairs_match_host_both_paths() {
     let dir = TempDir::new();
     assert_backends_print_per_arg(&dir, narrow, &[args(&[&n.to_string()])], &[narrow_checksum]);
 }
+
+#[test]
+fn invariant_divisors_match_signed_edges_and_keep_traps_at_use() {
+    let source = "fn main() i64 {
+        let b = arg(0); let a = arg(1); let n = arg(2);
+        mut sum = 0;
+        for i in 0..n {
+            let x = a + i;
+            sum = sum + (x / b) * 7 + x % b
+        }
+        sum
+    }";
+    let mut inputs = Vec::new();
+    let mut expected = Vec::new();
+    for b in [
+        i64::MIN,
+        -(1 << 44) - 17,
+        -97,
+        -8,
+        -1,
+        1,
+        2,
+        3,
+        8,
+        97,
+        (1 << 44) + 17,
+        i64::MAX,
+    ] {
+        for a in [
+            i64::MIN,
+            b.wrapping_neg().wrapping_sub(1),
+            -1,
+            b.wrapping_sub(1),
+            i64::MAX - 1,
+        ] {
+            let mut sum = 0i64;
+            let n = 5;
+            for i in 0..n {
+                let x = a.wrapping_add(i);
+                let Some(q) = x.checked_div(b) else { break };
+                sum = sum.wrapping_add(q.wrapping_mul(7)).wrapping_add(x % b);
+                if i == n - 1 {
+                    inputs.push(vec![b.to_string(), a.to_string(), n.to_string()]);
+                    expected.push(sum);
+                }
+            }
+        }
+    }
+    inputs.push(args(&["0", "9", "0"]));
+    expected.push(0);
+    let dir = TempDir::new();
+    assert_backends_print_per_arg(&dir, source, &inputs, &expected);
+    assert_backends_error_per_arg(&dir, source, &[args(&["0", "9", "1"])], "division by zero");
+    assert_backends_error_per_arg(
+        &dir,
+        source,
+        &[args(&["-1", "-9223372036854775808", "1"])],
+        "integer division overflow",
+    );
+}

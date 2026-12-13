@@ -132,7 +132,7 @@ fn instruction_count(function: &MirFunction) -> usize {
 }
 
 /// Every function that reaches itself through the call graph.
-fn recursive_functions(program: &MirProgram) -> HashSet<String> {
+pub(super) fn recursive_functions(program: &MirProgram) -> HashSet<String> {
     let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
     for function in &program.functions {
         let mut callees = Vec::new();
@@ -599,7 +599,7 @@ fn remove_unreachable_blocks(function: &mut MirFunction) -> bool {
     while let Some(index) = queue.pop_front() {
         let mut targets = Vec::new();
         if let Some(terminator) = &function.blocks[index].terminator {
-            terminator_targets(terminator, &mut |target| targets.push(target));
+            targets.extend(terminator.successors());
         }
         for target in targets {
             if target < count && !reachable[target] {
@@ -1024,22 +1024,7 @@ fn for_each_target(terminator: &mut Terminator, f: &mut impl FnMut(&mut BlockId)
 }
 
 fn terminator_targets(terminator: &Terminator, f: &mut impl FnMut(BlockId)) {
-    for_each_target_readonly(terminator, &mut *f);
-}
-
-fn for_each_target_readonly(terminator: &Terminator, f: &mut impl FnMut(BlockId)) {
-    match terminator {
-        Terminator::Jump { target, .. } => f(*target),
-        Terminator::Branch {
-            then_target,
-            else_target,
-            ..
-        } => {
-            f(*then_target);
-            f(*else_target);
-        }
-        Terminator::Return { .. } | Terminator::RuntimeError { .. } | Terminator::Propagate => {}
-    }
+    terminator.successors().for_each(f);
 }
 
 fn terminator_uses(terminator: &Terminator, f: &mut impl FnMut(ValueId)) {

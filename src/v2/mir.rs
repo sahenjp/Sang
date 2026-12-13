@@ -8,6 +8,7 @@ use super::syntax::{BinOp, UnaryOp};
 use std::collections::{BTreeMap, HashMap};
 
 mod affine;
+mod fusion;
 mod opt;
 mod ownership;
 
@@ -191,7 +192,7 @@ pub enum MirInst {
 }
 
 impl MirInst {
-    fn destination(&self) -> Option<ValueId> {
+    pub(super) fn destination(&self) -> Option<ValueId> {
         match self {
             MirInst::Struct { dst, .. }
             | MirInst::Variant { dst, .. }
@@ -249,6 +250,22 @@ pub enum Terminator {
     /// Leave the function immediately because a handler further up the call
     /// stack is aborting. The runtime abort state carries the payload.
     Propagate,
+}
+
+impl Terminator {
+    pub(super) fn successors(&self) -> impl Iterator<Item = BlockId> {
+        match *self {
+            Self::Jump { target, .. } => [Some(target), None],
+            Self::Branch {
+                then_target,
+                else_target,
+                ..
+            } => [Some(then_target), Some(else_target)],
+            _ => [None, None],
+        }
+        .into_iter()
+        .flatten()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1263,24 +1280,34 @@ impl Builder<'_> {
     }
 }
 
-pub fn build(program: &HirProgram) -> Result<MirProgram> {
-    let abortable: std::collections::HashSet<String> = program
+pub fn build(hir: &HirProgram) -> Result<MirProgram> {
+    let abortable: std::collections::HashSet<String> = hir
         .functions
         .iter()
         .filter(|function| function.may_abort)
         .map(|function| function.name.clone())
         .collect();
     let mut functions = Vec::new();
-    for function in &program.functions {
-        functions.push(build_function(function, &abortable, &program.effects)?);
+    for function in &hir.functions {
+        functions.push(build_function(function, &abortable, &hir.effects)?);
     }
     let mut program = MirProgram {
         functions,
-        effects: program.effects.clone(),
-        externs: program.required_externs(),
-        structs: program.structs.clone(),
+        effects: hir.effects.clone(),
+        externs: hir.required_externs(),
+        structs: hir.structs.clone(),
     };
     validate(&program)?;
+    // First check ownership and SSA on the source program, including uses
+    // that element forwarding can subsequently eliminate.
+    let recursive = opt::recursive_functions(&program);
+    for (mir, caller) in program.functions.iter_mut().zip(&hir.functions) {
+        if !recursive.contains(&caller.name) {
+            if let Some(fused) = fusion::fuse(caller, hir) {
+                *mir = build_function(&fused, &abortable, &hir.effects)?;
+            }
+        }
+    }
     // Optimizing rewrites SSA numbering and the control-flow graph, so the
     // optimized program is proven again against the same verifier and the same
     // ownership analysis instead of trusting the passes. The affine reduction
