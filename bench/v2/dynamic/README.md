@@ -18,6 +18,24 @@ Each case has a `.sg`, `.cpp` and `.rs` file with the same algorithm, the same
 arithmetic widths and the same output: the signed result of `main` followed by a
 newline.
 
+## Requirements
+
+The suite builds the reference implementations itself, so it needs:
+
+| Tool | Why |
+| --- | --- |
+| `python3` (3.8 or newer) | Runs `run.py`; the oracle is plain Python |
+| `g++` with C++20 | Builds every `.cpp` case, located on `PATH` |
+| `rustc` | Builds every `.rs` case, located on `PATH` |
+| `cc`, or `$CC` | Links the object `sangc v2 build` emits |
+| `taskset` | Only when `--cpu` is given |
+| `target/release/sangc`, or `--sangc` | The compiler under test |
+
+A missing `g++`, `rustc` or `taskset` stops the run before anything is timed, with
+a message naming the tool; nothing is silently skipped. `tests/v2_dynamic_bench.rs`
+cannot stop `cargo test`, so it names a missing compiler on stderr and skips only
+the comparisons that need it (see [Tests](#tests)).
+
 ## Running
 
 From the repository root:
@@ -28,11 +46,13 @@ python3 bench/v2/dynamic/run.py
 ```
 
 The JSON report goes to stdout, the table goes to stderr. Selecting fewer trials,
-pinning one CPU, comparing against an older compiler and enforcing a ratio limit:
+pinning one CPU, adding the host-ISA Rust column, comparing against an older
+compiler and enforcing a ratio limit:
 
 ```sh
 python3 bench/v2/dynamic/run.py --trials 3
 python3 bench/v2/dynamic/run.py --cpu 3 --trials 30 --json /tmp/sang-dynamic.json
+python3 bench/v2/dynamic/run.py --trials 5 --rust-native
 python3 bench/v2/dynamic/run.py --case call_loop --baseline /path/to/older/sangc --max-ratio 1.10
 python3 bench/v2/dynamic/run.py --case effects --scale 0.25
 ```
@@ -43,18 +63,28 @@ python3 bench/v2/dynamic/run.py --case effects --scale 0.25
 | `--baseline` | none | Second `sangc` binary (older sources); adds a `Sang AOT (baseline)` column built from the same `.sg` file |
 | `--trials` | 20 | Timed passes over every implementation |
 | `--warmups` | 1 | Untimed passes over every implementation before the trials |
-| `--scale` | 1.0 | Multiplier applied to every case's `n` |
+| `--scale` | 1.0 | Multiplier applied to every case's `n`; must be finite and positive |
 | `--case` | all | Run only this case; repeat the flag to select several |
 | `--max-ratio` | none | Enforce a limit: exit 1 when `Sang AOT`'s wall median exceeds this multiple of any other implementation's wall median |
+| `--rust-native` | off | Add a second Rust column built with `-C target-cpu=native`; the plain `rustc -O` column stays |
 | `--cpu` | none | Run every child under `taskset -c CPU` |
 | `--json` | none | Write the JSON report to this path instead of stdout |
+
+`--scale` multiplies `n` and truncates the product toward zero, so `--scale 0.001`
+turns `n = 2000000` into `2000` and `--scale 0.25` turns `n = 1000000` into
+`250000`. A scale small enough to round a case down to `n = 0` is not an error:
+the case still runs and must print the zero-iteration result. `seed` is not scaled,
+because it is the input whose value the loop depends on. `--scale` and
+`--max-ratio` are rejected when they are NaN, infinite, zero or negative, and a
+negative `n` or `seed` is rejected, so a timing run can never silently measure a
+degenerate input.
 
 No ratio limit is enforced unless `--max-ratio` is given, because a threshold
 that is meaningful on one host is wrong on another; the run reports the ratios
 and their verdict is `pass` unless a limit is set and breached. With a limit, a
 run fails with exit status 1 and one `limits.violations` entry per breach, and
 `Sang AOT` is compared against every other column, including the baseline when
-`--baseline` is given.
+`--baseline` is given and both Rust columns when `--rust-native` is given.
 
 ## Exact build and optimization flags
 
@@ -64,6 +94,7 @@ run fails with exit status 1 and one `limits.violations` entry per breach, and
 | `Sang AOT (baseline)` | `BASELINE v2 build bench/v2/dynamic/CASE.sg -o OUT` |
 | `C++ -O3 -march=native` | `g++ -std=c++20 -O3 -march=native -DNDEBUG bench/v2/dynamic/CASE.cpp -o OUT` |
 | `Rust rustc -O` | `rustc -O bench/v2/dynamic/CASE.rs -o OUT` |
+| `Rust rustc -O -C target-cpu=native` | `rustc -O -C target-cpu=native bench/v2/dynamic/CASE.rs -o OUT`, only with `--rust-native` |
 
 `v2 build` lowers the optimized, re-verified MIR with Cranelift to an object file
 and links it against the fixed runtime in `src/v2/runtime_native.c`; the linker
@@ -73,7 +104,20 @@ removal, and inlining of small non-recursive functions that touch only scalars.
 Nothing in this suite disables them, and no case is handed a hint that the parent
 suite's fixed operands would provide.
 
-`rustc -O` is `-C opt-level=2`, matching the parent suite. `g++` runs at `-O3`.
+`rustc -O` is `-C opt-level=2`, matching the parent suite, and it targets the
+default CPU of the host's target triple, not the host's own ISA: without
+`-C target-cpu=native`, `rustc` emits code for the baseline x86-64 (or AArch64)
+feature set. `g++` runs at `-O3` and does use `-march=native`. That asymmetry is
+why the default table shows only `Rust rustc -O`: it is the plain, portable
+`rustc -O` baseline the parent suite also uses, and it is kept unchanged. Pass
+`--rust-native` to add a second Rust column compiled with
+`-C target-cpu=native`, which is the like-for-like column against
+`C++ -O3 -march=native`.
+
+The label of every column is generated from the flags that change generated code
+(`column_label` in `run.py`), so a column can never be labelled with a tuning flag
+it was not built with; `-std=c++20` and `-DNDEBUG` are omitted from the label and
+listed in the JSON `toolchain` record instead.
 
 ## Semantics that are normalized
 
@@ -86,6 +130,14 @@ suite's fixed operands would provide.
   dynamically and traps on a zero divisor or on `INT64_MIN / -1`. No case can
   reach either: every divisor is `% 17`, `% 23`, or `seed % 50 + 50`, and every
   dividend is non-negative because `run.py` keeps `n` and `seed` non-negative.
+- **Non-negative arguments.** The oracle and the three implementations agree only
+  for non-negative arguments: `arg(n)` in Sang accepts a sign, Python's `%` is
+  not the C-family remainder used by `dot_product` and `effects`, and a negative
+  count has no buffer meaning. The rule is therefore one rule everywhere: `run.py`
+  refuses a negative `n` or `seed` before it spawns any implementation, and every
+  C++ and Rust case refuses one too, with a message on stderr and exit status 1.
+  A Sang program cannot express that check — `arg(n)` has no error path — so for
+  the Sang column the driver's refusal is the guarantee.
 - **Buffers.** `buffer(n, 0)` zero-initializes and is freed at scope exit, which
   matches `std::vector` value-initialization and `vec![0i64; n]`.
 - **Effects.** The `State` handler keeps the state in the surrounding `mut total`
@@ -100,13 +152,22 @@ Python loops over the same recurrence, wrapping each step to signed 64 bits. It
 never consults the Sang, C++ or Rust programs. Before any timing, every
 implementation is run once per pass and its output must equal the oracle value,
 so a number cannot come from a binary that skips work, overflows differently, or
-crashes. `tests/v2_dynamic_bench.rs` pins the same oracle values as constants and
-checks the native `Sang AOT` build against them.
+crashes.
 
 The oracle is deliberately written as the straightforward loop rather than as a
-closed form, so it stays readable against the C++ and Rust sources. As a manual
-cross-check, `call_loop(n, s)` equals `3 * n * (n - 1) / 2 + n * (4 * s + 6)`
-when nothing wraps, which yields `50884500` for `n = 1000` and `s = 12345`.
+closed form, so it stays readable against the C++ and Rust sources. Two of the
+three cases do have a closed form, used as a cross-check:
+
+- `call_loop(n, s)` = `3 * n * (n - 1) / 2 + n * (4 * s + 6)` while nothing
+  wraps, which yields `50884500` for `n = 1000` and `s = 12345`.
+- `effects(n, s)` = `(s % k + n * (n + 1) / 2) % k` with `k = s % 50 + 50` for
+  `n >= 1`, because reducing the state each iteration equals reducing it once at
+  the end; with `n = 0` nothing is reduced, so the seed is printed unchanged.
+
+`tests/v2_dynamic_bench.rs` pins the oracle values for six argument pairs per
+case as constants, re-derives the two closed forms above, and checks all three
+implementations against those constants (see [Tests](#tests)).
+
 
 ## Measurement
 
@@ -126,18 +187,28 @@ when nothing wraps, which yields `50884500` for `n = 1000` and `s = 12345`.
 ## JSON report
 
 ```text
-schema          "sang-bench-v2-dynamic-1"
+schema          "sang-bench-v2-dynamic-2"
 generated_at    UTC timestamp
-host            platform, cpu count, pinned cpu
-trials, warmups, scale
-sources         the exact compiler flags used, per implementation
+host            system, kernel release, machine, python, cpu count, pinned cpu
+parameters      trials, warmups, scale, rust_native, max_ratio
+toolchain       per compiler: resolved path, sha256 of the binary, version line,
+                the exact flags and the column label. `sangc` and
+                `baseline_sangc` carry a null version with a note, because sangc
+                has no --version and the sha256 is what identifies a build; the
+                linker driver (`cc`, or `$CC`) and both Rust variants are here too
 cases[]         case, arguments {n, seed}, expected (decimal string),
+                sources {CASE.sg/CASE.cpp/CASE.rs sha256},
                 implementations[label] {wall_*, cpu_*}, ratios[label]
 limits          max_ratio and violations[{case, against, ratio, max_ratio}]
 verdict         "pass" or "fail"
 ```
 
 `expected` is a decimal string so results beyond 2^53 survive JSON round trips.
+The compiler hashes and the per-case source hashes are what make a report
+attributable later: two runs can be compared field by field only if they were
+built by the same binaries from the same sources, and a report that omits that
+cannot tell a compiler change from a host change.
+
 
 ## One host's numbers, for scale
 
@@ -178,9 +249,14 @@ ratios are reproduced against an oracle-checked workload rather than a fixed one
 - **Process startup is included.** In a short case, part of the wall time is
   dynamic linking and runtime setup rather than the loop. Compare with the
   `startup_floor` case in the parent directory before reading small differences.
-- **`-march=native` makes the comparison machine-specific.** The C++ and Rust
-  binaries use the host ISA, and so does Cranelift's lowering. Numbers from
-  different hosts are not comparable; compare ratios, not milliseconds.
+- **The ISA differs between columns by default.** The C++ column is built with
+  `-march=native`, so it uses the host's full instruction set; `rustc -O` without
+  `-C target-cpu=native` targets the baseline feature set of the host's target
+  triple, and Cranelift's lowering follows the CPU it was configured for. Pass
+  `--rust-native` when the Rust column has to match `-march=native`. Numbers from
+  different hosts are not comparable either way; compare ratios, not
+  milliseconds.
+
 - **The effects case is deliberately stateful.** Its state is input dependent, so
   no implementation can hoist the loop out of the handler.
 - **Timing is sensitive to the host.** Use `--cpu` to pin, and prefer the ratio
@@ -194,6 +270,23 @@ ratios are reproduced against an oracle-checked workload rather than a fixed one
 cargo test --release --locked --test v2_dynamic_bench
 ```
 
-The test builds each `.sg` case with the native backend and verifies its output
-against the oracle values for `n = 0`, `1`, `1000` and the default `2000000`, and
-checks that every case has its `.sg`, `.cpp`, `.rs`, `run.py` and this document.
+`tests/v2_dynamic_bench.rs` builds every case with all three implementations that
+are available — Sang with the native backend, the `.cpp` with the same `g++`
+flags, the `.rs` with the same `rustc` flags — and runs each binary with six
+argument pairs per case, seven for `effects`: `n = 0`, `n = 1`, `n = 1` with the
+non-default seed `424242`, `n = 1000` with the default seed, `n = 1000` with the
+non-default seed, and the benchmark's own default size. `effects` also runs
+`n = 0` with the non-default seed, because that is the only case whose
+zero-iteration result is the un-reduced seed rather than zero. Every run must
+print the oracle value, which is pinned as a constant and re-derived from the
+closed forms above where one exists. A second test runs the C++ and Rust cases
+with a negative count and with a negative seed and requires a non-zero exit with
+no output, which is the guard the driver applies to all three.
+
+Only the comparison that needs a missing compiler is skipped, and the test says
+so on stderr with the tool's name and a pointer to this document; the benchmark
+itself refuses to start without `g++` and `rustc`. The test needs no
+`python3` — the oracle values are constants — so it runs in a Rust-only CI job,
+while the full suite needs the C++ and Rust toolchains described under
+[Requirements](#requirements).
+
