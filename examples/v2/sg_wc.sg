@@ -1,0 +1,27 @@
+extern "C" fn puts(s cstr) i32
+fn decimal(n i64) i64 {
+    if n >= 10 {
+        decimal(n / 10)
+    } else {
+        0
+    };
+    write_byte(48 + n % 10)
+}
+
+fn counts(text str) i64 {
+    decimal(str_count_byte(text, 10));
+    write_byte(32);
+    decimal(str_len(text));
+    write_byte(10)
+}
+
+fn main() i64 !io {
+    if args_len() == 2 {
+        match read_file(arg_at(1)) {
+            Result::Ok(text) => counts(text),
+            Result::Err(message) => puts(message),
+        }
+    } else {
+        puts("usage: sg_wc FILE")
+    }
+}

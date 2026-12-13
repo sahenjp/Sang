@@ -6,6 +6,15 @@ use std::{
 };
 
 fn both(source: &str, check: impl Fn(Output, &std::path::Path)) {
+    both_args(source, &[], false, check);
+}
+
+fn both_args(
+    source: &str,
+    args: &[&str],
+    limit_memory: bool,
+    check: impl Fn(Output, &std::path::Path),
+) {
     static ID: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "sang-stdlib-{}-{}",
@@ -23,20 +32,36 @@ fn both(source: &str, check: impl Fn(Output, &std::path::Path)) {
             .unwrap()
     };
     fs::write(dir.join("binary"), b"a\0b").unwrap();
-    check(cli(&["run", "main.sg"]), &dir);
+    let run = |executable: &std::path::Path, prefix: &[&str]| {
+        let mut command = if limit_memory && cfg!(target_os = "linux") {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", r#"ulimit -v 131072 && exec "$@""#, "test"])
+                .arg(executable);
+            cmd
+        } else {
+            Command::new(executable)
+        };
+        command
+            .current_dir(&dir)
+            .args(prefix)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    check(
+        run(
+            std::path::Path::new(env!("CARGO_BIN_EXE_sangc")),
+            &["v2", "run", "main.sg", "--"],
+        ),
+        &dir,
+    );
     let build = cli(&["build", "main.sg", "-o", "program"]);
     assert!(
         build.status.success(),
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    check(
-        Command::new(dir.join("program"))
-            .current_dir(&dir)
-            .output()
-            .unwrap(),
-        &dir,
-    );
+    check(run(&dir.join("program"), &[]), &dir);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -155,4 +180,87 @@ fn checks_types_and_propagates_io() {
         let error = analyze(source).err().expect("invalid call accepted");
         assert!(error.message.contains(expected), "{error}");
     }
+}
+
+#[test]
+fn process_arguments_include_program_name_and_keep_integer_indexing() {
+    both(
+        r#"fn main() i64 !io { if str_len(arg_at(0)) > 0 { args_len() } else { 0 } }"#,
+        |out, _| success(out, "1\n"),
+    );
+    both_args(
+        r#"
+fn main() i64 !io {
+    if str_eq(arg_at(1), "42") {
+        if str_eq(arg_at(2), "a b🍎") {
+            if str_eq(arg_at(3), "--canonical") { arg(0) + args_len() } else { -3 }
+        } else { -2 }
+    } else { -1 }
+}"#,
+        &["42", "a b🍎", "--canonical"],
+        false,
+        |out, _| success(out, "46\n"),
+    );
+}
+
+#[test]
+fn argument_calls_require_io_and_checked_indices() {
+    for body in ["args_len()", "str_len(arg_at(0))"] {
+        let err = analyze(&format!("fn main() i64 {{ {body} }}"))
+            .err()
+            .unwrap();
+        assert!(err.message.contains("!io"), "{err}");
+    }
+    for index in ["-1", "args_len()"] {
+        both(
+            &format!("fn main() i64 !io {{ arg_at({index}); 0 }}"),
+            |out, _| {
+                assert_eq!(out.status.code(), Some(1));
+                assert!(String::from_utf8_lossy(&out.stderr).contains("arg_at index out of bounds"));
+            },
+        );
+    }
+}
+
+#[test]
+fn loop_regions_keep_live_strings_and_bound_temporary_memory() {
+    // Each run creates over 256 MiB of temporary strings under a 128 MiB
+    // address-space limit on Linux. The live data fits in a few KiB.
+    let source = r#"
+enum Item { Text(str), Empty, }
+fn copy(x str) str { str_slice(str_concat(x, "!"), 0, str_len(x)) }
+fn main() i64 {
+    let original = str_concat("DATA", "z")
+    mut text = original
+    mut saved = Item::Empty
+    mut i = 0
+    while i < 2048 {
+        for j in 0..16 {
+            text = copy(text)
+            if j == 0 { saved = Item::Text(text); 0 } else { 0 }
+        }
+        i = i + 1
+    }
+    match saved {
+        Item::Text(s) => if str_eq(s, original) { str_len(text) } else { -1 },
+        _ => -2,
+    }
+}"#
+    .replace("DATA", &"x".repeat(4096));
+    both_args(&source, &[], true, |out, _| success(out, "4097\n"));
+}
+
+#[test]
+fn wc_counts_newlines_and_bytes_including_unterminated_text() {
+    let wc = include_str!("../examples/v2/sg_wc.sg");
+    both(wc, |out, _| success(out, "usage: sg_wc FILE\n"));
+    both_args(wc, &["binary"], false, |out, _| {
+        success(out, "file contains NUL\n")
+    });
+    let path = std::env::temp_dir().join(format!("sang wc {}.txt", std::process::id()));
+    fs::write(&path, "abc\n🍎\nlast").unwrap();
+    both_args(wc, &[path.to_str().unwrap()], false, |out, _| {
+        success(out, "2 13\n")
+    });
+    fs::remove_file(path).unwrap();
 }

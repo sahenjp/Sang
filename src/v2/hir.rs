@@ -850,7 +850,10 @@ pub enum HirExprKind {
     FrameLoad(usize),
 }
 
-const LIBRARY: [&str; 6] = [
+const LIBRARY: [&str; 9] = [
+    "args_len",
+    "arg_at",
+    "str_count_byte",
     "str_len",
     "str_eq",
     "str_concat",
@@ -2144,6 +2147,9 @@ impl Lowering<'_, '_> {
             return Ok(());
         }
         let (params, result) = match name {
+            "args_len" => (vec![], I64),
+            "arg_at" => (vec![I64], CStr),
+            "str_count_byte" => (vec![CStr, I64], I64),
             "str_len" => (vec![CStr], I64),
             "str_eq" => (vec![CStr, CStr], Bool),
             "str_concat" => (vec![CStr, CStr], CStr),
@@ -2164,13 +2170,15 @@ impl Lowering<'_, '_> {
                     .mono
                     .structs
                     .instantiate("Result", &[ok, CStr], span.clone())?;
-                self.mono
-                    .declared
-                    .insert(name.into(), BTreeSet::from([self.mono.effect_ids["io"]]));
                 (params, result)
             }
             _ => unreachable!(),
         };
+        if matches!(name, "args_len" | "arg_at" | "read_file" | "write_file") {
+            self.mono
+                .declared
+                .insert(name.into(), BTreeSet::from([self.mono.effect_ids["io"]]));
+        }
         let signature = Signature { params, result };
         self.mono
             .structs

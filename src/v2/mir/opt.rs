@@ -1066,7 +1066,7 @@ mod tests {
             functions: hir
                 .functions
                 .iter()
-                .map(|function| build_function(function, &HashSet::new(), &[]).unwrap())
+                .map(|function| build_function(function, &HashSet::new(), &[], false).unwrap())
                 .collect(),
             externs: hir.externs.clone(),
             structs: hir.structs.clone(),

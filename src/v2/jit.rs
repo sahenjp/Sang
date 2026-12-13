@@ -21,7 +21,7 @@ use std::ffi::CString;
 use std::io::{self, Read, Write};
 
 thread_local! {
-    static JIT_ARGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static JIT_ARGS: RefCell<Vec<CString>> = const { RefCell::new(Vec::new()) };
 }
 
 /// One dynamic handler stack per thread, so parallel tests never see each
@@ -220,8 +220,7 @@ fn parse_integer_argument(text: &str) -> Option<i64> {
     text.parse::<i64>().ok()
 }
 
-// Strings are immutable. Keep allocations alive until this invocation of main
-// returns, including strings copied through aggregate fields and handler calls.
+// Moving a CString in this arena leaves its backing bytes at a stable address.
 thread_local! {
     static STRINGS: RefCell<Vec<CString>> = const { RefCell::new(Vec::new()) };
 }
@@ -233,9 +232,59 @@ fn keep_string(value: CString) -> i64 {
 }
 
 // SAFETY: MIR checks each string operand. Literals live in the borrowed MIR
-// and all other strings live in STRINGS until main returns.
+// and runtime strings are rooted in JIT_ARGS or the current string region.
 unsafe fn bytes<'a>(ptr: i64) -> &'a [u8] {
     unsafe { std::ffi::CStr::from_ptr(ptr as *const _).to_bytes() }
+}
+
+extern "C" fn args_len() -> i64 {
+    JIT_ARGS.with(|args| args.borrow().len() as i64)
+}
+
+extern "C" fn arg_at(index: i64) -> i64 {
+    JIT_ARGS.with(|args| {
+        args.borrow()
+            .get(index as usize)
+            .unwrap_or_else(|| runtime_exit("arg_at index out of bounds"))
+            .as_ptr() as i64
+    })
+}
+
+extern "C" fn str_count_byte(s: i64, byte: i64) -> i64 {
+    unsafe { bytes(s) }
+        .iter()
+        .filter(|&&b| b == byte as u8)
+        .count() as i64
+}
+
+extern "C" fn str_mark() -> i64 {
+    STRINGS.with(|arena| arena.borrow().len() as i64)
+}
+
+extern "C" fn str_keep(mut mark: i64, value: i64, words: i64) -> i64 {
+    // SAFETY: MIR supplies either one scalar or a fully initialized
+    // aggregate snapshot with its static layout size in words.
+    let roots = if words == 0 {
+        std::slice::from_ref(&value)
+    } else {
+        unsafe { std::slice::from_raw_parts(value as *const i64, words as usize) }
+    };
+    STRINGS.with(|arena| {
+        let mut arena = arena.borrow_mut();
+        for &ptr in roots {
+            let start = mark as usize;
+            if let Some(i) = arena[start..].iter().position(|s| s.as_ptr() as i64 == ptr) {
+                arena.swap(start, start + i);
+                mark += 1;
+            }
+        }
+        mark
+    })
+}
+
+extern "C" fn str_reset(mark: i64) -> i64 {
+    STRINGS.with(|arena| arena.borrow_mut().truncate(mark as usize));
+    0
 }
 
 extern "C" fn str_len(s: i64) -> i64 {
@@ -321,11 +370,11 @@ extern "C" fn sangc_arg(index: i64) -> i64 {
         Ok(index) => index,
         Err(_) => runtime_exit("invalid argument index"),
     };
-    let value = JIT_ARGS.with(|args| args.borrow().get(index).cloned());
+    let value = JIT_ARGS.with(|args| args.borrow().get(index + 1).cloned());
     let Some(text) = value else {
         runtime_exit(&format!("missing integer argument {index}"));
     };
-    parse_integer_argument(&text)
+    parse_integer_argument(text.to_str().expect("UTF-8 argument"))
         .unwrap_or_else(|| runtime_exit(&format!("invalid integer argument {index}")))
 }
 
@@ -371,6 +420,12 @@ fn prepare_module(
     jit_builder.symbol(EFFECT_PENDING_SYMBOL, sangc_effect_pending as *const u8);
     jit_builder.symbol(EFFECT_ABORT_SYMBOL, sangc_effect_abort as *const u8);
     jit_builder.symbol(EFFECT_TAKE_SYMBOL, sangc_effect_take as *const u8);
+    jit_builder.symbol("sangc_v2_rt_args_len", args_len as *const u8);
+    jit_builder.symbol("sangc_v2_rt_arg_at", arg_at as *const u8);
+    jit_builder.symbol("sangc_v2_rt_str_count_byte", str_count_byte as *const u8);
+    jit_builder.symbol("sangc_v2_rt_str_mark", str_mark as *const u8);
+    jit_builder.symbol("sangc_v2_rt_str_keep", str_keep as *const u8);
+    jit_builder.symbol("sangc_v2_rt_str_reset", str_reset as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_len", str_len as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_eq", str_eq as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_concat", str_concat as *const u8);
@@ -428,6 +483,15 @@ pub(super) fn check_imports(externs: &BTreeMap<String, ExternSignature>) -> Resu
 
 /// Compile all functions to native code with Cranelift and execute `main`.
 pub fn execute(program: &MirProgram) -> Result<i64> {
+    execute_with_args(program, &[])
+}
+
+/// Embedded programs use "sang" as their program name.
+pub fn execute_with_args(program: &MirProgram, args: &[String]) -> Result<i64> {
+    execute_named(program, "sang", args)
+}
+
+pub(super) fn execute_named(program: &MirProgram, name: &str, args: &[String]) -> Result<i64> {
     let (module, main) = compile(program)?;
     let ptr = module.get_finalized_function(main);
     // SAFETY: `main` was compiled in this module with one hidden i64 fuel
@@ -435,15 +499,13 @@ pub fn execute(program: &MirProgram) -> Result<i64> {
     // calling convention. The module outlives the call, so the executable
     // code pointer is valid.
     let main_fn = unsafe { std::mem::transmute::<*const u8, extern "C" fn(i64) -> i64>(ptr) };
+    let argv = std::iter::once(name)
+        .chain(args.iter().map(String::as_str))
+        .map(|s| CString::new(s).map_err(|_| Error::new("argument contains NUL")))
+        .collect::<Result<Vec<_>>>()?;
+    JIT_ARGS.with(|stored| *stored.borrow_mut() = argv);
     let result = main_fn(CALL_STACK_BUDGET_BYTES);
+    JIT_ARGS.with(|args| args.borrow_mut().clear());
     STRINGS.with(|arena| arena.borrow_mut().clear());
     Ok(result)
-}
-
-/// Execute with process-style integer argument strings available to `arg(n)`.
-pub fn execute_with_args(program: &MirProgram, args: &[String]) -> Result<i64> {
-    JIT_ARGS.with(|stored| *stored.borrow_mut() = args.to_vec());
-    let result = execute(program);
-    JIT_ARGS.with(|stored| stored.borrow_mut().clear());
-    result
 }

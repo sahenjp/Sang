@@ -91,7 +91,58 @@ int64_t sangc_v2_rt_effect_take(void) {
     return value;
 }
 
-// Immutable strings live for the duration of the native program.
+int64_t sangc_v2_rt_args_len(void) { return sang_argc; }
+
+const char *sangc_v2_rt_arg_at(int64_t index) {
+    if (index < 0 || index >= sang_argc)
+        sang_simple_error("arg_at index out of bounds");
+    return sang_argv[index];
+}
+
+int64_t sangc_v2_rt_str_count_byte(const char *s, int64_t byte) {
+    int64_t count = 0;
+    for (; *s; ++s) count += (unsigned char)*s == (unsigned char)byte;
+    return count;
+}
+
+// The arena owns completed allocations only. File reads can still realloc
+// or discard their private buffer before publishing it.
+static char **strings;
+static size_t string_count, string_capacity;
+
+static char *keep_string(char *data) {
+    if (string_count == string_capacity) {
+        if (string_capacity > SIZE_MAX / sizeof(*strings) / 2)
+            sang_simple_error("string allocation failed");
+        string_capacity = string_capacity ? 2 * string_capacity : 16;
+        strings = realloc(strings, string_capacity * sizeof(*strings));
+        if (!strings) sang_simple_error("string allocation failed");
+    }
+    strings[string_count++] = data;
+    return data;
+}
+
+int64_t sangc_v2_rt_str_mark(void) { return (int64_t)string_count; }
+
+int64_t sangc_v2_rt_str_keep(int64_t mark, int64_t value, int64_t words) {
+    const int64_t *roots = words ? (const int64_t *)(uintptr_t)value : &value;
+    for (int64_t j = 0; j < (words ? words : 1); ++j) {
+        for (size_t i = (size_t)mark; i < string_count; ++i) {
+            if ((uintptr_t)strings[i] != (uintptr_t)roots[j]) continue;
+            char *saved = strings[i];
+            strings[i] = strings[mark];
+            strings[mark++] = saved;
+            break;
+        }
+    }
+    return mark;
+}
+
+int64_t sangc_v2_rt_str_reset(int64_t mark) {
+    while (string_count > (size_t)mark) free(strings[--string_count]);
+    return 0;
+}
+
 static char *sang_string(size_t len) {
     if (len > INT64_MAX || len == SIZE_MAX) sang_simple_error("string too long");
     char *data = malloc(len + 1);
@@ -114,7 +165,7 @@ char *sangc_v2_rt_str_concat(const char *a, const char *b) {
     char *data = sang_string(left + right);
     memcpy(data, a, left);
     memcpy(data + left, b, right);
-    return data;
+    return keep_string(data);
 }
 
 char *sangc_v2_rt_str_slice(const char *s, int64_t start, int64_t end) {
@@ -122,7 +173,7 @@ char *sangc_v2_rt_str_slice(const char *s, int64_t start, int64_t end) {
         sang_simple_error("str_slice bounds out of range");
     char *data = sang_string((size_t)(end - start));
     memcpy(data, s + start, (size_t)(end - start));
-    return data;
+    return keep_string(data);
 }
 
 // Result<T, str> uses tag 0 for Ok and 1 for Err, followed by one word.
@@ -162,7 +213,7 @@ void sangc_v2_rt_read_file(const char *path, int64_t *out) {
     }
     data[len] = 0;
     out[0] = 0;
-    out[1] = (int64_t)(uintptr_t)data;
+    out[1] = (int64_t)(uintptr_t)keep_string(data);
 }
 
 void sangc_v2_rt_write_file(const char *path, const char *content, int64_t *out) {
@@ -284,6 +335,8 @@ int main(int argc, char **argv) {
     sang_argc = argc;
     sang_argv = argv;
     int64_t result = sang_v2_main(SANG_CALL_STACK_BUDGET_BYTES);
+    sangc_v2_rt_str_reset(0);
+    free(strings);
 #if SANG_PRINT_RESULT
     printf("%" PRId64 "\n", result);
 #else

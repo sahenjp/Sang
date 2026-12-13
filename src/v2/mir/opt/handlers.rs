@@ -1388,7 +1388,7 @@ mod tests {
             functions: hir
                 .functions
                 .iter()
-                .map(|function| build_function(function, &abortable, &hir.effects).unwrap())
+                .map(|function| build_function(function, &abortable, &hir.effects, false).unwrap())
                 .collect(),
             externs: hir.externs.clone(),
             structs: hir.structs.clone(),

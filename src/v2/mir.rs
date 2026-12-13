@@ -285,6 +285,7 @@ struct Builder<'a> {
     abortable: &'a std::collections::HashSet<String>,
     /// Declared effects, for the dispatch symbol of each operation.
     effects: &'a [EffectInfo],
+    string_regions: bool,
 }
 
 impl Builder<'_> {
@@ -299,6 +300,7 @@ impl Builder<'_> {
             propagate: Vec::new(),
             abortable,
             effects,
+            string_regions: false,
         }
     }
 
@@ -523,6 +525,48 @@ impl Builder<'_> {
         }
     }
 
+    fn region_call(&mut self, block: BlockId, name: &str, args: Vec<ValueId>) -> ValueId {
+        let dst = self.value(Type::I64);
+        self.inst(
+            block,
+            MirInst::Call {
+                dst,
+                function: name.into(),
+                args,
+            },
+        );
+        dst
+    }
+
+    // A loop has no result and buffers and handler state hold only integers.
+    // The only strings that can escape an iteration are in outer mutable
+    // bindings. Partition these roots to the front of the region before
+    // truncating it. The original mark stays fixed across all iterations.
+    fn finish_region(&mut self, before: BlockId, backedge: BlockId, env: &HashMap<String, VarLoc>) {
+        if !self.string_regions {
+            return;
+        }
+        let mut mark = self.region_call(before, "str_mark.", vec![]);
+        let mut roots = env
+            .values()
+            .filter_map(|loc| match *loc {
+                VarLoc::Local(id)
+                    if self.locals[id] == Type::CStr || self.locals[id].is_aggregate() =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        roots.sort_unstable();
+        for local in roots {
+            let ty = self.locals[local];
+            let value = self.local_get(backedge, local, ty);
+            mark = self.region_call(backedge, &keep_name(ty), vec![mark, value]);
+        }
+        self.region_call(backedge, "str_reset.", vec![mark]);
+    }
+
     fn lower_stmt(
         &mut self,
         statement: &HirStmt,
@@ -581,6 +625,7 @@ impl Builder<'_> {
                     },
                 )?;
                 let (_, end) = self.lower_block(body, body_block, env)?;
+                self.finish_region(current, end, env);
                 self.terminate(
                     end,
                     Terminator::Jump {
@@ -720,6 +765,7 @@ impl Builder<'_> {
         let mut body_env = env.clone();
         body_env.insert(loop_stmt.name.clone(), VarLoc::Local(loop_local));
         let (_, body_end) = self.lower_block(&loop_stmt.body, body_block, &mut body_env)?;
+        self.finish_region(current, body_end, env);
         let current_index = self.local_get(body_end, loop_local, Type::I64);
         let one = self.const_int(body_end, 1);
         let next_index = self.binary_inst(body_end, Type::I64, BinOp::Add, current_index, one);
@@ -1302,6 +1348,15 @@ impl Builder<'_> {
     }
 }
 
+// Dots cannot occur in source identifiers. Each aggregate gets a checked
+// MIR signature, but all use the same pointer ABI in the backend.
+fn keep_name(ty: Type) -> String {
+    match ty {
+        Type::Struct(id) | Type::Enum(id) => format!("str_keep.{id}"),
+        _ => "str_keep.scalar".into(),
+    }
+}
+
 pub fn build(hir: &HirProgram) -> Result<MirProgram> {
     let abortable: std::collections::HashSet<String> = hir
         .functions
@@ -1309,15 +1364,44 @@ pub fn build(hir: &HirProgram) -> Result<MirProgram> {
         .filter(|function| function.may_abort)
         .map(|function| function.name.clone())
         .collect();
+    let mut structs = hir.structs.clone();
+    let regions = ["str_concat", "str_slice", "read_file", "write_file"]
+        .iter()
+        .any(|name| structs.runtime.contains_key(*name));
+    if regions {
+        for (name, params) in [("str_mark.", vec![]), ("str_reset.", vec![Type::I64])] {
+            structs.runtime.insert(
+                name.into(),
+                Signature {
+                    params,
+                    result: Type::I64,
+                },
+            );
+        }
+    }
     let mut functions = Vec::new();
     for function in &hir.functions {
-        functions.push(build_function(function, &abortable, &hir.effects)?);
+        let mir = build_function(function, &abortable, &hir.effects, regions)?;
+        if regions {
+            for &ty in &mir.locals {
+                if ty == Type::CStr || ty.is_aggregate() {
+                    structs
+                        .runtime
+                        .entry(keep_name(ty))
+                        .or_insert_with(|| Signature {
+                            params: vec![Type::I64, ty],
+                            result: Type::I64,
+                        });
+                }
+            }
+        }
+        functions.push(mir);
     }
     let mut program = MirProgram {
         functions,
         effects: hir.effects.clone(),
         externs: hir.required_externs(),
-        structs: hir.structs.clone(),
+        structs,
     };
     validate(&program)?;
     // First check ownership and SSA on the source program, including uses
@@ -1326,7 +1410,7 @@ pub fn build(hir: &HirProgram) -> Result<MirProgram> {
     for (mir, caller) in program.functions.iter_mut().zip(&hir.functions) {
         if !recursive.contains(&caller.name) {
             if let Some(fused) = fusion::fuse(caller, hir) {
-                *mir = build_function(&fused, &abortable, &hir.effects)?;
+                *mir = build_function(&fused, &abortable, &hir.effects, regions)?;
             }
         }
     }
@@ -1345,8 +1429,10 @@ fn build_function(
     function: &HirFunction,
     abortable: &std::collections::HashSet<String>,
     effects: &[EffectInfo],
+    regions: bool,
 ) -> Result<MirFunction> {
     let mut builder = Builder::new(abortable, effects);
+    builder.string_regions = regions;
     let entry = builder.block();
     // Every function can be left by an unwinding handler abort; only calls to
     // abortable callees and `perform` reach this epilogue.

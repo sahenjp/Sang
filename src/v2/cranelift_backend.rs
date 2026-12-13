@@ -441,6 +441,15 @@ pub fn compile_function<M: Backend>(
                             continue;
                         }
                         let library = program.structs.runtime.contains_key(callee);
+                        if library && callee.starts_with("str_keep.") {
+                            let ty = function.values[args[1]];
+                            let words = if ty.is_aggregate() {
+                                structs.words(ty)
+                            } else {
+                                0
+                            };
+                            call_args.push(builder.ins().iconst(types::I64, words as i64));
+                        }
                         if !library {
                             call_args.push(fuel);
                         }
@@ -933,14 +942,18 @@ pub fn declare_program<M: Module>(
         let mut sig = module.make_signature();
         sig.params
             .resize(signature.params.len(), AbiParam::new(types::I64));
+        if name.starts_with("str_keep.") {
+            sig.params.push(AbiParam::new(types::I64));
+        }
         // File results use the same caller-owned aggregate slot as Sang calls.
         if signature.result.is_aggregate() {
             sig.params.push(AbiParam::new(types::I64));
         } else {
             sig.returns.push(AbiParam::new(types::I64));
         }
+        let symbol = name.split('.').next().unwrap();
         let id = module
-            .declare_function(&format!("sangc_v2_rt_{name}"), Linkage::Import, &sig)
+            .declare_function(&format!("sangc_v2_rt_{symbol}"), Linkage::Import, &sig)
             .map_err(|e| Error::new(format!("Cranelift library declaration failed: {e}")))?;
         ids.insert(name.clone(), id);
     }

@@ -197,7 +197,7 @@ fn build(file: &str, output: &str, canonical: bool) -> std::result::Result<i32, 
 
 fn run_file(file: &str, args: &[String]) -> std::result::Result<i32, String> {
     let analysis = analyze_file(file)?;
-    let value = jit::execute_with_args(&analysis.mir, args)
+    let value = jit::execute_named(&analysis.mir, file, args)
         .map_err(|e| format!("{file}: {}", e.message))?;
     if analysis.hir.writes_bytes {
         std::io::stdout()
