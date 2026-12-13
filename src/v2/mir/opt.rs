@@ -5,10 +5,14 @@
 //! the ownership analysis in `ownership`, after these passes. The passes are:
 //!
 //! 1. inlining of small, non-recursive, scalar-only functions,
-//! 2. constant folding and algebraic identities,
-//! 3. constant branch elimination and unreachable block removal,
-//! 4. dead instruction elimination,
-//! 5. SSA value compaction.
+//! 2. inlining of small effectful helpers whose `perform` sites then land
+//!    inside the caller's handler bodies,
+//! 3. constant folding and algebraic identities,
+//! 4. constant branch elimination and unreachable block removal,
+//! 5. dead instruction elimination,
+//! 6. SSA value compaction,
+//! 7. static resolution of `perform` sites to their handler arms, in
+//!    `handlers`, which also inlines arms that can only `resume`.
 //!
 //! Values are SSA ids indexed into `MirFunction::values`, so dropping a
 //! definition also renumbers every use. `compact_values` performs that
@@ -19,6 +23,8 @@ use super::{BlockId, MirBlock, MirFunction, MirInst, MirProgram, Terminator, Val
 use crate::v2::hir::Type;
 use crate::v2::syntax::{BinOp, UnaryOp};
 use std::collections::{HashMap, HashSet, VecDeque};
+
+mod handlers;
 
 /// Largest callee body, in MIR instructions, that is inlined at a call site.
 const INLINE_INSTRUCTION_LIMIT: usize = 20;
@@ -53,6 +59,25 @@ pub(super) fn optimize(program: &mut MirProgram) {
             }
             inline_calls(function, &candidates);
         }
+    }
+    // Effectful helpers must be inlined before performs are resolved, because
+    // only a `perform` inside its handler's body can see the frame statically.
+    let abort_capable = handlers::abort_capable_set(program);
+    let effectful = handlers::effectful_inline_candidates(program, &recursive);
+    if !effectful.is_empty() {
+        for function in &mut program.functions {
+            if recursive.contains(&function.name) {
+                continue;
+            }
+            handlers::inline_effectful_calls(function, &effectful, &abort_capable);
+        }
+    }
+    for function in &mut program.functions {
+        simplify(function);
+    }
+    let context = handlers::context(program, &abort_capable);
+    for function in &mut program.functions {
+        handlers::rewrite_performs(function, &context);
     }
     for function in &mut program.functions {
         simplify(function);
@@ -189,7 +214,7 @@ fn inline_calls(function: &mut MirFunction, bodies: &HashMap<String, MirFunction
                     continue;
                 }
                 budget -= cost;
-                inline_call(function, block, index, body, args, dst);
+                inline_call(function, block, index, body, args, dst, None);
                 changed = true;
                 // The call and the rest of the block moved away; resume at the
                 // next block so the new blocks are visited by this round.
@@ -217,6 +242,16 @@ fn inline_calls(function: &mut MirFunction, bodies: &HashMap<String, MirFunction
 /// a block may only use values defined by an earlier block; appending the copy
 /// at the end would let later blocks use values that are still undefined in
 /// that order.
+///
+/// `propagate_target` retargets the copy's `Propagate` terminators to a caller
+/// block. A copied body that leaves an abort pending must unwind to the handler
+/// the caller had active at the call site, not leave through the caller's own
+/// epilogue, so callers that inline abortable callees pass that block here.
+///
+/// The callee's body may contain `handle` expressions; their `HandlerEnter`
+/// instructions record unwind targets that are not terminator edges, so every
+/// such target after the split point shifts with the splice like a terminator
+/// target.
 fn inline_call(
     function: &mut MirFunction,
     block: BlockId,
@@ -224,6 +259,7 @@ fn inline_call(
     callee: &MirFunction,
     args: Vec<ValueId>,
     result: ValueId,
+    propagate_target: Option<BlockId>,
 ) {
     let mut values = Vec::with_capacity(callee.values.len());
     for ty in &callee.values {
@@ -259,11 +295,26 @@ fn inline_call(
 
     let continuation = entry + copies.len();
     let shift = copies.len() + 1;
+    let propagate = propagate_target.map(|target| {
+        if target > block {
+            target + shift
+        } else {
+            target
+        }
+    });
     for copy in &mut copies {
         if let Some(Terminator::Return { value }) = copy.terminator {
             copy.terminator = Some(Terminator::Jump {
                 target: continuation,
                 args: vec![value],
+            });
+        } else if let (Some(target), true) = (
+            propagate,
+            matches!(copy.terminator, Some(Terminator::Propagate)),
+        ) {
+            copy.terminator = Some(Terminator::Jump {
+                target,
+                args: Vec::new(),
             });
         }
     }
@@ -280,8 +331,18 @@ fn inline_call(
         terminator
     });
     // Every edge whose target follows the split point moves with it, including
-    // edges from earlier blocks that branch forward into the region.
+    // edges from earlier blocks that branch forward into the region, and the
+    // unwind targets recorded by handler entries rather than terminators. The
+    // split block's own terminator is already gone; its remaining
+    // instructions can still carry one.
     for (other, candidate) in function.blocks.iter_mut().enumerate() {
+        for inst in &mut candidate.instructions {
+            if let MirInst::HandlerEnter { unwind, .. } = inst {
+                if *unwind > block {
+                    *unwind += shift;
+                }
+            }
+        }
         if other == block {
             continue;
         }
