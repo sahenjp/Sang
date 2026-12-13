@@ -1,6 +1,4 @@
-//! Differential tests for the dynamic-divisor division and remainder
-//! lowering: a 32-bit unsigned fast path when both operands fit a
-//! non-negative `u32`, with the trapping 64-bit `sdiv`/`srem` fallback,
+//! Differential tests for dynamic-divisor division and remainder lowering,
 //! run through both native backends with runtime-supplied arguments.
 
 use std::{
@@ -148,9 +146,9 @@ fn args(values: &[&str]) -> Args {
     values.iter().map(|value| value.to_string()).collect()
 }
 
-/// Boundary pairs around the `u32` fast-path edge, the sign extremes and the
-/// zero divisor, differentially checked against the host's truncating
-/// arithmetic, which is the semantics of the generated code.
+/// Boundary pairs around the 32-bit edge, the sign extremes and the zero
+/// divisor, differentially checked against the host's truncating arithmetic,
+/// which is the semantics of the generated code.
 #[test]
 fn runtime_divisor_edges_match_host_arithmetic() {
     let dir = TempDir::new();
@@ -197,7 +195,7 @@ fn runtime_divisor_edges_match_host_arithmetic() {
 }
 
 #[test]
-fn constant_dividends_outside_u32_match_host_arithmetic() {
+fn constant_dividends_match_host_arithmetic() {
     let dir = TempDir::new();
     let divisors = [i64::MIN, -17, -1, 1, 17, i64::from(u32::MAX), 1 << 32];
     for a in [i64::MIN, -1, 1 << 32, i64::MAX] {
@@ -231,7 +229,7 @@ fn constant_dividends_outside_u32_match_host_arithmetic() {
 }
 
 /// The zero and `i64::MIN / -1` diagnostics keep coming from the
-/// checked-division blocks in front of the fast path, in both backends.
+/// checked-division blocks in front of the arithmetic, in both backends.
 #[test]
 fn runtime_divisor_diagnostics_stay_exact() {
     let dir = TempDir::new();
@@ -277,13 +275,12 @@ fn lcg_pair(i: i64) -> (i64, i64) {
     (a, b)
 }
 
-/// Pseudo-random dividends and divisors over the whole `i64` range — both
-/// operands almost always exceed the `u32` fast path — plus a narrowed
-/// variant whose non-negative operands fit the fast path, mixed with small
-/// negative dividends that must take the signed fallback. Both backends
-/// must print the checksum of the host's own division and remainder.
+/// Pseudo-random dividends and divisors over the whole `i64` range, plus a
+/// narrowed variant with non-negative operands mixed with small negative
+/// dividends. Both backends must print the checksum of the host's own
+/// division and remainder.
 #[test]
-fn random_runtime_pairs_match_host_both_paths() {
+fn random_runtime_pairs_match_host_arithmetic() {
     let n = 400i64;
     // No divisor of the sequence may be zero: the checked division would be
     // a runtime diagnostic instead of a printable checksum.
@@ -319,9 +316,9 @@ fn random_runtime_pairs_match_host_both_paths() {
         &[args(&[&n.to_string()])],
         &[full_checksum],
     );
-    // The narrowed generator drives the 32-bit fast path: every dividend
-    // and divisor fits a non-negative u32, with the divisor never zero,
-    // while the negated dividend exercises the signed fallback alongside.
+    // The narrowed generator keeps every dividend and divisor in a
+    // non-negative u32, with the divisor never zero, while the negated
+    // dividend exercises negative operands alongside.
     let narrow = "fn main() i64 {
         let n = arg(0);
         mut sum = 0;
@@ -395,8 +392,8 @@ fn main() i64 {
     let dir = TempDir::new();
     // d cycles base, 7, base, ... with base = 5: 20 + 14 + 20 + 14 + 20 + 14.
     assert_backends_print_per_arg(&dir, source, &[args(&["5", "6"])], &[108]);
-    // A large base keeps every path outside the u32 fast path: the four
-    // base divisions give 0 and the two 7 divisions give 14 each.
+    // A large base keeps every base division at zero and the two 7
+    // divisions give 14 each.
     assert_backends_print_per_arg(
         &dir,
         source,

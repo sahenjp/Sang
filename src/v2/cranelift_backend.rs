@@ -396,13 +396,6 @@ pub fn compile_function<M: Backend>(
                                 Some(&c) if c != 0 => {
                                     numeric::lower_constant(&mut builder, *op, a, c)
                                 }
-                                // A known negative or wide dividend always misses the u32 path.
-                                _ if constants
-                                    .get(left)
-                                    .is_some_and(|&n| u32::try_from(n).is_err()) =>
-                                {
-                                    numeric::lower_signed(&mut builder, *op, a, b)
-                                }
                                 _ => numeric::lower_dynamic(&mut builder, *op, a, b),
                             },
                             BinOp::Eq => builder.ins().icmp(IntCC::Equal, a, b),

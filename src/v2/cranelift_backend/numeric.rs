@@ -131,45 +131,17 @@ pub(super) fn lower_constant(
     }
 }
 
-/// Lowers signed `a op b` with a runtime divisor.
-///
-/// When both operands fit a non-negative `u32`, the signed result equals the
-/// zero-extended 32-bit unsigned result. All other pairs use signed i64
-/// arithmetic. Both paths follow the same checked-division MIR branches.
+/// Lowers signed `a op b` with a runtime divisor. Width specialization needs
+/// a data-dependent CFG whose control and merge cost is workload-dependent,
+/// while loop-invariant divisors are strength-reduced before this path.
 pub(super) fn lower_dynamic(
     builder: &mut FunctionBuilder<'_>,
     op: BinOp,
     a: ir::Value,
     b: ir::Value,
 ) -> ir::Value {
-    let both = builder.ins().bor(a, b);
-    // Branching on the inverse keeps the common narrow case on the
-    // fallthrough of the `brif`, with the wide fallback out of line.
-    let wide_operands = builder
-        .ins()
-        .icmp_imm_u(IntCC::UnsignedGreaterThan, both, 0xFFFF_FFFF);
-    let fast = builder.create_block();
-    let slow = builder.create_block();
-    let merge = builder.create_block();
-    builder.set_cold_block(slow);
-    let result = builder.append_block_param(merge, types::I64);
-    builder.ins().brif(wide_operands, slow, &[], fast, &[]);
-    builder.switch_to_block(fast);
-    let a32 = builder.ins().ireduce(types::I32, a);
-    let b32 = builder.ins().ireduce(types::I32, b);
-    let narrow = match op {
-        BinOp::Div => builder.ins().udiv(a32, b32),
-        _ => builder.ins().urem(a32, b32),
-    };
-    let wide = builder.ins().uextend(types::I64, narrow);
-    builder.ins().jump(merge, &[wide.into()]);
-    builder.switch_to_block(slow);
-    let full = lower_signed(builder, op, a, b);
-    builder.ins().jump(merge, &[full.into()]);
-    builder.switch_to_block(merge);
-    result
+    lower_signed(builder, op, a, b)
 }
-
 /// Emits the full-width signed operation after the language-level checks.
 pub(super) fn lower_signed(
     builder: &mut FunctionBuilder<'_>,
