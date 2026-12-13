@@ -12,7 +12,9 @@
 //! 5. dead instruction elimination,
 //! 6. SSA value compaction,
 //! 7. static resolution of `perform` sites to their handler arms, in
-//!    `handlers`, which also inlines arms that can only `resume`.
+//!    `handlers`, which also inlines arms that can only `resume`,
+//! 8. elision of handler frames that no dynamic dispatch can reach, in
+//!    `handlers`, which keeps stateful captures in plain locals.
 //!
 //! Values are SSA ids indexed into `MirFunction::values`, so dropping a
 //! definition also renumbers every use. `compact_values` performs that
@@ -28,6 +30,14 @@ mod handlers;
 
 /// Largest callee body, in MIR instructions, that is inlined at a call site.
 const INLINE_INSTRUCTION_LIMIT: usize = 20;
+
+/// Largest effectful helper body, in MIR instructions, that is inlined at a
+/// call site. One `perform` site costs about thirteen MIR instructions and
+/// every checked division or remainder about ten more, so a helper that is
+/// small in source still expands past the pure limit. Inlining such a helper
+/// removes its dynamic dispatches outright, which is worth more than the code
+/// growth that the shared per-caller budget below already bounds.
+const EFFECTFUL_INLINE_INSTRUCTION_LIMIT: usize = 48;
 
 /// Total inlined instructions allowed per caller, which bounds code growth.
 const INLINE_BUDGET: usize = 120;
@@ -78,6 +88,16 @@ pub(super) fn optimize(program: &mut MirProgram) {
     let context = handlers::context(program, &abort_capable);
     for function in &mut program.functions {
         handlers::rewrite_performs(function, &context);
+    }
+    for function in &mut program.functions {
+        simplify(function);
+    }
+    // A handler frame can only leave the runtime handler stack once nothing
+    // reachable can dispatch its effect dynamically any more, so this pass
+    // needs the final dispatch landscape the rewrites above produced.
+    let dynamic = handlers::dynamic_effect_sets(program, &context);
+    for function in &mut program.functions {
+        handlers::elide_frames(function, &dynamic);
     }
     for function in &mut program.functions {
         simplify(function);
