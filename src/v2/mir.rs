@@ -7,6 +7,7 @@ use super::hir::{
 use super::syntax::{BinOp, UnaryOp};
 use std::collections::{BTreeMap, HashMap};
 
+mod affine;
 mod opt;
 mod ownership;
 
@@ -1282,8 +1283,11 @@ pub fn build(program: &HirProgram) -> Result<MirProgram> {
     validate(&program)?;
     // Optimizing rewrites SSA numbering and the control-flow graph, so the
     // optimized program is proven again against the same verifier and the same
-    // ownership analysis instead of trusting the passes.
+    // ownership analysis instead of trusting the passes. The affine reduction
+    // runs after the other passes, once constant folding has simplified the
+    // loop bodies it matches, and is covered by the same re-proof.
     opt::optimize(&mut program);
+    affine::optimize(&mut program);
     validate(&program)?;
     Ok(program)
 }
