@@ -220,6 +220,81 @@ fn parse_integer_argument(text: &str) -> Option<i64> {
     text.parse::<i64>().ok()
 }
 
+// Strings are immutable. Keep allocations alive until this invocation of main
+// returns, including strings copied through aggregate fields and handler calls.
+thread_local! {
+    static STRINGS: RefCell<Vec<CString>> = const { RefCell::new(Vec::new()) };
+}
+
+fn keep_string(value: CString) -> i64 {
+    let ptr = value.as_ptr() as i64;
+    STRINGS.with(|arena| arena.borrow_mut().push(value));
+    ptr
+}
+
+// SAFETY: MIR checks each string operand. Literals live in the borrowed MIR
+// and all other strings live in STRINGS until main returns.
+unsafe fn bytes<'a>(ptr: i64) -> &'a [u8] {
+    unsafe { std::ffi::CStr::from_ptr(ptr as *const _).to_bytes() }
+}
+
+extern "C" fn str_len(s: i64) -> i64 {
+    unsafe { bytes(s).len() as i64 }
+}
+
+extern "C" fn str_eq(a: i64, b: i64) -> i64 {
+    unsafe { i64::from(bytes(a) == bytes(b)) }
+}
+
+extern "C" fn str_concat(a: i64, b: i64) -> i64 {
+    let data = unsafe { [bytes(a), bytes(b)].concat() };
+    keep_string(CString::new(data).expect("NUL-free operands"))
+}
+
+extern "C" fn str_slice(s: i64, start: i64, end: i64) -> i64 {
+    let data = unsafe { bytes(s) }
+        .get(start as usize..end as usize)
+        .unwrap_or_else(|| runtime_exit("str_slice bounds out of range"));
+    keep_string(CString::new(data).expect("NUL-free operand"))
+}
+
+fn file_result(out: *mut [i64; 2], result: std::result::Result<i64, &'static str>) {
+    let words = match result {
+        Ok(value) => [0, value],
+        Err(message) => [1, keep_string(CString::new(message).unwrap())],
+    };
+    // SAFETY: the caller supplies a two-word Result slot.
+    unsafe { out.write(words) };
+}
+
+fn file_path(path: &[u8]) -> Option<&std::path::Path> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(std::path::Path::new(std::ffi::OsStr::from_bytes(path)))
+    }
+    #[cfg(not(unix))]
+    std::str::from_utf8(path).ok().map(std::path::Path::new)
+}
+
+extern "C" fn read_file(path: i64, out: *mut [i64; 2]) {
+    let result = file_path(unsafe { bytes(path) })
+        .and_then(|p| std::fs::read(p).ok())
+        .ok_or("read_file failed")
+        .and_then(|data| CString::new(data).map_err(|_| "file contains NUL"))
+        .map(keep_string);
+    file_result(out, result);
+}
+
+extern "C" fn write_file(path: i64, content: i64, out: *mut [i64; 2]) {
+    let data = unsafe { bytes(content) };
+    let result = file_path(unsafe { bytes(path) })
+        .and_then(|p| std::fs::write(p, data).ok())
+        .map(|()| data.len() as i64)
+        .ok_or("write_file failed");
+    file_result(out, result);
+}
+
 extern "C" fn sangc_read_byte() -> i64 {
     let mut byte = [0];
     match io::stdin().lock().read_exact(&mut byte) {
@@ -296,6 +371,12 @@ fn prepare_module(
     jit_builder.symbol(EFFECT_PENDING_SYMBOL, sangc_effect_pending as *const u8);
     jit_builder.symbol(EFFECT_ABORT_SYMBOL, sangc_effect_abort as *const u8);
     jit_builder.symbol(EFFECT_TAKE_SYMBOL, sangc_effect_take as *const u8);
+    jit_builder.symbol("sangc_v2_rt_str_len", str_len as *const u8);
+    jit_builder.symbol("sangc_v2_rt_str_eq", str_eq as *const u8);
+    jit_builder.symbol("sangc_v2_rt_str_concat", str_concat as *const u8);
+    jit_builder.symbol("sangc_v2_rt_str_slice", str_slice as *const u8);
+    jit_builder.symbol("sangc_v2_rt_read_file", read_file as *const u8);
+    jit_builder.symbol("sangc_v2_rt_write_file", write_file as *const u8);
     let mut module = JITModule::new(jit_builder);
 
     let mut ids = HashMap::new();
@@ -354,7 +435,9 @@ pub fn execute(program: &MirProgram) -> Result<i64> {
     // calling convention. The module outlives the call, so the executable
     // code pointer is valid.
     let main_fn = unsafe { std::mem::transmute::<*const u8, extern "C" fn(i64) -> i64>(ptr) };
-    Ok(main_fn(CALL_STACK_BUDGET_BYTES))
+    let result = main_fn(CALL_STACK_BUDGET_BYTES);
+    STRINGS.with(|arena| arena.borrow_mut().clear());
+    Ok(result)
 }
 
 /// Execute with process-style integer argument strings available to `arg(n)`.

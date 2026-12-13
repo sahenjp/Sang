@@ -1397,6 +1397,13 @@ fn validate(program: &MirProgram) -> Result<()> {
                 .iter()
                 .map(|(name, external)| (name.as_str(), external.signature())),
         )
+        .chain(
+            program
+                .structs
+                .runtime
+                .iter()
+                .map(|(name, sig)| (name.as_str(), sig.clone())),
+        )
         .collect();
     for function in &program.functions {
         // Expression values remain SSA even though mutable user variables are

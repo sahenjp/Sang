@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define SANG_CALL_STACK_BUDGET_BYTES (2 * 1024 * 1024)
 
@@ -88,6 +89,96 @@ int64_t sangc_v2_rt_effect_take(void) {
     sang_abort_frame = 0;
     sang_abort_value = 0;
     return value;
+}
+
+// Immutable strings live for the duration of the native program.
+static char *sang_string(size_t len) {
+    if (len > INT64_MAX || len == SIZE_MAX) sang_simple_error("string too long");
+    char *data = malloc(len + 1);
+    if (!data) sang_simple_error("string allocation failed");
+    data[len] = 0;
+    return data;
+}
+
+int64_t sangc_v2_rt_str_len(const char *s) {
+    return (int64_t)strlen(s);
+}
+
+int64_t sangc_v2_rt_str_eq(const char *a, const char *b) {
+    return strcmp(a, b) == 0;
+}
+
+char *sangc_v2_rt_str_concat(const char *a, const char *b) {
+    size_t left = strlen(a), right = strlen(b);
+    if (right > SIZE_MAX - left) sang_simple_error("string too long");
+    char *data = sang_string(left + right);
+    memcpy(data, a, left);
+    memcpy(data + left, b, right);
+    return data;
+}
+
+char *sangc_v2_rt_str_slice(const char *s, int64_t start, int64_t end) {
+    if (start < 0 || end < start || (uint64_t)end > strlen(s))
+        sang_simple_error("str_slice bounds out of range");
+    char *data = sang_string((size_t)(end - start));
+    memcpy(data, s + start, (size_t)(end - start));
+    return data;
+}
+
+// Result<T, str> uses tag 0 for Ok and 1 for Err, followed by one word.
+static void sang_file_error(int64_t *out, const char *message) {
+    out[0] = 1;
+    out[1] = (int64_t)(uintptr_t)message;
+}
+
+void sangc_v2_rt_read_file(const char *path, int64_t *out) {
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        sang_file_error(out, "read_file failed");
+        return;
+    }
+    size_t len = 0, capacity = 4096;
+    char *data = sang_string(capacity);
+    for (;;) {
+        size_t n = fread(data + len, 1, capacity - len, file);
+        len += n;
+        if (len < capacity) break;
+        if (capacity > (SIZE_MAX - 1) / 2 || capacity > INT64_MAX / 2)
+            sang_simple_error("string too long");
+        capacity *= 2;
+        data = realloc(data, capacity + 1);
+        if (!data) sang_simple_error("string allocation failed");
+    }
+    int failed = ferror(file);
+    if (fclose(file) || failed) {
+        free(data);
+        sang_file_error(out, "read_file failed");
+        return;
+    }
+    if (memchr(data, 0, len)) {
+        free(data);
+        sang_file_error(out, "file contains NUL");
+        return;
+    }
+    data[len] = 0;
+    out[0] = 0;
+    out[1] = (int64_t)(uintptr_t)data;
+}
+
+void sangc_v2_rt_write_file(const char *path, const char *content, int64_t *out) {
+    FILE *file = fopen(path, "wb");
+    if (!file) {
+        sang_file_error(out, "write_file failed");
+        return;
+    }
+    size_t len = strlen(content);
+    size_t written = fwrite(content, 1, len, file);
+    if (fclose(file) || written != len) {
+        sang_file_error(out, "write_file failed");
+        return;
+    }
+    out[0] = 0;
+    out[1] = (int64_t)len;
 }
 
 int64_t sangc_v2_rt_read_byte(void) {

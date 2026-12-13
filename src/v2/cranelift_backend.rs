@@ -440,7 +440,10 @@ pub fn compile_function<M: Backend>(
                             values.insert(*dst, result);
                             continue;
                         }
-                        call_args.push(fuel);
+                        let library = program.structs.runtime.contains_key(callee);
+                        if !library {
+                            call_args.push(fuel);
+                        }
                         let ty = function.values[*dst];
                         let result = if ty.is_aggregate() {
                             let slot = aggregate_slot(&mut builder, structs.words(ty));
@@ -449,7 +452,12 @@ pub fn compile_function<M: Backend>(
                             slot
                         } else {
                             let call = builder.ins().call(local_callee, &call_args);
-                            builder.inst_results(call)[0]
+                            let value = builder.inst_results(call)[0];
+                            if library && ty == Type::Bool {
+                                builder.ins().ireduce(types::I8, value)
+                            } else {
+                                value
+                            }
                         };
                         values.insert(*dst, result);
                     }
@@ -921,6 +929,21 @@ pub fn declare_program<M: Module>(
     ids: &mut HashMap<String, FuncId>,
     symbol: impl Fn(&str) -> (String, Linkage),
 ) -> Result<Vec<ir::Signature>> {
+    for (name, signature) in &program.structs.runtime {
+        let mut sig = module.make_signature();
+        sig.params
+            .resize(signature.params.len(), AbiParam::new(types::I64));
+        // File results use the same caller-owned aggregate slot as Sang calls.
+        if signature.result.is_aggregate() {
+            sig.params.push(AbiParam::new(types::I64));
+        } else {
+            sig.returns.push(AbiParam::new(types::I64));
+        }
+        let id = module
+            .declare_function(&format!("sangc_v2_rt_{name}"), Linkage::Import, &sig)
+            .map_err(|e| Error::new(format!("Cranelift library declaration failed: {e}")))?;
+        ids.insert(name.clone(), id);
+    }
     let mut signatures = Vec::new();
     for function in &program.functions {
         let sig = signature(module, function);

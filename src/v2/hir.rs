@@ -81,6 +81,9 @@ const MAX_FUNCTION_INSTANCES: usize = 256;
 #[derive(Clone, Debug, Default)]
 pub struct Structs {
     pub layouts: Vec<Layout>,
+    // Runtime calls use ordinary HIR/MIR calls, with concrete result layouts.
+    pub(crate) runtime: BTreeMap<String, Signature>,
+    builtin_result: bool,
     ids: HashMap<String, Type>,
     templates: HashMap<String, Template>,
     instances: HashMap<(String, Vec<Type>), Type>,
@@ -192,6 +195,7 @@ impl Structs {
     pub fn type_name(&self, ty: Type) -> String {
         match ty {
             Type::Struct(id) | Type::Enum(id) => self.layouts[id].name.clone(),
+            Type::CStr => "str".to_owned(),
             _ => ty.to_string(),
         }
     }
@@ -230,6 +234,7 @@ impl Structs {
         match ty {
             ParamType::I64 => Ok(Type::I64),
             ParamType::SliceI64 => Ok(Type::Slice),
+            ParamType::Named(name) if name == "str" => Ok(Type::CStr),
             ParamType::Named(name) if name == "bool" => Ok(Type::Bool),
             ParamType::Named(name) => {
                 if let Some(ty) = subst.get(name) {
@@ -566,9 +571,9 @@ impl Structs {
         let mut pending: Vec<(String, Range<usize>, TemplateBody)> = Vec::new();
         for module in modules {
             for definition in &module.structs {
-                if definition.name == "bool" {
+                if matches!(definition.name.as_str(), "bool" | "str") {
                     return Err(Error::at(
-                        "struct name bool is reserved",
+                        format!("struct name {} is reserved", definition.name),
                         definition.name_span.clone(),
                     ));
                 }
@@ -591,9 +596,9 @@ impl Structs {
                 }
             }
             for definition in &module.enums {
-                if definition.name == "bool" {
+                if matches!(definition.name.as_str(), "bool" | "str") {
                     return Err(Error::at(
-                        "enum name bool is reserved",
+                        format!("enum name {} is reserved", definition.name),
                         definition.name_span.clone(),
                     ));
                 }
@@ -615,6 +620,23 @@ impl Structs {
                         .insert(definition.name.clone(), declaration);
                 }
             }
+        }
+        // Preserve programs defining their own Result. File primitives require
+        // the standard tag order and one payload word for either variant.
+        if !declared.contains("Result") {
+            result.builtin_result = true;
+            let variant = |name: &str, ty: &str| VariantDef {
+                name: name.into(),
+                span: 0..0,
+                payload: vec![(ParamType::Named(ty.into()), 0..0)],
+            };
+            result.templates.insert(
+                "Result".into(),
+                Template {
+                    generics: vec!["T".into(), "E".into()],
+                    body: TemplateBody::Variants(vec![variant("Ok", "T"), variant("Err", "E")]),
+                },
+            );
         }
         // Resolve both kinds together so nested by-value C types precede their uses.
         while !pending.is_empty() {
@@ -828,7 +850,18 @@ pub enum HirExprKind {
     FrameLoad(usize),
 }
 
-const BUILTINS: [&str; 5] = ["buffer", "len", "arg", "read_byte", "write_byte"];
+const LIBRARY: [&str; 6] = [
+    "str_len",
+    "str_eq",
+    "str_concat",
+    "str_slice",
+    "read_file",
+    "write_file",
+];
+
+fn builtin(name: &str) -> bool {
+    matches!(name, "buffer" | "len" | "arg" | "read_byte" | "write_byte") || LIBRARY.contains(&name)
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Signature {
@@ -992,7 +1025,7 @@ impl Lowering<'_, '_> {
         mutable: bool,
         span: Range<usize>,
     ) -> Result<()> {
-        if BUILTINS.contains(&name) {
+        if builtin(name) {
             return Err(Error::at(
                 format!("binding {name} collides with a builtin"),
                 span,
@@ -2085,13 +2118,65 @@ impl Lowering<'_, '_> {
                     format!(
                         "{name} argument {} expects {}, got {}",
                         index + 1,
-                        self.type_name(*expected),
+                        if *expected == Type::CStr
+                            && self
+                                .mono
+                                .decls
+                                .iter()
+                                .any(|f| f.name == name && f.body.is_none())
+                        {
+                            "cstr".to_owned()
+                        } else {
+                            self.type_name(*expected)
+                        },
                         self.type_name(arg.ty)
                     ),
                     arg.span.clone(),
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn register_library(&mut self, name: &str, span: &Range<usize>) -> Result<()> {
+        use Type::{Bool, CStr, I64};
+        if self.mono.signatures.contains_key(name) {
+            return Ok(());
+        }
+        let (params, result) = match name {
+            "str_len" => (vec![CStr], I64),
+            "str_eq" => (vec![CStr, CStr], Bool),
+            "str_concat" => (vec![CStr, CStr], CStr),
+            "str_slice" => (vec![CStr, I64, I64], CStr),
+            "read_file" | "write_file" => {
+                if !self.mono.structs.builtin_result {
+                    return Err(Error::at(
+                        "file I/O requires the built-in Result type",
+                        span.clone(),
+                    ));
+                }
+                let (params, ok) = if name == "read_file" {
+                    (vec![CStr], CStr)
+                } else {
+                    (vec![CStr, CStr], I64)
+                };
+                let result = self
+                    .mono
+                    .structs
+                    .instantiate("Result", &[ok, CStr], span.clone())?;
+                self.mono
+                    .declared
+                    .insert(name.into(), BTreeSet::from([self.mono.effect_ids["io"]]));
+                (params, result)
+            }
+            _ => unreachable!(),
+        };
+        let signature = Signature { params, result };
+        self.mono
+            .structs
+            .runtime
+            .insert(name.into(), signature.clone());
+        self.mono.signatures.insert(name.into(), signature);
         Ok(())
     }
 
@@ -2199,6 +2284,9 @@ impl Lowering<'_, '_> {
                 }
                 if !type_args.is_empty() {
                     return Err(Error::at(format!("function {name} is not generic"), span));
+                }
+                if LIBRARY.contains(&name) {
+                    self.register_library(name, &span)?;
                 }
                 let Some(signature) = self.mono.signatures.get(name).cloned() else {
                     return Err(Error::at(format!("unknown function {name}"), span));
@@ -2591,7 +2679,7 @@ impl Lowering<'_, '_> {
         };
         let mangled = self.instance(name, index, &concrete, &span)?;
         let signature = self.mono.signature(&mangled)?;
-        self.check_callee_effects(&mangled, &span)?;
+        self.check_callee_effects(name, &span)?;
         self.check_arguments(name, &signature, &lowered, span)?;
         Ok((signature.result, HirExprKind::Call(mangled, lowered)))
     }
@@ -3002,10 +3090,9 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
     let mut templates = HashMap::new();
     let mut effects: Vec<EffectInfo> = Vec::new();
     let mut effect_ids: HashMap<String, usize> = HashMap::new();
-    let mut effect_count = 0usize;
     for module in modules {
         for declaration in &module.effects {
-            if effect_ids.contains_key(declaration.name.as_str()) {
+            if declaration.name == "io" || effect_ids.contains_key(declaration.name.as_str()) {
                 return Err(Error::at(
                     format!("duplicate effect {}", declaration.name),
                     declaration.name_span.clone(),
@@ -3051,16 +3138,23 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
                 });
             }
             effect_ids.insert(declaration.name.clone(), effects.len());
-            effect_count += 1;
             effects.push(EffectInfo {
                 name: declaration.name.clone(),
                 ops,
             });
         }
     }
+    // Host I/O has no user-dispatchable operations.
+    let io = effects.len();
+    effect_ids.insert("io".into(), io);
+    effects.push(EffectInfo {
+        name: "io".into(),
+        ops: Vec::new(),
+    });
+    let effect_count = effects.len();
     let mut declared: HashMap<String, BTreeSet<usize>> = HashMap::new();
     for (index, function) in decls.iter().enumerate() {
-        if BUILTINS.contains(&function.name.as_str()) {
+        if builtin(&function.name) || function.name.starts_with("sangc_v2_rt_") {
             return Err(Error::at(
                 format!("function {} collides with a builtin", function.name),
                 function.name_span.clone(),
@@ -3071,6 +3165,24 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
                 format!("duplicate function {}", function.name),
                 function.name_span.clone(),
             ));
+        }
+        if function.body.is_some() {
+            let mut declared_effects = BTreeSet::new();
+            for (name, span) in &function.effects {
+                let Some(&effect) = effect_ids.get(name.as_str()) else {
+                    return Err(Error::at(format!("unknown effect {name}"), span.clone()));
+                };
+                if !declared_effects.insert(effect) {
+                    return Err(Error::at(format!("duplicate effect {name}"), span.clone()));
+                }
+            }
+            if function.name == "main" && declared_effects.iter().any(|&id| id != io) {
+                return Err(Error::at(
+                    "main cannot declare effects other than !io: handle them here instead",
+                    function.name_span.clone(),
+                ));
+            }
+            declared.insert(function.name.clone(), declared_effects);
         }
         if !function.generics.is_empty() {
             if function.name == "main" {
@@ -3151,22 +3263,6 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
         for param in &function.params {
             params.push(structs.resolve(&param.ty, &HashMap::new(), param.ty_span.clone())?);
         }
-        let mut declared_effects = BTreeSet::new();
-        for (name, span) in &function.effects {
-            let Some(&effect) = effect_ids.get(name.as_str()) else {
-                return Err(Error::at(format!("unknown effect {name}"), span.clone()));
-            };
-            if !declared_effects.insert(effect) {
-                return Err(Error::at(format!("duplicate effect {name}"), span.clone()));
-            }
-        }
-        if function.name == "main" && !declared_effects.is_empty() {
-            return Err(Error::at(
-                "main cannot declare effects: handle them here instead",
-                function.name_span.clone(),
-            ));
-        }
-        declared.insert(function.name.clone(), declared_effects);
         signatures.insert(function.name.clone(), Signature { params, result });
     }
     let abortable = abortable_declarations(&decls);

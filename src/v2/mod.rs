@@ -9,7 +9,7 @@
 //!
 //! Extern integers use signed i64 or i32. Sang narrows i32 arguments and sign
 //! extends i32 results. A `cstr` parameter borrows a read-only, NUL-terminated
-//! UTF-8 string for the call. Quoted strings are single-line, with no escape
+//! byte string for the call. Quoted UTF-8 literals are single-line, with no escape
 //! processing. C functions must not modify or retain the pointer.
 
 pub mod aot_native;
