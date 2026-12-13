@@ -12,11 +12,16 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use std::collections::HashMap;
 
 const RUNTIME_ERROR_SYMBOL: &str = "$sangc_runtime_error";
+const RUNTIME_ERROR_CALL_DEPTH: i64 = 3;
+const CALL_STACK_BUDGET_BYTES: i64 = 2 * 1024 * 1024;
+const FRAME_BASE_BYTES: i64 = 256;
+const FRAME_BYTES_PER_SLOT: i64 = 8;
 
 extern "C" fn sangc_runtime_error(code: i64) {
     match code {
         1 => eprintln!("sang runtime error: division by zero"),
         2 => eprintln!("sang runtime error: integer division overflow"),
+        RUNTIME_ERROR_CALL_DEPTH => eprintln!("sang runtime error: maximum call depth exceeded"),
         _ => eprintln!("sang runtime error: unknown runtime error {code}"),
     }
     std::process::exit(1);
@@ -34,8 +39,32 @@ fn signature(module: &JITModule, function: &MirFunction) -> ir::Signature {
     for _ in &function.params {
         sig.params.push(AbiParam::new(types::I64));
     }
+    sig.params.push(AbiParam::new(types::I64));
     sig.returns.push(AbiParam::new(types::I64));
     sig
+}
+
+fn frame_cost(function: &MirFunction) -> i64 {
+    let max_outgoing_args = function
+        .blocks
+        .iter()
+        .flat_map(|block| block.instructions.iter())
+        .map(|inst| match inst {
+            MirInst::Call { args, .. } => args.len() + 1,
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0);
+    let slots = function
+        .values
+        .len()
+        .saturating_add(max_outgoing_args)
+        .saturating_add(1);
+    FRAME_BASE_BYTES.saturating_add(
+        i64::try_from(slots)
+            .unwrap_or(i64::MAX / FRAME_BYTES_PER_SLOT)
+            .saturating_mul(FRAME_BYTES_PER_SLOT),
+    )
 }
 
 fn compile_function(
@@ -51,10 +80,18 @@ fn compile_function(
     let mut func_ctx = FunctionBuilderContext::new();
     {
         let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+        let prologue = builder.create_block();
+        let depth_error = builder.create_block();
         let mut blocks = Vec::new();
         for _ in &function.blocks {
             blocks.push(builder.create_block());
         }
+        builder.set_cold_block(depth_error);
+        let mut prologue_args = Vec::new();
+        for ty in &function.params {
+            prologue_args.push(builder.append_block_param(prologue, cl_type(*ty)));
+        }
+        let prologue_fuel = builder.append_block_param(prologue, types::I64);
         let mut values: HashMap<ValueId, ir::Value> = HashMap::new();
         for (block_index, mir_block) in function.blocks.iter().enumerate() {
             for param in &mir_block.params {
@@ -67,6 +104,39 @@ fn compile_function(
                 values.insert(*param, value);
             }
         }
+        let fuel = builder.append_block_param(
+            blocks
+                .first()
+                .copied()
+                .ok_or_else(|| Error::new("internal function without entry block"))?,
+            types::I64,
+        );
+
+        builder.switch_to_block(prologue);
+        let cost = builder.ins().iconst(types::I64, frame_cost(function));
+        let insufficient = builder
+            .ins()
+            .icmp(IntCC::SignedLessThan, prologue_fuel, cost);
+        let remaining_fuel = builder.ins().isub(prologue_fuel, cost);
+        let mut entry_args: Vec<ir::BlockArg> = prologue_args
+            .iter()
+            .copied()
+            .map(ir::BlockArg::from)
+            .collect();
+        entry_args.push(remaining_fuel.into());
+        builder
+            .ins()
+            .brif(insufficient, depth_error, &[], blocks[0], &entry_args);
+
+        builder.switch_to_block(depth_error);
+        let runtime_id = ids
+            .get(RUNTIME_ERROR_SYMBOL)
+            .copied()
+            .ok_or_else(|| Error::new("internal missing runtime error import"))?;
+        let runtime = module.declare_func_in_func(runtime_id, builder.func);
+        let code = builder.ins().iconst(types::I64, RUNTIME_ERROR_CALL_DEPTH);
+        builder.ins().call(runtime, &[code]);
+        builder.ins().trap(ir::TrapCode::unwrap_user(1));
 
         for (block_index, mir_block) in function.blocks.iter().enumerate() {
             builder.switch_to_block(blocks[block_index]);
@@ -134,6 +204,7 @@ fn compile_function(
                                     .ok_or_else(|| Error::new("internal unresolved MIR value"))?,
                             );
                         }
+                        call_args.push(fuel);
                         let call = builder.ins().call(local_callee, &call_args);
                         let results = builder.inst_results(call);
                         let Some((_, result)) = results.iter().enumerate().next() else {
@@ -293,9 +364,10 @@ pub fn compile_check(program: &MirProgram) -> Result<()> {
 pub fn execute(program: &MirProgram) -> Result<i64> {
     let (module, main) = compile(program)?;
     let ptr = module.get_finalized_function(main);
-    // SAFETY: `main` was compiled in this module with no parameters and one
-    // i64 return using the target's default C-compatible calling convention.
-    // The module outlives the call, so the executable code pointer is valid.
-    let main_fn = unsafe { std::mem::transmute::<*const u8, extern "C" fn() -> i64>(ptr) };
-    Ok(main_fn())
+    // SAFETY: `main` was compiled in this module with one hidden i64 fuel
+    // parameter and one i64 return using the target's default C-compatible
+    // calling convention. The module outlives the call, so the executable
+    // code pointer is valid.
+    let main_fn = unsafe { std::mem::transmute::<*const u8, extern "C" fn(i64) -> i64>(ptr) };
+    Ok(main_fn(CALL_STACK_BUDGET_BYTES))
 }
