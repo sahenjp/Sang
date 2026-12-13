@@ -216,10 +216,18 @@ report as well as by their SHA-256: two sangc builds that print the same
 `sangc 1.0.0` are still told apart by the hash.
 
 
-## One host's numbers, for scale
+## One host's historical numbers
 
-20 trials, no CPU pinning, x86-64 Linux, `g++ 16.2.1`, `rustc 1.100.1`. Wall
-median in milliseconds, then `Sang AOT` divided by that column:
+The table below is the first run of this suite, at commit `819018d`. It predates
+every optimization that landed after the suite was added: the inline checked
+buffer access and constant-divisor strength reduction (`a1c4522`), the direct
+effect handling and handler-frame elision (`7db39e4`, `0ebcd34`), and the affine
+loop reductions (`834cfcd`, `5d44395`). It is kept as a record of that commit and
+of what the suite looked like then; it is not a measurement of the current
+compiler and must not be quoted as one.
+
+20 trials, no CPU pinning, `819018d`, x86-64 Linux, `g++ 16.2.1`, `rustc 1.100.1`.
+Wall median in milliseconds, then `Sang AOT` divided by that column:
 
 | Case | Sang AOT | C++ `-O3` | Rust `-O` | Sang / C++ | Sang / Rust |
 | --- | --- | --- | --- | --- | --- |
@@ -227,31 +235,71 @@ median in milliseconds, then `Sang AOT` divided by that column:
 | `dot_product` (n = 2000000) | 44.73 | 28.51 | 27.72 | 1.57x | 1.61x |
 | `effects` (n = 1000000) | 38.80 | 4.95 | 5.65 | 7.83x | 6.86x |
 
-These are one machine's numbers, not a claim about the compiler in general. The
-point of the suite is that they can be regenerated and compared, and that the
-ratios are reproduced against an oracle-checked workload rather than a fixed one.
+These are one machine's numbers, not a claim about the compiler in general, and
+at `819018d` they describe a backend that dispatched every `perform` through the
+handler chain, called a runtime helper for every buffer access and left every
+counted loop in place. For numbers from the current compiler, build it and rerun
+this suite yourself; `--rust-native` puts the host-ISA Rust column next to the
+default `rustc -O` one so a single run reports both:
+
+```sh
+cargo build --release --locked
+python3 bench/v2/dynamic/run.py --rust-native --json /tmp/sang-dynamic.json
+```
+
+The table on stderr then carries `Sang AOT`, `C++ -O3 -march=native`,
+`Rust rustc -O` and `Rust rustc -O -C target-cpu=native`, with one ratio per
+column. The top-level [README](../../../README.md#what-changed-since-5cd09d8)
+records one such run of this suite (`--trials 7`) on the same host: `call_loop`
+1.25 ms against 1.46 ms for C++ and 1.40 ms for Rust, `dot_product` 31.42 ms
+against 24.57 and 23.95, and `effects` 6.21 ms against 5.12 and 5.60. Treat that
+as a record of one machine too: compare the ratios inside your own run, on your
+own host, at `--trials 20` with `--cpu` when the host is busy.
 
 ## Caveats
 
-- **Auto-vectorization is not equal work.** LLVM at `-O3`/`-O` can vectorize the
-  accumulation loops; Cranelift does not vectorize scalar loops. On the host
-  above, rebuilding the C++ cases with `-fno-tree-vectorize` moved `call_loop`
-  from 2.11 ms to 2.65 ms against `Sang AOT`'s 3.52 ms, so SIMD explains roughly
-  a third of that gap and scalar code quality the rest. `dot_product` was
-  unchanged by the same flag (28.5 ms to 27.8 ms), because its buffer contents
-  are computed with `%` from the loop index; there the gap is scalar code
-  quality plus bounds checks.
-- **Bounds checks are not equal work.** The Sang `dot_product` keeps the runtime
-  length, index and bounds checks that are part of the language's semantics.
-  `std::vector` and `Vec` index without them in the C++ and Rust cases. That
-  difference is deliberate: it measures the language as specified.
-- **Handler dispatch is the dominant cost in `effects`.** Sang pushes one handler
-  frame per `handle` and the `perform` path walks the frame chain, calls the
-  dispatch function and resumes; the hand-written equivalents keep the state in
-  a `mut`/`&mut` scalar and call it directly. The 7-8x gap there is the effect
-  machinery at roughly 34 ns per iteration over two performs, not arithmetic.
-  The generated code is not the same instruction sequence, so read this column as
-  "what the documented cost model costs on this host".
+- **Auto-vectorization is not equal work.** LLVM at `-O3`/`-O` can vectorize an
+  accumulation loop; Cranelift does not vectorize scalar loops. The `819018d`
+  notes for this section recorded one rebuild of the C++ cases with
+  `-fno-tree-vectorize` that moved `call_loop` from 2.11 ms to 2.65 ms against
+  `Sang AOT`'s 3.52 ms, and recorded `dot_product` as unchanged by the flag
+  (28.5 ms to 27.8 ms). Those are two single processes on one host, not a paired
+  experiment with repeats, and the spread the suite expects at low trial counts
+  is the same order as the difference between 2.11 and 2.65 ms, so they support
+  no split of the gap into "a third SIMD, the rest scalar code quality" and none
+  is claimed here. Rerun the flag comparison with `--trials 20` and `--cpu` if
+  such a split is needed. Note also that the affine reduction replaces a counted
+  accumulation loop with its closed form when it matches, in which case there is
+  no loop left to vectorize on either side; the suite does not report which
+  rewrites fired for a case.
+- **Bounds checks are not equal work, but they are not absent on one side.**
+  Sang's `a[i]` keeps the language's mandatory index check. The C++ case reads
+  `std::vector::operator[]`, which does not check by definition. The Rust case
+  writes `a[i]` and `b[i]`, and `Index` on a slice does check and panics on an
+  out-of-bounds index, so this column is not "Rust indexing unchecked". LLVM may
+  remove that check when it can prove `i < a.len()` from the loop bound, and this
+  run does not inspect the emitted code either way; what the source states is a
+  checked access, so the Rust column is unchecked only if the optimizer proved it
+  safe. What is specific to Sang is that the check is mandatory in the semantics
+  and the current optimizer has no pass that removes it, not that the other two
+  languages check nothing at all. The per-element call to a runtime helper that
+  the `819018d` numbers include is gone: since `a1c4522` the condition is applied
+  inline and only the failure path calls the helper.
+- **Handler dispatch dominated `effects` at `819018d`.** That build kept one
+  handler frame per `handle` and walked the frame chain on every `perform`, so the
+  `effects` row there prices dispatch on each of its two performs, while the
+  hand-written equivalents keep the state in a `mut`/`&mut` scalar and call a
+  function. Dividing the row by the trip count gives about 39 ns per iteration at
+  that commit; the run does not attribute that figure to dispatch, arithmetic or
+  anything else, and it should not be used to price the current path. In the
+  current compiler a `perform` whose innermost handler is statically visible calls
+  the arm directly, and a frame that nothing can dispatch dynamically is elided.
+  The `handle` in `effects.sg` sits in the same function as the `perform`s it
+  serves, so this case reaches that path; the full protocol with the frame is
+  still used when a `perform` can only reach its handler at run time (typically
+  the handler is in a caller), when an arm aborts or escapes, or when the shape is
+  not recognised, and the suite does not try to report which happened. That is
+  why the row is marked historical above rather than described as a current cost.
 - **Process startup is included.** In a short case, part of the wall time is
   dynamic linking and runtime setup rather than the loop. Compare with the
   `startup_floor` case in the parent directory before reading small differences.
