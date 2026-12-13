@@ -1,4 +1,4 @@
-use super::syntax::{Block, Expr, ExprKind, Parsed, Stmt};
+use super::syntax::{Block, CstElement, CstNode, Expr, ExprKind, NodeKind, Parsed, Stmt};
 use super::token::{Token, TokenKind};
 
 fn newline(out: &mut String) {
@@ -24,6 +24,7 @@ fn is_word(kind: TokenKind) -> bool {
         TokenKind::Ident
             | TokenKind::Int
             | TokenKind::Fn
+            | TokenKind::Struct
             | TokenKind::Let
             | TokenKind::Mut
             | TokenKind::While
@@ -110,7 +111,14 @@ fn collect_block_semicolons(block: &Block, insert: &mut Vec<usize>) {
 
 fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
     match &expr.kind {
-        ExprKind::Unary(_, value) => collect_expr_semicolons(value, insert),
+        ExprKind::Struct(_, fields) => {
+            for field in fields {
+                collect_expr_semicolons(&field.value, insert);
+            }
+        }
+        ExprKind::Field(value, ..) | ExprKind::Unary(_, value) => {
+            collect_expr_semicolons(value, insert)
+        }
         ExprKind::Binary(_, left, right) => {
             collect_expr_semicolons(left, insert);
             collect_expr_semicolons(right, insert);
@@ -138,7 +146,19 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
 /// semicolons are normalized: `let`, `mut`, and assignment statements always
 /// end with one and block tail expressions never do.
 pub fn format(parsed: &Parsed) -> String {
+    fn field_starts(node: &CstNode, starts: &mut Vec<usize>) {
+        if node.kind == NodeKind::Field {
+            starts.push(node.span.start);
+        }
+        for child in &node.children {
+            if let CstElement::Node(child) = child {
+                field_starts(child, starts);
+            }
+        }
+    }
     let cst = &parsed.cst;
+    let mut fields = Vec::new();
+    field_starts(&cst.root, &mut fields);
     let mut inserted_semicolons = Vec::new();
     for function in &parsed.program.functions {
         collect_block_semicolons(&function.body, &mut inserted_semicolons);
@@ -152,6 +172,9 @@ pub fn format(parsed: &Parsed) -> String {
         if token.kind == TokenKind::Whitespace {
             newline_before |= token.text.contains('\n') || token.text.contains('\r');
             continue;
+        }
+        if fields.binary_search(&token.span.start).is_ok() {
+            newline(&mut out);
         }
         // Layout follows the normalized separators, including after a loop
         // whose optional semicolon will disappear.
@@ -186,18 +209,19 @@ pub fn format(parsed: &Parsed) -> String {
                 depth = depth.saturating_sub(1);
                 indent(&mut out, depth);
                 out.push('}');
-                if depth == 0 && next_significant == Some(TokenKind::Fn) {
+                if depth == 0 && matches!(next_significant, Some(TokenKind::Fn | TokenKind::Struct))
+                {
                     out.push_str("\n\n");
                 } else if next_significant == Some(TokenKind::Else) {
                     out.push(' ');
                 }
             }
             TokenKind::Semicolon => continue,
-            TokenKind::Comma => {
+            TokenKind::Comma | TokenKind::Colon => {
                 while out.ends_with(' ') {
                     out.pop();
                 }
-                out.push(',');
+                out.push_str(&token.text);
                 out.push(' ');
             }
             TokenKind::LParen | TokenKind::RParen | TokenKind::RBracket => {
@@ -215,9 +239,9 @@ pub fn format(parsed: &Parsed) -> String {
                 }
                 out.push('[');
             }
-            TokenKind::DotDot => {
+            TokenKind::DotDot | TokenKind::Dot => {
                 indent(&mut out, depth);
-                out.push_str("..");
+                out.push_str(&token.text);
             }
             kind if is_operator(kind) => {
                 indent(&mut out, depth);
@@ -229,6 +253,7 @@ pub fn format(parsed: &Parsed) -> String {
                                 | TokenKind::LBrace
                                 | TokenKind::LBracket
                                 | TokenKind::Comma
+                                | TokenKind::Colon
                                 | TokenKind::Semicolon
                                 | TokenKind::Eq
                                 | TokenKind::Plus
@@ -260,6 +285,7 @@ pub fn format(parsed: &Parsed) -> String {
                         TokenKind::Ident
                             | TokenKind::Int
                             | TokenKind::Fn
+                            | TokenKind::Struct
                             | TokenKind::Let
                             | TokenKind::Mut
                             | TokenKind::While
@@ -306,6 +332,7 @@ pub fn format(parsed: &Parsed) -> String {
                     next_significant,
                     Some(TokenKind::Else)
                         | Some(TokenKind::Comma)
+                        | Some(TokenKind::Dot)
                         | Some(TokenKind::RParen)
                         | Some(TokenKind::RBracket)
                         | Some(TokenKind::Plus)

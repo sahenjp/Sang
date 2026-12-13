@@ -4,7 +4,15 @@ use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
+    pub structs: Vec<StructDef>,
     pub functions: Vec<Function>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructDef {
+    pub name: String,
+    pub name_span: Range<usize>,
+    pub fields: Vec<Param>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,15 +20,17 @@ pub struct Function {
     pub name: String,
     pub name_span: Range<usize>,
     pub params: Vec<Param>,
+    pub return_type: ParamType,
     pub return_span: Range<usize>,
     pub body: Block,
     pub span: Range<usize>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParamType {
     I64,
     SliceI64,
+    Named(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +86,7 @@ pub struct Let {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Assign {
+    pub fields: Vec<(String, Range<usize>)>,
     pub name: String,
     pub name_span: Range<usize>,
     pub value: Expr,
@@ -114,7 +125,16 @@ pub struct Expr {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldInit {
+    pub name: String,
+    pub span: Range<usize>,
+    pub value: Expr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExprKind {
+    Struct(String, Vec<FieldInit>),
+    Field(Box<Expr>, String, Range<usize>),
     Int(String),
     Var(String),
     Unary(UnaryOp, Box<Expr>),
@@ -158,6 +178,10 @@ impl BinOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
     Root,
+    StructDef,
+    StructExpr,
+    FieldExpr,
+    Field,
     Function,
     ParamList,
     Param,
@@ -244,6 +268,7 @@ pub fn parse(source: &str) -> Result<Parsed> {
     }
     let mut parser = Parser::new(&tokens);
     parser.start(NodeKind::Root);
+    let mut structs = Vec::new();
     let mut functions = Vec::new();
     loop {
         parser.eat_trivia();
@@ -252,11 +277,13 @@ pub fn parse(source: &str) -> Result<Parsed> {
         }
         if parser.at(TokenKind::Fn) {
             functions.push(parser.function()?);
+        } else if parser.at(TokenKind::Struct) {
+            structs.push(parser.struct_def()?);
         } else {
             let span = parser
                 .significant_span()
                 .unwrap_or(source.len()..source.len());
-            return Err(Error::at("expected fn declaration", span));
+            return Err(Error::at("expected fn or struct declaration", span));
         }
     }
     parser.complete();
@@ -286,7 +313,7 @@ pub fn parse(source: &str) -> Result<Parsed> {
         return Err(Error::new("internal lossless token mismatch"));
     }
     Ok(Parsed {
-        program: Program { functions },
+        program: Program { structs, functions },
         cst,
     })
 }
@@ -325,7 +352,11 @@ fn missing_semicolons_in_block(block: &Block) -> usize {
 
 fn missing_semicolons_in_expr(expr: &Expr) -> usize {
     match &expr.kind {
-        ExprKind::Unary(_, value) => missing_semicolons_in_expr(value),
+        ExprKind::Struct(_, fields) => fields
+            .iter()
+            .map(|field| missing_semicolons_in_expr(&field.value))
+            .sum(),
+        ExprKind::Field(value, ..) | ExprKind::Unary(_, value) => missing_semicolons_in_expr(value),
         ExprKind::Binary(_, left, right) => {
             missing_semicolons_in_expr(left).saturating_add(missing_semicolons_in_expr(right))
         }
@@ -516,6 +547,10 @@ impl<'a> Parser<'a> {
     }
 
     fn param_type(&mut self) -> Result<(ParamType, Range<usize>)> {
+        if self.at(TokenKind::Ident) {
+            let (name, span) = self.expect_ident()?;
+            return Ok((ParamType::Named(name), span));
+        }
         if self.at(TokenKind::I64Ty) {
             let token = self.expect(TokenKind::I64Ty, "parameter type")?.clone();
             return Ok((ParamType::I64, token.span));
@@ -529,7 +564,48 @@ impl<'a> Parser<'a> {
         let span = self
             .significant_span()
             .unwrap_or(self.last_significant_end..self.last_significant_end);
-        Err(Error::at("expected i64 or [i64] parameter type", span))
+        Err(Error::at("expected type", span))
+    }
+
+    fn field_separator(&mut self) -> Result<()> {
+        let newline = self.eat_trivia();
+        if self.eat(TokenKind::Comma) || newline || self.at(TokenKind::RBrace) {
+            return Ok(());
+        }
+        Err(Error::at(
+            "expected comma or newline between fields",
+            self.significant_span()
+                .unwrap_or(self.last_significant_end..self.last_significant_end),
+        ))
+    }
+
+    fn struct_def(&mut self) -> Result<StructDef> {
+        self.start(NodeKind::StructDef);
+        self.expect(TokenKind::Struct, "struct")?;
+        let (name, name_span) = self.expect_ident()?;
+        self.expect(TokenKind::LBrace, "{")?;
+        let mut fields = Vec::new();
+        while !self.at(TokenKind::RBrace) {
+            self.eat_trivia();
+            self.start(NodeKind::Field);
+            let (name, span) = self.expect_ident()?;
+            let (ty, ty_span) = self.param_type()?;
+            fields.push(Param {
+                name,
+                span,
+                ty,
+                ty_span,
+            });
+            self.complete();
+            self.field_separator()?;
+        }
+        self.expect(TokenKind::RBrace, "}")?;
+        self.complete();
+        Ok(StructDef {
+            name,
+            name_span,
+            fields,
+        })
     }
 
     fn function(&mut self) -> Result<Function> {
@@ -539,7 +615,6 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LParen, "(")?;
         self.start(NodeKind::ParamList);
         let mut params = Vec::new();
-        let mut last_type_span = None;
         if !self.at(TokenKind::RParen) {
             loop {
                 self.start(NodeKind::Param);
@@ -550,12 +625,11 @@ impl<'a> Parser<'a> {
                     names.push(self.expect_ident()?);
                 }
                 let (ty, type_span) = self.param_type()?;
-                last_type_span = Some(type_span.clone());
                 for (param_name, param_span) in names {
                     params.push(Param {
                         name: param_name,
                         span: param_span,
-                        ty,
+                        ty: ty.clone(),
                         ty_span: type_span.clone(),
                     });
                 }
@@ -571,16 +645,16 @@ impl<'a> Parser<'a> {
         }
         self.complete();
         self.expect(TokenKind::RParen, ")")?;
-        let return_token = self.expect(TokenKind::I64Ty, "i64 return type")?.clone();
+        let (return_type, return_span) = self.param_type()?;
         let body = self.block()?;
         let end = body.span.end;
         self.complete();
-        let _ = last_type_span;
         Ok(Function {
             name,
             name_span,
             params,
-            return_span: return_token.span,
+            return_type,
+            return_span,
             body,
             span: fn_token.span.start..end,
         })
@@ -651,7 +725,7 @@ impl<'a> Parser<'a> {
         };
         let (name, name_span) = self.expect_ident()?;
         self.expect(TokenKind::Eq, "=")?;
-        let value = self.expr(0)?;
+        let value = self.expr(0, false)?;
         let end = self.finish_statement(value.span.end, "binding")?;
         self.complete();
         Ok(Let {
@@ -663,14 +737,32 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn assignment_ahead(&self) -> bool {
+        if !self.at(TokenKind::Ident) {
+            return false;
+        }
+        let mut next = 1;
+        while self.significant_kind(next) == Some(TokenKind::Dot)
+            && self.significant_kind(next + 1) == Some(TokenKind::Ident)
+        {
+            next += 2;
+        }
+        self.significant_kind(next) == Some(TokenKind::Eq)
+    }
+
     fn assign_stmt(&mut self) -> Result<Assign> {
         self.start(NodeKind::AssignStmt);
         let (name, name_span) = self.expect_ident()?;
+        let mut fields = Vec::new();
+        while self.eat(TokenKind::Dot) {
+            fields.push(self.expect_ident()?);
+        }
         self.expect(TokenKind::Eq, "=")?;
-        let value = self.expr(0)?;
+        let value = self.expr(0, false)?;
         let end = self.finish_statement(value.span.end, "assignment")?;
         self.complete();
         Ok(Assign {
+            fields,
             name,
             name_span: name_span.clone(),
             value,
@@ -682,10 +774,10 @@ impl<'a> Parser<'a> {
         self.start(NodeKind::IndexAssignStmt);
         let (name, name_span) = self.expect_ident()?;
         self.expect(TokenKind::LBracket, "[")?;
-        let index = self.expr(0)?;
+        let index = self.expr(0, false)?;
         self.expect(TokenKind::RBracket, "]")?;
         self.expect(TokenKind::Eq, "=")?;
-        let value = self.expr(0)?;
+        let value = self.expr(0, false)?;
         let end = self.finish_statement(value.span.end, "indexed assignment")?;
         self.complete();
         Ok(IndexAssign {
@@ -702,9 +794,9 @@ impl<'a> Parser<'a> {
         let token = self.expect(TokenKind::For, "for")?.clone();
         let (name, name_span) = self.expect_ident()?;
         self.expect(TokenKind::In, "in")?;
-        let start = self.expr(0)?;
+        let start = self.expr(0, false)?;
         self.expect(TokenKind::DotDot, "..")?;
-        let end = self.expr(0)?;
+        let end = self.expr(0, true)?;
         let body = self.block()?;
         let mut span_end = body.span.end;
         self.eat_trivia();
@@ -748,7 +840,7 @@ impl<'a> Parser<'a> {
             if self.at(TokenKind::While) {
                 self.start(NodeKind::WhileStmt);
                 let start = self.expect(TokenKind::While, "while")?.span.start;
-                let condition = self.expr(0)?;
+                let condition = self.expr(0, true)?;
                 self.depth += 1;
                 let body = self.block()?;
                 self.depth -= 1;
@@ -766,7 +858,7 @@ impl<'a> Parser<'a> {
                 statements.push(Stmt::For(self.for_stmt()?));
                 continue;
             }
-            if self.at(TokenKind::Ident) && self.significant_kind(1) == Some(TokenKind::Eq) {
+            if self.assignment_ahead() {
                 statements.push(Stmt::Assign(self.assign_stmt()?));
                 continue;
             }
@@ -775,7 +867,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let checkpoint = self.checkpoint();
-            let expression = self.expr(0)?;
+            let expression = self.expr(0, false)?;
             let newline_before_semicolon = self.eat_trivia();
             let had_semicolon = self.eat(TokenKind::Semicolon);
             let newline_after_semicolon = self.eat_trivia();
@@ -803,14 +895,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expr(&mut self, min_precedence: u8) -> Result<Expr> {
+    fn expr(&mut self, min_precedence: u8, before_block: bool) -> Result<Expr> {
         if self.depth > 256 {
             return Err(Error::new("expression nesting exceeds 256 levels"));
         }
         self.depth += 1;
         let result = (|| {
             let checkpoint = self.checkpoint();
-            let mut left = self.unary()?;
+            let mut left = self.unary(before_block)?;
             while let Some((op, precedence)) = self.peek_binary() {
                 if precedence < min_precedence {
                     break;
@@ -818,7 +910,7 @@ impl<'a> Parser<'a> {
                 self.start_at(checkpoint, NodeKind::BinaryExpr);
                 self.eat_trivia();
                 self.bump();
-                let right = self.expr(precedence + 1)?;
+                let right = self.expr(precedence + 1, before_block)?;
                 let span = left.span.start..right.span.end;
                 left = Expr {
                     kind: ExprKind::Binary(op, Box::new(left), Box::new(right)),
@@ -850,7 +942,7 @@ impl<'a> Parser<'a> {
         Some((op, op.precedence()))
     }
 
-    fn unary(&mut self) -> Result<Expr> {
+    fn unary(&mut self, before_block: bool) -> Result<Expr> {
         self.eat_trivia();
         if self.at(TokenKind::Minus) {
             if self.depth > 256 {
@@ -859,7 +951,7 @@ impl<'a> Parser<'a> {
             self.start(NodeKind::UnaryExpr);
             let token = self.expect(TokenKind::Minus, "-")?.clone();
             self.depth += 1;
-            let value = self.unary();
+            let value = self.unary(before_block);
             self.depth -= 1;
             let value = value?;
             let span = token.span.start..value.span.end;
@@ -869,19 +961,30 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
-        self.primary()
+        self.primary(before_block)
     }
 
-    fn primary(&mut self) -> Result<Expr> {
+    fn primary(&mut self, before_block: bool) -> Result<Expr> {
         let base_checkpoint = self.checkpoint();
-        let mut expr = self.atom()?;
+        let mut expr = self.atom(before_block)?;
         loop {
+            if self.eat(TokenKind::Dot) {
+                self.start_at(base_checkpoint, NodeKind::FieldExpr);
+                let (name, field_span) = self.expect_ident()?;
+                let span = expr.span.start..field_span.end;
+                expr = Expr {
+                    kind: ExprKind::Field(Box::new(expr), name, field_span),
+                    span,
+                };
+                self.complete();
+                continue;
+            }
             if !self.at(TokenKind::LBracket) {
                 break;
             }
             self.start_at(base_checkpoint, NodeKind::IndexExpr);
             self.expect(TokenKind::LBracket, "[")?;
-            let index = self.expr(0)?;
+            let index = self.expr(0, false)?;
             let close = self.expect(TokenKind::RBracket, "]")?.clone();
             let span = expr.span.start..close.span.end;
             expr = Expr {
@@ -893,7 +996,30 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    fn atom(&mut self) -> Result<Expr> {
+    fn struct_literal(&mut self) -> Result<Expr> {
+        self.start(NodeKind::StructExpr);
+        let (name, name_span) = self.expect_ident()?;
+        self.expect(TokenKind::LBrace, "{")?;
+        let mut fields = Vec::new();
+        while !self.at(TokenKind::RBrace) {
+            self.eat_trivia();
+            self.start(NodeKind::Field);
+            let (name, span) = self.expect_ident()?;
+            self.expect(TokenKind::Colon, ":")?;
+            let value = self.expr(0, false)?;
+            fields.push(FieldInit { name, span, value });
+            self.complete();
+            self.field_separator()?;
+        }
+        let close = self.expect(TokenKind::RBrace, "}")?;
+        self.complete();
+        Ok(Expr {
+            kind: ExprKind::Struct(name, fields),
+            span: name_span.start..close.span.end,
+        })
+    }
+
+    fn atom(&mut self, before_block: bool) -> Result<Expr> {
         self.eat_trivia();
         match self.significant_kind(0) {
             Some(TokenKind::Int) => {
@@ -906,6 +1032,13 @@ impl<'a> Parser<'a> {
                 })
             }
             Some(TokenKind::Ident) => {
+                // A bare identifier may also end a loop bound or condition.
+                if self.significant_kind(1) == Some(TokenKind::LBrace)
+                    && (self.significant_kind(3) == Some(TokenKind::Colon)
+                        || (!before_block && self.significant_kind(2) == Some(TokenKind::RBrace)))
+                {
+                    return self.struct_literal();
+                }
                 if self.significant_kind(1) == Some(TokenKind::LParen) {
                     self.start(NodeKind::CallExpr);
                     let name = self.expect_ident()?;
@@ -913,7 +1046,7 @@ impl<'a> Parser<'a> {
                     let mut args = Vec::new();
                     if !self.at(TokenKind::RParen) {
                         loop {
-                            args.push(self.expr(0)?);
+                            args.push(self.expr(0, false)?);
                             if self.eat(TokenKind::Comma) {
                                 if self.at(TokenKind::RParen) {
                                     let span = self.significant_span().unwrap_or(
@@ -948,7 +1081,7 @@ impl<'a> Parser<'a> {
             Some(TokenKind::LParen) => {
                 self.start(NodeKind::ParenExpr);
                 let open = self.expect(TokenKind::LParen, "(")?.clone();
-                let inner = self.expr(0)?;
+                let inner = self.expr(0, false)?;
                 let close = self.expect(TokenKind::RParen, ")")?.clone();
                 self.complete();
                 Ok(Expr {
@@ -972,7 +1105,7 @@ impl<'a> Parser<'a> {
     fn if_expr(&mut self) -> Result<Expr> {
         self.start(NodeKind::IfExpr);
         let token = self.expect(TokenKind::If, "if")?.clone();
-        let condition = self.expr(0)?;
+        let condition = self.expr(0, true)?;
         let then_block = self.block()?;
         self.expect(TokenKind::Else, "else")?;
         let else_block = self.block()?;
@@ -1007,7 +1140,7 @@ pub fn parse_expression(source: &str) -> Result<Expr> {
     }
     let mut parser = Parser::new(&tokens);
     parser.start(NodeKind::Root);
-    let expr = parser.expr(0)?;
+    let expr = parser.expr(0, false)?;
     parser.eat_trivia();
     if !parser.is_eof() {
         let span = parser

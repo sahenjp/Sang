@@ -1,4 +1,4 @@
-use super::hir::{HirBlock, HirExpr, HirExprKind, HirFunction, HirProgram, HirStmt, Type};
+use super::hir::{HirBlock, HirExpr, HirExprKind, HirFunction, HirProgram, HirStmt, Structs, Type};
 use super::syntax::{BinOp, UnaryOp};
 use std::fmt::Write;
 
@@ -157,11 +157,12 @@ static int64_t sang_arg(int64_t index) {
 
 "#;
 
-fn c_type(ty: Type) -> &'static str {
+fn c_type(ty: Type) -> String {
     match ty {
-        Type::I64 | Type::Bool | Type::Unit => "int64_t",
-        Type::Buffer => "sang_buffer *",
-        Type::Slice => "const sang_buffer *",
+        Type::I64 | Type::Bool | Type::Unit => "int64_t".into(),
+        Type::Buffer => "sang_buffer *".into(),
+        Type::Slice => "const sang_buffer *".into(),
+        Type::Struct(id) => format!("sang_struct_{id}"),
     }
 }
 
@@ -200,6 +201,19 @@ impl Emitter {
 
     fn emit_expr(&mut self, expr: &HirExpr, out: &mut String, depth: usize) -> String {
         match &expr.kind {
+            HirExprKind::Struct(fields) => {
+                let dst = self.fresh("sang_t");
+                line(out, depth, format!("{} {dst} = {{0}};", c_type(expr.ty)));
+                for (offset, field) in fields {
+                    let value = self.emit_expr(field, out, depth);
+                    line(out, depth, format!("{dst}.f_{offset} = {value};"));
+                }
+                dst
+            }
+            HirExprKind::Field(base, offset) => {
+                let base = self.emit_expr(base, out, depth);
+                format!("{base}.f_{offset}")
+            }
             HirExprKind::Int(value) => literal(*value),
             HirExprKind::Var(name) => {
                 let dst = self.fresh("sang_t");
@@ -245,7 +259,11 @@ impl Emitter {
                 line(
                     out,
                     depth,
-                    format!("int64_t {dst} = sang_fn_{function}({});", values.join(", ")),
+                    format!(
+                        "{} {dst} = sang_fn_{function}({});",
+                        c_type(expr.ty),
+                        values.join(", ")
+                    ),
                 );
                 dst
             }
@@ -259,7 +277,7 @@ impl Emitter {
                     return literal(0);
                 }
                 let dst = self.fresh("sang_t");
-                line(out, depth, format!("int64_t {dst};"));
+                line(out, depth, format!("{} {dst};", c_type(expr.ty)));
                 line(out, depth, format!("if ({condition})"));
                 self.emit_block(then_block, out, depth, Some(&dst));
                 line(out, depth, "else");
@@ -365,7 +383,11 @@ impl Emitter {
             }
             HirStmt::Assign(assign) => {
                 let value = self.emit_expr(&assign.value, out, depth);
-                line(out, depth, format!("v_{} = {value};", assign.name));
+                let mut target = format!("v_{}", assign.name);
+                for offset in &assign.offsets {
+                    write!(target, ".f_{offset}").unwrap();
+                }
+                line(out, depth, format!("{target} = {value};"));
             }
             HirStmt::IndexAssign(assign) => {
                 let buffer = self.fresh("sang_t");
@@ -413,45 +435,71 @@ impl Emitter {
     }
 }
 
-fn expr_cost(expr: &HirExpr) -> usize {
-    1 + match &expr.kind {
-        HirExprKind::ReadByte | HirExprKind::Int(_) | HirExprKind::Var(_) => 0,
-        HirExprKind::Unary(_, value)
-        | HirExprKind::Len(value)
-        | HirExprKind::Arg(value)
-        | HirExprKind::WriteByte(value) => expr_cost(value),
-        HirExprKind::Binary(_, left, right)
-        | HirExprKind::Index(left, right)
-        | HirExprKind::Buffer(left, right) => expr_cost(left) + expr_cost(right),
-        HirExprKind::Call(_, args) => args.iter().map(expr_cost).sum(),
-        HirExprKind::If(condition, then_block, else_block) => {
-            expr_cost(condition) + block_cost(then_block) + block_cost(else_block)
+fn expr_cost(structs: &Structs, expr: &HirExpr) -> usize {
+    structs.words(expr.ty)
+        + match &expr.kind {
+            HirExprKind::Struct(fields) => fields.iter().map(|(_, e)| expr_cost(structs, e)).sum(),
+            HirExprKind::Field(base, _) => expr_cost(structs, base),
+            HirExprKind::ReadByte | HirExprKind::Int(_) | HirExprKind::Var(_) => 0,
+            HirExprKind::Unary(_, value)
+            | HirExprKind::Len(value)
+            | HirExprKind::Arg(value)
+            | HirExprKind::WriteByte(value) => expr_cost(structs, value),
+            HirExprKind::Binary(_, left, right)
+            | HirExprKind::Index(left, right)
+            | HirExprKind::Buffer(left, right) => {
+                expr_cost(structs, left) + expr_cost(structs, right)
+            }
+            HirExprKind::Call(_, args) => args
+                .iter()
+                .map(|arg| expr_cost(structs, arg) + structs.words(arg.ty) - 1)
+                .sum(),
+            HirExprKind::If(condition, then_block, else_block) => {
+                expr_cost(structs, condition)
+                    + block_cost(structs, then_block)
+                    + block_cost(structs, else_block)
+            }
         }
-    }
 }
 
-fn block_cost(block: &HirBlock) -> usize {
+fn block_cost(structs: &Structs, block: &HirBlock) -> usize {
     block
         .statements
         .iter()
         .map(|statement| match statement {
-            HirStmt::Let(binding) => expr_cost(&binding.value),
-            HirStmt::Assign(assign) => expr_cost(&assign.value),
-            HirStmt::IndexAssign(assign) => expr_cost(&assign.index) + expr_cost(&assign.value),
-            HirStmt::For(loop_stmt) => {
-                expr_cost(&loop_stmt.start)
-                    + expr_cost(&loop_stmt.end)
-                    + block_cost(&loop_stmt.body)
+            HirStmt::Let(binding) => {
+                expr_cost(structs, &binding.value) + structs.words(binding.value.ty) - 1
             }
-            HirStmt::While(condition, body) => expr_cost(condition) + block_cost(body),
-            HirStmt::Eval(value) => expr_cost(value),
+            HirStmt::Assign(assign) => expr_cost(structs, &assign.value),
+            HirStmt::IndexAssign(assign) => {
+                expr_cost(structs, &assign.index) + expr_cost(structs, &assign.value)
+            }
+            HirStmt::For(loop_stmt) => {
+                expr_cost(structs, &loop_stmt.start)
+                    + expr_cost(structs, &loop_stmt.end)
+                    + block_cost(structs, &loop_stmt.body)
+            }
+            HirStmt::While(condition, body) => {
+                expr_cost(structs, condition) + block_cost(structs, body)
+            }
+            HirStmt::Eval(value) => expr_cost(structs, value),
         })
         .sum::<usize>()
-        + block.tail.as_ref().map(expr_cost).unwrap_or(0)
+        + block
+            .tail
+            .as_ref()
+            .map(|expr| expr_cost(structs, expr))
+            .unwrap_or(0)
 }
 
 fn max_call_args(expr: &HirExpr) -> usize {
     let nested = match &expr.kind {
+        HirExprKind::Struct(fields) => fields
+            .iter()
+            .map(|(_, e)| max_call_args(e))
+            .max()
+            .unwrap_or(0),
+        HirExprKind::Field(base, _) => max_call_args(base),
         HirExprKind::ReadByte | HirExprKind::Int(_) | HirExprKind::Var(_) => 0,
         HirExprKind::Unary(_, value)
         | HirExprKind::Len(value)
@@ -496,10 +544,10 @@ fn block_max_call_args(block: &HirBlock) -> usize {
         .max(block.tail.as_ref().map(max_call_args).unwrap_or(0))
 }
 
-fn frame_cost(function: &HirFunction) -> i64 {
-    let slots = block_cost(&function.body)
+fn frame_cost(function: &HirFunction, structs: &Structs) -> i64 {
+    let slots = block_cost(structs, &function.body)
         .saturating_add(block_max_call_args(&function.body))
-        .saturating_add(1);
+        .saturating_add(structs.words(function.return_type));
     256i64.saturating_add(
         i64::try_from(slots)
             .unwrap_or(i64::MAX / 8)
@@ -515,7 +563,8 @@ fn prototype(function: &HirFunction) -> String {
         .collect::<Vec<_>>();
     params.push("int64_t sang_fuel".to_owned());
     format!(
-        "static inline int64_t sang_fn_{}({})",
+        "static inline {} sang_fn_{}({})",
+        c_type(function.return_type),
         function.name,
         params.join(", ")
     )
@@ -526,20 +575,30 @@ fn prototype(function: &HirFunction) -> String {
 /// shell interaction.
 pub fn generate_c(program: &HirProgram) -> String {
     let mut out = RUNTIME.to_owned();
+    for (id, layout) in program.structs.layouts.iter().enumerate() {
+        writeln!(out, "typedef struct {{").unwrap();
+        if layout.fields.is_empty() {
+            writeln!(out, "    int64_t empty;").unwrap();
+        }
+        for field in &layout.fields {
+            writeln!(out, "    {} f_{};", c_type(field.ty), field.offset).unwrap();
+        }
+        writeln!(out, "}} sang_struct_{id};").unwrap();
+    }
     for function in &program.functions {
         writeln!(out, "{};", prototype(function)).unwrap();
     }
     out.push('\n');
     for function in &program.functions {
         writeln!(out, "{} {{", prototype(function)).unwrap();
-        let cost = frame_cost(function);
+        let cost = frame_cost(function, &program.structs);
         writeln!(
             out,
             "    if (sang_fuel < INT64_C({cost})) sang_runtime_error(3);"
         )
         .unwrap();
         writeln!(out, "    sang_fuel = sang_sub(sang_fuel, INT64_C({cost}));").unwrap();
-        writeln!(out, "    int64_t sang_result;").unwrap();
+        writeln!(out, "    {} sang_result;", c_type(function.return_type)).unwrap();
         let mut emitter = Emitter { temp: 0 };
         emitter.emit_block(&function.body, &mut out, 0, Some("sang_result"));
         writeln!(out, "    return sang_result;").unwrap();

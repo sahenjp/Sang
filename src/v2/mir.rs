@@ -1,7 +1,7 @@
 use super::error::{Error, Result};
 use super::hir::{
     HirBlock, HirExpr, HirExprKind, HirFor, HirFunction, HirIndexAssign, HirLet, HirProgram,
-    HirStmt, Type,
+    HirStmt, Structs, Type,
 };
 use super::syntax::{BinOp, UnaryOp};
 use std::collections::HashMap;
@@ -14,6 +14,7 @@ pub type LocalId = usize;
 
 #[derive(Clone, Debug)]
 pub struct MirProgram {
+    pub structs: Structs,
     pub functions: Vec<MirFunction>,
 }
 
@@ -36,6 +37,20 @@ pub struct MirBlock {
 
 #[derive(Clone, Debug)]
 pub enum MirInst {
+    Struct {
+        dst: ValueId,
+        fields: Vec<(usize, ValueId)>,
+    },
+    FieldGet {
+        dst: ValueId,
+        base: ValueId,
+        offset: usize,
+    },
+    FieldSet {
+        local: LocalId,
+        offsets: Vec<usize>,
+        value: ValueId,
+    },
     Const {
         dst: ValueId,
         value: i64,
@@ -97,6 +112,30 @@ pub enum MirInst {
         dst: ValueId,
         index: ValueId,
     },
+}
+
+impl MirInst {
+    fn destination(&self) -> Option<ValueId> {
+        match self {
+            MirInst::Struct { dst, .. }
+            | MirInst::FieldGet { dst, .. }
+            | MirInst::Const { dst, .. }
+            | MirInst::Unary { dst, .. }
+            | MirInst::Binary { dst, .. }
+            | MirInst::Call { dst, .. }
+            | MirInst::LocalGet { dst, .. }
+            | MirInst::BufferAlloc { dst, .. }
+            | MirInst::BufferLen { dst, .. }
+            | MirInst::BufferLoad { dst, .. }
+            | MirInst::ReadByte { dst }
+            | MirInst::WriteByte { dst, .. }
+            | MirInst::Arg { dst, .. } => Some(*dst),
+            MirInst::FieldSet { .. }
+            | MirInst::LocalSet { .. }
+            | MirInst::BufferStore { .. }
+            | MirInst::BufferFree { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -353,7 +392,18 @@ impl Builder {
                         assign.name
                     )));
                 };
-                self.inst(end, MirInst::LocalSet { local, value });
+                if assign.offsets.is_empty() {
+                    self.inst(end, MirInst::LocalSet { local, value });
+                } else {
+                    self.inst(
+                        end,
+                        MirInst::FieldSet {
+                            local,
+                            offsets: assign.offsets.clone(),
+                            value,
+                        },
+                    );
+                }
                 Ok(end)
             }
             HirStmt::IndexAssign(assign) => self.lower_index_assign(assign, current, env),
@@ -531,6 +581,37 @@ impl Builder {
         env: &mut HashMap<String, VarLoc>,
     ) -> Result<(ValueId, BlockId)> {
         match &expr.kind {
+            HirExprKind::Struct(fields) => {
+                let mut end = current;
+                let mut values = Vec::new();
+                for (offset, field) in fields {
+                    let (value, next) = self.lower_expr(field, end, env)?;
+                    values.push((*offset, value));
+                    end = next;
+                }
+                let dst = self.value(expr.ty);
+                self.inst(
+                    end,
+                    MirInst::Struct {
+                        dst,
+                        fields: values,
+                    },
+                );
+                Ok((dst, end))
+            }
+            HirExprKind::Field(base, offset) => {
+                let (base, end) = self.lower_expr(base, current, env)?;
+                let dst = self.value(expr.ty);
+                self.inst(
+                    end,
+                    MirInst::FieldGet {
+                        dst,
+                        base,
+                        offset: *offset,
+                    },
+                );
+                Ok((dst, end))
+            }
             HirExprKind::Int(value) => Ok((self.const_int(current, *value), current)),
             HirExprKind::Var(name) => self.lower_var(name, current, env),
             HirExprKind::Unary(op, input) => {
@@ -564,7 +645,7 @@ impl Builder {
                     values.push(value);
                     end = next;
                 }
-                let dst = self.value(Type::I64);
+                let dst = self.value(expr.ty);
                 self.inst(
                     end,
                     MirInst::Call {
@@ -679,7 +760,10 @@ pub fn build(program: &HirProgram) -> Result<MirProgram> {
     for function in &program.functions {
         functions.push(build_function(function)?);
     }
-    let program = MirProgram { functions };
+    let program = MirProgram {
+        functions,
+        structs: program.structs.clone(),
+    };
     validate(&program)?;
     Ok(program)
 }
@@ -727,23 +811,7 @@ fn validate(program: &MirProgram) -> Result<()> {
                 *definitions.entry(*param).or_insert(0) += 1;
             }
             for inst in &block.instructions {
-                let dst = match inst {
-                    MirInst::Const { dst, .. }
-                    | MirInst::Unary { dst, .. }
-                    | MirInst::Binary { dst, .. }
-                    | MirInst::Call { dst, .. }
-                    | MirInst::LocalGet { dst, .. }
-                    | MirInst::BufferAlloc { dst, .. }
-                    | MirInst::BufferLen { dst, .. }
-                    | MirInst::BufferLoad { dst, .. }
-                    | MirInst::ReadByte { dst }
-                    | MirInst::WriteByte { dst, .. }
-                    | MirInst::Arg { dst, .. } => Some(*dst),
-                    MirInst::LocalSet { .. }
-                    | MirInst::BufferStore { .. }
-                    | MirInst::BufferFree { .. } => None,
-                };
-                if let Some(dst) = dst {
+                if let Some(dst) = inst.destination() {
                     *definitions.entry(dst).or_insert(0) += 1;
                 }
             }
@@ -772,23 +840,109 @@ fn validate(program: &MirProgram) -> Result<()> {
             }
             Ok(())
         };
+        let layout = |ty| {
+            let Type::Struct(id) = ty else {
+                return Err(Error::new("internal MIR expected struct"));
+            };
+            program
+                .structs
+                .layouts
+                .get(id)
+                .ok_or_else(|| Error::new("internal MIR unknown struct"))
+        };
+        let field_type = |ty, offset| {
+            layout(ty)?
+                .fields
+                .iter()
+                .find(|field| field.offset == offset)
+                .map(|field| field.ty)
+                .ok_or_else(|| Error::new("internal MIR invalid field offset"))
+        };
         for block in &function.blocks {
             for inst in &block.instructions {
                 match inst {
-                    MirInst::Const { .. } => {}
-                    MirInst::Unary { value, .. } => check_use(*value)?,
-                    MirInst::Binary { left, right, .. } => {
+                    MirInst::Struct { dst, fields } => {
+                        let ty = value_type(*dst)?;
+                        let mut seen = std::collections::HashSet::new();
+                        if fields.len() != layout(ty)?.fields.len() {
+                            return Err(Error::new("internal MIR field count mismatch"));
+                        }
+                        for &(offset, value) in fields {
+                            check_use(value)?;
+                            if !seen.insert(offset) || field_type(ty, offset)? != value_type(value)?
+                            {
+                                return Err(Error::new("internal MIR invalid struct initializer"));
+                            }
+                        }
+                    }
+                    MirInst::FieldGet { dst, base, offset } => {
+                        check_use(*base)?;
+                        if field_type(value_type(*base)?, *offset)? != value_type(*dst)? {
+                            return Err(Error::new("internal MIR field read type mismatch"));
+                        }
+                    }
+                    MirInst::FieldSet {
+                        local,
+                        offsets,
+                        value,
+                    } => {
+                        check_use(*value)?;
+                        let mut ty = *function
+                            .locals
+                            .get(*local)
+                            .ok_or_else(|| Error::new("internal MIR invalid struct local"))?;
+                        for &offset in offsets {
+                            ty = field_type(ty, offset)?;
+                        }
+                        if offsets.is_empty() || ty != value_type(*value)? {
+                            return Err(Error::new("internal MIR field write type mismatch"));
+                        }
+                    }
+                    MirInst::Const { dst, .. } => {
+                        if !matches!(value_type(*dst)?, Type::I64 | Type::Bool | Type::Unit) {
+                            return Err(Error::new("internal MIR invalid constant type"));
+                        }
+                    }
+                    MirInst::Unary { dst, value, .. } => {
+                        check_use(*value)?;
+                        if value_type(*value)? != Type::I64 || value_type(*dst)? != Type::I64 {
+                            return Err(Error::new("internal MIR unary type mismatch"));
+                        }
+                    }
+                    MirInst::Binary {
+                        dst,
+                        op,
+                        left,
+                        right,
+                    } => {
                         check_use(*left)?;
                         check_use(*right)?;
+                        let input = value_type(*left)?;
+                        let result = match op {
+                            BinOp::Eq | BinOp::Ne if input == Type::Bool => Type::Bool,
+                            _ if input != Type::I64 => {
+                                return Err(Error::new("internal MIR invalid binary operand"))
+                            }
+                            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                                Type::I64
+                            }
+                            _ => Type::Bool,
+                        };
+                        if input != value_type(*right)? || result != value_type(*dst)? {
+                            return Err(Error::new("internal MIR binary type mismatch"));
+                        }
                     }
                     MirInst::Call {
                         function: callee,
                         args,
-                        ..
+                        dst,
                     } => {
                         let signature = signatures
                             .get(callee.as_str())
                             .ok_or_else(|| Error::new("internal MIR call to missing function"))?;
+                        if value_type(*dst)? != signature.return_type {
+                            return Err(Error::new("internal MIR call return type mismatch"));
+                        }
                         if signature.params.len() != args.len() {
                             return Err(Error::new("internal MIR call argument count mismatch"));
                         }

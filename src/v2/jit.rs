@@ -1,5 +1,5 @@
 use super::error::{Error, Result};
-use super::hir::Type;
+use super::hir::{Structs, Type};
 use super::mir::{MirFunction, MirInst, MirProgram, Terminator, ValueId};
 use super::syntax::{BinOp, UnaryOp};
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -186,7 +186,7 @@ extern "C" fn sangc_arg(index: i64) -> i64 {
 
 fn cl_type(ty: Type) -> ir::Type {
     match ty {
-        Type::I64 | Type::Buffer | Type::Slice | Type::Unit => types::I64,
+        Type::Struct(_) | Type::I64 | Type::Buffer | Type::Slice | Type::Unit => types::I64,
         Type::Bool => types::I8,
     }
 }
@@ -197,25 +197,35 @@ fn signature(module: &JITModule, function: &MirFunction) -> ir::Signature {
         sig.params.push(AbiParam::new(cl_type(*ty)));
     }
     sig.params.push(AbiParam::new(types::I64));
-    sig.returns.push(AbiParam::new(types::I64));
+    if matches!(function.return_type, Type::Struct(_)) {
+        // The caller owns the result slot. No address into a callee frame escapes.
+        sig.params.push(AbiParam::new(types::I64));
+    } else {
+        sig.returns
+            .push(AbiParam::new(cl_type(function.return_type)));
+    }
     sig
 }
 
-fn frame_cost(function: &MirFunction) -> i64 {
+fn frame_cost(function: &MirFunction, structs: &Structs) -> i64 {
     let max_outgoing_args = function
         .blocks
         .iter()
         .flat_map(|block| block.instructions.iter())
         .map(|inst| match inst {
-            MirInst::Call { args, .. } => args.len() + 1,
+            MirInst::Call { args, dst, .. } => {
+                args.len() + 1 + usize::from(matches!(function.values[*dst], Type::Struct(_)))
+            }
             _ => 0,
         })
         .max()
         .unwrap_or(0);
     let slots = function
         .values
-        .len()
-        .saturating_add(function.locals.len())
+        .iter()
+        .chain(&function.locals)
+        .map(|&ty| structs.words(ty))
+        .sum::<usize>()
         .saturating_add(max_outgoing_args)
         .saturating_add(1);
     FRAME_BASE_BYTES.saturating_add(
@@ -238,9 +248,51 @@ fn runtime_ref(
     Ok(module.declare_func_in_func(id, builder.func))
 }
 
+fn struct_slot(builder: &mut FunctionBuilder<'_>, words: usize) -> ir::Value {
+    let slot = builder.create_sized_stack_slot(ir::StackSlotData::new(
+        ir::StackSlotKind::ExplicitSlot,
+        (words * 8) as u32,
+        3,
+    ));
+    builder.ins().stack_addr(types::I64, slot, 0)
+}
+
+// Struct SSA values point at immutable snapshots. Mutable locals and return
+// destinations have independent storage, including across loop backedges.
+fn store_value(
+    module: &JITModule,
+    builder: &mut FunctionBuilder<'_>,
+    structs: &Structs,
+    ty: Type,
+    dest: ir::Value,
+    value: ir::Value,
+) {
+    let flags = ir::MemFlagsData::new();
+    if matches!(ty, Type::Struct(_)) {
+        builder.emit_small_memory_copy(
+            module.target_config(),
+            dest,
+            value,
+            (structs.words(ty) * 8) as u64,
+            8,
+            8,
+            false,
+            flags,
+        );
+    } else {
+        let word = if ty == Type::Bool {
+            builder.ins().uextend(types::I64, value)
+        } else {
+            value
+        };
+        builder.ins().store(flags, word, dest, 0);
+    }
+}
+
 fn compile_function(
     module: &mut JITModule,
     function: &MirFunction,
+    structs: &Structs,
     func_id: FuncId,
     ids: &HashMap<String, FuncId>,
     sig: ir::Signature,
@@ -267,6 +319,8 @@ fn compile_function(
             prologue_args.push(builder.append_block_param(prologue, cl_type(*ty)));
         }
         let prologue_fuel = builder.append_block_param(prologue, types::I64);
+        let result_ptr = matches!(function.return_type, Type::Struct(_))
+            .then(|| builder.append_block_param(prologue, types::I64));
         let mut values: HashMap<ValueId, ir::Value> = HashMap::new();
         for (block_index, mir_block) in function.blocks.iter().enumerate() {
             for param in &mir_block.params {
@@ -288,7 +342,15 @@ fn compile_function(
         );
 
         builder.switch_to_block(prologue);
-        let cost = builder.ins().iconst(types::I64, frame_cost(function));
+        for (&variable, &ty) in locals.iter().zip(&function.locals) {
+            if matches!(ty, Type::Struct(_)) {
+                let slot = struct_slot(&mut builder, structs.words(ty));
+                builder.def_var(variable, slot);
+            }
+        }
+        let cost = builder
+            .ins()
+            .iconst(types::I64, frame_cost(function, structs));
         let insufficient = builder
             .ins()
             .icmp(IntCC::SignedLessThan, prologue_fuel, cost);
@@ -313,6 +375,61 @@ fn compile_function(
             builder.switch_to_block(blocks[block_index]);
             for inst in &mir_block.instructions {
                 match inst {
+                    MirInst::Struct { dst, fields } => {
+                        let slot = struct_slot(&mut builder, structs.words(function.values[*dst]));
+                        if fields.is_empty() {
+                            let zero = builder.ins().iconst(types::I64, 0);
+                            builder.ins().store(ir::MemFlagsData::new(), zero, slot, 0);
+                        }
+                        for &(offset, value) in fields {
+                            let dest = builder.ins().iadd_imm_s(slot, (offset * 8) as i64);
+                            store_value(
+                                module,
+                                &mut builder,
+                                structs,
+                                function.values[value],
+                                dest,
+                                values[&value],
+                            );
+                        }
+                        values.insert(*dst, slot);
+                    }
+                    MirInst::FieldGet { dst, base, offset } => {
+                        let address = builder.ins().iadd_imm_s(values[base], (offset * 8) as i64);
+                        let ty = function.values[*dst];
+                        let value = if matches!(ty, Type::Struct(_)) {
+                            address
+                        } else {
+                            let word =
+                                builder
+                                    .ins()
+                                    .load(types::I64, ir::MemFlagsData::new(), address, 0);
+                            if ty == Type::Bool {
+                                builder.ins().ireduce(types::I8, word)
+                            } else {
+                                word
+                            }
+                        };
+                        values.insert(*dst, value);
+                    }
+                    MirInst::FieldSet {
+                        local,
+                        offsets,
+                        value,
+                    } => {
+                        let base = builder.use_var(locals[*local]);
+                        let dest = builder
+                            .ins()
+                            .iadd_imm_s(base, (offsets.iter().sum::<usize>() * 8) as i64);
+                        store_value(
+                            module,
+                            &mut builder,
+                            structs,
+                            function.values[*value],
+                            dest,
+                            values[value],
+                        );
+                    }
                     MirInst::Const { dst, value } => {
                         let v = builder.ins().iconst(types::I64, *value);
                         values.insert(*dst, v);
@@ -376,12 +493,17 @@ fn compile_function(
                             );
                         }
                         call_args.push(fuel);
-                        let call = builder.ins().call(local_callee, &call_args);
-                        let results = builder.inst_results(call);
-                        let Some(result) = results.first() else {
-                            return Err(Error::new("internal call produced no result"));
+                        let ty = function.values[*dst];
+                        let result = if matches!(ty, Type::Struct(_)) {
+                            let slot = struct_slot(&mut builder, structs.words(ty));
+                            call_args.push(slot);
+                            builder.ins().call(local_callee, &call_args);
+                            slot
+                        } else {
+                            let call = builder.ins().call(local_callee, &call_args);
+                            builder.inst_results(call)[0]
                         };
-                        values.insert(*dst, *result);
+                        values.insert(*dst, result);
                     }
                     MirInst::LocalGet { dst, local } => {
                         let variable = locals
@@ -389,7 +511,15 @@ fn compile_function(
                             .copied()
                             .ok_or_else(|| Error::new("internal invalid MIR local"))?;
                         let value = builder.use_var(variable);
-                        values.insert(*dst, value);
+                        let ty = function.values[*dst];
+                        let snapshot = if matches!(ty, Type::Struct(_)) {
+                            let slot = struct_slot(&mut builder, structs.words(ty));
+                            store_value(module, &mut builder, structs, ty, slot, value);
+                            slot
+                        } else {
+                            value
+                        };
+                        values.insert(*dst, snapshot);
                     }
                     MirInst::LocalSet { local, value } => {
                         let variable = locals
@@ -400,7 +530,13 @@ fn compile_function(
                             .get(value)
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
-                        builder.def_var(variable, value);
+                        let ty = function.locals[*local];
+                        if matches!(ty, Type::Struct(_)) {
+                            let slot = builder.use_var(variable);
+                            store_value(module, &mut builder, structs, ty, slot, value);
+                        } else {
+                            builder.def_var(variable, value);
+                        }
                     }
                     MirInst::BufferAlloc { dst, len, fill } => {
                         let len = values
@@ -577,7 +713,19 @@ fn compile_function(
                         .get(value)
                         .copied()
                         .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
-                    builder.ins().return_(&[value]);
+                    if let Some(dest) = result_ptr {
+                        store_value(
+                            module,
+                            &mut builder,
+                            structs,
+                            function.return_type,
+                            dest,
+                            value,
+                        );
+                        builder.ins().return_(&[]);
+                    } else {
+                        builder.ins().return_(&[value]);
+                    }
                 }
             }
         }
@@ -663,7 +811,7 @@ fn compile(program: &MirProgram) -> Result<(JITModule, FuncId)> {
             .get(&function.name)
             .cloned()
             .ok_or_else(|| Error::new("internal missing function signature"))?;
-        compile_function(&mut module, function, id, &ids, sig)?;
+        compile_function(&mut module, function, &program.structs, id, &ids, sig)?;
     }
     module
         .finalize_definitions()

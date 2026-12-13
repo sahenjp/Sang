@@ -25,6 +25,8 @@ pub struct ExprInfo {
 
 fn kind(expr: &HirExpr) -> &'static str {
     match &expr.kind {
+        HirExprKind::Struct(_) => "struct",
+        HirExprKind::Field(..) => "field",
         HirExprKind::Int(_) => "int",
         HirExprKind::Var(_) => "variable",
         HirExprKind::Unary(_, _) => "unary",
@@ -82,7 +84,14 @@ fn collect_expr(function: &str, expr: &HirExpr, source: &str, out: &mut Vec<Expr
         text,
     });
     match &expr.kind {
-        HirExprKind::Unary(_, value) => collect_expr(function, value, source, out),
+        HirExprKind::Struct(fields) => {
+            for (_, value) in fields {
+                collect_expr(function, value, source, out);
+            }
+        }
+        HirExprKind::Field(value, _) | HirExprKind::Unary(_, value) => {
+            collect_expr(function, value, source, out)
+        }
         HirExprKind::Binary(_, left, right) => {
             collect_expr(function, left, source, out);
             collect_expr(function, right, source, out);
@@ -125,7 +134,12 @@ pub fn inspect(program: &HirProgram, source: &str, _cst: &Cst) -> String {
     for expr in expressions(program, source) {
         out.push_str(&format!(
             "expr {} type={} kind={} span={}..{} text={}\n",
-            expr.qualified_id, expr.ty, expr.kind, expr.span.start, expr.span.end, expr.text
+            expr.qualified_id,
+            program.structs.type_name(expr.ty),
+            expr.kind,
+            expr.span.start,
+            expr.span.end,
+            expr.text
         ));
     }
     out
@@ -198,6 +212,10 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
             return Some(TargetExpr { expr, context });
         }
         match &expr.kind {
+            HirExprKind::Struct(fields) => fields
+                .iter()
+                .find_map(|(_, value)| find_in_expr(value, local, OperandContext::None)),
+            HirExprKind::Field(base, _) => find_in_expr(base, local, OperandContext::None),
             HirExprKind::Unary(_, value) => find_in_expr(value, local, OperandContext::Unary),
             HirExprKind::Binary(op, left, right) => {
                 find_in_expr(left, local, OperandContext::BinaryLeft(*op))

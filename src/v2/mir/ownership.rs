@@ -25,6 +25,7 @@ struct OwnershipState {
     allocs: Vec<AllocState>,
     values: Vec<RefState>,
     locals: Vec<RefState>,
+    initialized_structs: Vec<bool>,
 }
 
 struct Allocation {
@@ -83,6 +84,17 @@ fn merge_state(left: &mut OwnershipState, right: &OwnershipState) -> bool {
         let merged = merge_ref(*current, *incoming);
         if *current != merged {
             *current = merged;
+            changed = true;
+        }
+    }
+    // A partial write is legal only after a whole value was stored on every path.
+    for (current, incoming) in left
+        .initialized_structs
+        .iter_mut()
+        .zip(&right.initialized_structs)
+    {
+        if *current && !incoming {
+            *current = false;
             changed = true;
         }
     }
@@ -196,6 +208,13 @@ fn transfer_inst(
                 }
             }
         }
+        MirInst::FieldSet { local, .. } | MirInst::LocalGet { local, .. }
+            if matches!(function.locals[*local], Type::Struct(_)) =>
+        {
+            if validate && !state.initialized_structs[*local] {
+                return Err(error("internal MIR access to uninitialized struct local"));
+            }
+        }
         MirInst::LocalGet { dst, local } => {
             if value_type(function, *dst) == Some(Type::Buffer) {
                 let reference = state.locals.get(*local).copied().unwrap_or(RefState::Never);
@@ -205,7 +224,9 @@ fn transfer_inst(
             }
         }
         MirInst::LocalSet { local, value } => {
-            if value_type(function, *value) == Some(Type::Buffer) {
+            if matches!(function.locals[*local], Type::Struct(_)) {
+                state.initialized_structs[*local] = true;
+            } else if value_type(function, *value) == Some(Type::Buffer) {
                 live_ref(state, function, *value, "local store", validate)?;
                 let incoming = ref_state(state, *value);
                 if let Some(old) = state.locals.get(*local).copied() {
@@ -335,7 +356,12 @@ fn transfer_inst(
                 }
             }
         }
-        MirInst::Const { .. }
+        // Layouts contain only plain values. Copies and field writes cannot
+        // transfer a buffer owner or extend a borrow.
+        MirInst::Struct { .. }
+        | MirInst::FieldGet { .. }
+        | MirInst::FieldSet { .. }
+        | MirInst::Const { .. }
         | MirInst::Unary { .. }
         | MirInst::Binary { .. }
         | MirInst::ReadByte { .. }
@@ -417,6 +443,7 @@ fn initial_state(function: &MirFunction, model: &Model) -> OwnershipState {
         allocs: vec![AllocState::Dead; model.allocations.len()],
         values: vec![RefState::Never; function.values.len()],
         locals: vec![RefState::Never; function.locals.len()],
+        initialized_structs: vec![false; function.locals.len()],
     };
     for (allocation, allocation_model) in model.allocations.iter().enumerate() {
         if allocation_model.parameter {
@@ -570,23 +597,7 @@ fn definition_positions(function: &MirFunction) -> HashMap<ValueId, Position> {
             );
         }
         for (inst_index, inst) in block.instructions.iter().enumerate() {
-            let dst = match inst {
-                MirInst::Const { dst, .. }
-                | MirInst::Unary { dst, .. }
-                | MirInst::Binary { dst, .. }
-                | MirInst::Call { dst, .. }
-                | MirInst::LocalGet { dst, .. }
-                | MirInst::BufferAlloc { dst, .. }
-                | MirInst::BufferLen { dst, .. }
-                | MirInst::BufferLoad { dst, .. }
-                | MirInst::ReadByte { dst }
-                | MirInst::WriteByte { dst, .. }
-                | MirInst::Arg { dst, .. } => Some(*dst),
-                MirInst::LocalSet { .. }
-                | MirInst::BufferStore { .. }
-                | MirInst::BufferFree { .. } => None,
-            };
-            if let Some(dst) = dst {
+            if let Some(dst) = inst.destination() {
                 definitions.insert(
                     dst,
                     Position {
@@ -606,7 +617,10 @@ fn note_use(
     value: ValueId,
     position: Position,
 ) {
-    if value_type(function, value) == Some(Type::Buffer) {
+    if matches!(
+        value_type(function, value),
+        Some(Type::Buffer | Type::Struct(_))
+    ) {
         uses.push((value, position));
     }
 }
@@ -623,6 +637,13 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
                 order: inst_index + 1,
             };
             match inst {
+                MirInst::Struct { fields, .. } => {
+                    for (_, value) in fields {
+                        uses.push((*value, position));
+                    }
+                }
+                MirInst::FieldGet { base, .. } => note_use(function, &mut uses, *base, position),
+                MirInst::FieldSet { value, .. } => uses.push((*value, position)),
                 MirInst::Unary { value, .. } => note_use(function, &mut uses, *value, position),
                 MirInst::Binary { left, right, .. } => {
                     note_use(function, &mut uses, *left, position);
@@ -689,9 +710,14 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
         if !dominators[use_position.block].contains(&definition.block)
             || (definition.block == use_position.block && definition.order >= use_position.order)
         {
-            return Err(error(
-                "internal MIR owned buffer allocation or definition does not dominate use",
-            ));
+            let subject = match value_type(function, value) {
+                Some(Type::Buffer) => "owned buffer allocation or definition",
+                Some(Type::Struct(_)) => "struct definition",
+                _ => "field value definition",
+            };
+            return Err(error(format!(
+                "internal MIR {subject} does not dominate use"
+            )));
         }
     }
     Ok(())
@@ -812,6 +838,7 @@ mod tests {
 
     fn verify(function: MirFunction) -> Result<()> {
         validate(&MirProgram {
+            structs: Default::default(),
             functions: vec![function],
         })
     }
@@ -835,22 +862,7 @@ mod tests {
             },
             MirInst::BufferFree { buffer: 2 },
         ];
-        let defines_result = after_free.iter().any(|inst| match inst {
-            MirInst::Const { dst, .. }
-            | MirInst::Unary { dst, .. }
-            | MirInst::Binary { dst, .. }
-            | MirInst::Call { dst, .. }
-            | MirInst::LocalGet { dst, .. }
-            | MirInst::BufferAlloc { dst, .. }
-            | MirInst::BufferLen { dst, .. }
-            | MirInst::BufferLoad { dst, .. }
-            | MirInst::ReadByte { dst }
-            | MirInst::WriteByte { dst, .. }
-            | MirInst::Arg { dst, .. } => *dst == 3,
-            MirInst::LocalSet { .. } | MirInst::BufferStore { .. } | MirInst::BufferFree { .. } => {
-                false
-            }
-        });
+        let defines_result = after_free.iter().any(|inst| inst.destination() == Some(3));
         instructions.extend(after_free);
         if !defines_result {
             instructions.push(MirInst::Const { dst: 3, value: 0 });
@@ -1083,6 +1095,72 @@ mod tests {
         let parsed = syntax::parse(source).unwrap();
         let hir = hir::lower(&parsed.program).unwrap();
         build(&hir).unwrap()
+    }
+
+    #[test]
+    fn struct_local_requires_initialization_on_every_path() {
+        for tail in ["p.x", "p.x = 4; p.x"] {
+            let mut mir = build_source(&format!(
+                "struct P {{ x i64 }} fn main() i64 {{
+                    mut p = P {{ x: 1 }}
+                    if 1 == 1 {{ p = P {{ x: 2 }} }} else {{}}
+                    {tail}
+                }}"
+            ));
+            mir.functions[0].blocks[0]
+                .instructions
+                .retain(|inst| !matches!(inst, MirInst::LocalSet { .. }));
+            let err = validate(&mir).unwrap_err();
+            assert!(err.message.contains("uninitialized struct local"), "{err}");
+        }
+    }
+
+    #[test]
+    fn scalar_constant_cannot_define_a_struct() {
+        let mut mir = build_source("struct P { x i64 } fn main() i64 { P { x: 1 }.x }");
+        let inst = &mut mir.functions[0].blocks[0].instructions[1];
+        *inst = MirInst::Const {
+            dst: inst.destination().unwrap(),
+            value: 0,
+        };
+        assert!(validate(&mir)
+            .unwrap_err()
+            .message
+            .contains("constant type"));
+    }
+
+    #[test]
+    fn struct_definition_must_dominate_projection() {
+        let mut mir = build_source("struct P { x i64 } fn main() i64 { P { x: 1 }.x }");
+        let block = &mut mir.functions[0].blocks[0];
+        block.instructions.swap(1, 2);
+        let err = validate(&mir).unwrap_err();
+        assert!(err.message.contains("struct definition does not dominate"));
+    }
+
+    #[test]
+    fn struct_fields_cannot_hide_buffer_owners() {
+        let mut mir = build_source(
+            "struct P { x i64 } fn main() i64 { let b = buffer(1, 2); P { x: b[0] }.x }",
+        );
+        let block = &mut mir.functions[0].blocks[0];
+        let owner = block
+            .instructions
+            .iter()
+            .find_map(|inst| match inst {
+                MirInst::BufferAlloc { dst, .. } => Some(*dst),
+                _ => None,
+            })
+            .unwrap();
+        for inst in &mut block.instructions {
+            if let MirInst::Struct { fields, .. } = inst {
+                fields[0].1 = owner;
+            }
+        }
+        assert!(validate(&mir)
+            .unwrap_err()
+            .message
+            .contains("invalid struct initializer"));
     }
 
     #[test]

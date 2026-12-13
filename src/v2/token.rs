@@ -7,6 +7,7 @@ pub enum TokenKind {
     Ident,
     Int,
     Fn,
+    Struct,
     Let,
     Mut,
     For,
@@ -24,6 +25,8 @@ pub enum TokenKind {
     Comma,
     Semicolon,
     DotDot,
+    Dot,
+    Colon,
     Eq,
     Plus,
     Minus,
@@ -54,6 +57,7 @@ pub struct Token {
 
 fn keyword(text: &str) -> TokenKind {
     match text {
+        "struct" => TokenKind::Struct,
         "fn" => TokenKind::Fn,
         "let" => TokenKind::Let,
         "mut" => TokenKind::Mut,
@@ -136,12 +140,13 @@ pub fn lex(source: &str) -> Vec<Token> {
                 ']' => TokenKind::RBracket,
                 ',' => TokenKind::Comma,
                 ';' => TokenKind::Semicolon,
+                ':' => TokenKind::Colon,
                 '.' => {
                     if rest.starts_with("..") {
                         end = offset + 2;
                         TokenKind::DotDot
                     } else {
-                        TokenKind::Unknown
+                        TokenKind::Dot
                     }
                 }
                 '+' => TokenKind::Plus,

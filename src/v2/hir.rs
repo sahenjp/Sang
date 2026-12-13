@@ -9,6 +9,7 @@ use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
+    Struct(usize),
     I64,
     Bool,
     Buffer,
@@ -19,6 +20,7 @@ pub enum Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Type::Struct(id) => write!(f, "struct #{id}"),
             Type::I64 => f.write_str("i64"),
             Type::Bool => f.write_str("bool"),
             Type::Buffer => f.write_str("i64 buffer"),
@@ -28,8 +30,159 @@ impl fmt::Display for Type {
     }
 }
 
+/// Structs are plain values. Only scalars and other plain values may be
+/// embedded, so neither a borrowed slice nor an owned buffer can escape.
+#[derive(Clone, Debug, Default)]
+pub struct Structs {
+    pub layouts: Vec<Layout>,
+    ids: HashMap<String, usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Layout {
+    pub name: String,
+    pub fields: Vec<Field>,
+    pub words: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Field {
+    pub name: String,
+    pub ty: Type,
+    /// Offset in 64-bit words, including all preceding nested fields.
+    pub offset: usize,
+}
+
+impl Structs {
+    pub fn words(&self, ty: Type) -> usize {
+        match ty {
+            Type::Struct(id) => self.layouts[id].words,
+            _ => 1,
+        }
+    }
+
+    pub fn type_name(&self, ty: Type) -> String {
+        match ty {
+            Type::Struct(id) => self.layouts[id].name.clone(),
+            _ => ty.to_string(),
+        }
+    }
+
+    fn resolve(&self, ty: &ParamType, span: Range<usize>) -> Result<Type> {
+        match ty {
+            ParamType::I64 => Ok(Type::I64),
+            ParamType::SliceI64 => Ok(Type::Slice),
+            ParamType::Named(name) => self
+                .ids
+                .get(name)
+                .copied()
+                .map(Type::Struct)
+                .ok_or_else(|| Error::at(format!("unknown type {name}"), span)),
+        }
+    }
+
+    fn field(&self, ty: Type, name: &str, span: Range<usize>) -> Result<&Field> {
+        let Type::Struct(id) = ty else {
+            return Err(Error::at(
+                format!("field access expects a struct, got {ty}"),
+                span,
+            ));
+        };
+        let layout = &self.layouts[id];
+        layout
+            .fields
+            .iter()
+            .find(|field| field.name == name)
+            .ok_or_else(|| Error::at(format!("unknown field {name} on {}", layout.name), span))
+    }
+
+    fn collect(program: &Program) -> Result<Self> {
+        let mut names = HashSet::new();
+        for def in &program.structs {
+            if def.name == "bool" {
+                return Err(Error::at(
+                    "struct name bool is reserved",
+                    def.name_span.clone(),
+                ));
+            }
+            if !names.insert(def.name.as_str()) {
+                return Err(Error::at(
+                    format!("duplicate struct {}", def.name),
+                    def.name_span.clone(),
+                ));
+            }
+        }
+        let mut result = Self::default();
+        // Resolve dependencies first, also giving C declarations a legal order.
+        let mut pending: Vec<_> = program.structs.iter().collect();
+        while !pending.is_empty() {
+            let count = pending.len();
+            let mut deferred = Vec::new();
+            for def in pending {
+                if def.fields.iter().any(|f| {
+                    matches!(&f.ty, ParamType::Named(name)
+                    if names.contains(name.as_str()) && !result.ids.contains_key(name))
+                }) {
+                    deferred.push(def);
+                    continue;
+                }
+                let mut fields = Vec::new();
+                let mut seen = HashSet::new();
+                let mut words = 0;
+                for field in &def.fields {
+                    if !seen.insert(&field.name) {
+                        return Err(Error::at(
+                            format!("duplicate field {}", field.name),
+                            field.span.clone(),
+                        ));
+                    }
+                    let ty = match &field.ty {
+                        ParamType::Named(name) if name == "bool" => Type::Bool,
+                        ty => result.resolve(ty, field.ty_span.clone())?,
+                    };
+                    if ty == Type::Slice {
+                        return Err(Error::at(
+                            "struct fields cannot contain borrowed slices",
+                            field.ty_span.clone(),
+                        ));
+                    }
+                    fields.push(Field {
+                        name: field.name.clone(),
+                        ty,
+                        offset: words,
+                    });
+                    words += result.words(ty);
+                    // Repeated nesting can otherwise grow exponentially within the token limit.
+                    if words > 1024 {
+                        return Err(Error::at(
+                            "struct exceeds 1024 word limit",
+                            def.name_span.clone(),
+                        ));
+                    }
+                }
+                result.ids.insert(def.name.clone(), result.layouts.len());
+                result.layouts.push(Layout {
+                    name: def.name.clone(),
+                    fields,
+                    words: words.max(1),
+                });
+            }
+            if deferred.len() == count {
+                let def = deferred[0];
+                return Err(Error::at(
+                    format!("recursive struct layout involving {}", def.name),
+                    def.name_span.clone(),
+                ));
+            }
+            pending = deferred;
+        }
+        Ok(result)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HirProgram {
+    pub structs: Structs,
     /// Explicit byte output replaces the implicit printed main result, even for empty streams.
     pub writes_bytes: bool,
     pub functions: Vec<HirFunction>,
@@ -70,6 +223,7 @@ pub struct HirLet {
 
 #[derive(Clone, Debug)]
 pub struct HirAssign {
+    pub offsets: Vec<usize>,
     pub name: String,
     pub value: HirExpr,
     pub span: Range<usize>,
@@ -104,6 +258,9 @@ pub struct HirExpr {
 
 #[derive(Clone, Debug)]
 pub enum HirExprKind {
+    /// Keep initializer evaluation in source order, paired with layout offsets.
+    Struct(Vec<(usize, HirExpr)>),
+    Field(Box<HirExpr>, usize),
     Int(i64),
     Var(String),
     Unary(UnaryOp, Box<HirExpr>),
@@ -121,6 +278,7 @@ pub enum HirExprKind {
 const BUILTINS: [&str; 5] = ["buffer", "len", "arg", "read_byte", "write_byte"];
 
 struct Signature {
+    result: Type,
     params: Vec<Type>,
 }
 
@@ -139,6 +297,7 @@ struct Binding {
 }
 
 struct Lowering<'a> {
+    structs: &'a Structs,
     writes_bytes: std::cell::Cell<bool>,
     signatures: &'a HashMap<String, Signature>,
 }
@@ -299,6 +458,13 @@ impl Lowering<'_> {
                 assign.name_span.clone(),
             ));
         }
+        let mut expected = target.ty;
+        let mut offsets = Vec::new();
+        for (name, span) in &assign.fields {
+            let field = self.structs.field(expected, name, span.clone())?;
+            offsets.push(field.offset);
+            expected = field.ty;
+        }
         if target.ty == Type::Buffer {
             return Err(Error::at(
                 format!("cannot replace buffer binding {}", assign.name),
@@ -306,16 +472,23 @@ impl Lowering<'_> {
             ));
         }
         let value = self.lower_expr(&assign.value, scopes, id, false)?;
-        if value.ty != target.ty {
+        if value.ty != expected {
+            let mut path = assign.name.clone();
+            for (name, _) in &assign.fields {
+                path.push('.');
+                path.push_str(name);
+            }
             return Err(Error::at(
                 format!(
-                    "assignment to {} expects {}, got {}",
-                    assign.name, target.ty, value.ty
+                    "assignment to {path} expects {}, got {}",
+                    self.structs.type_name(expected),
+                    self.structs.type_name(value.ty)
                 ),
                 assign.value.span.clone(),
             ));
         }
         Ok(HirStmt::Assign(HirAssign {
+            offsets,
             name: assign.name.clone(),
             value,
             span: assign.span.clone(),
@@ -333,7 +506,7 @@ impl Lowering<'_> {
             return Err(Error::at(
                 format!(
                     "indexed assignment expects an owned i64 buffer, got {}",
-                    target.ty
+                    self.structs.type_name(target.ty)
                 ),
                 assign.name_span.clone(),
             ));
@@ -347,14 +520,20 @@ impl Lowering<'_> {
         let index = self.lower_expr(&assign.index, scopes, format!("{id}.idx"), false)?;
         if index.ty != Type::I64 {
             return Err(Error::at(
-                format!("buffer index expects i64, got {}", index.ty),
+                format!(
+                    "buffer index expects i64, got {}",
+                    self.structs.type_name(index.ty)
+                ),
                 index.span.clone(),
             ));
         }
         let value = self.lower_expr(&assign.value, scopes, id, false)?;
         if value.ty != Type::I64 {
             return Err(Error::at(
-                format!("buffer element expects i64, got {}", value.ty),
+                format!(
+                    "buffer element expects i64, got {}",
+                    self.structs.type_name(value.ty)
+                ),
                 value.span.clone(),
             ));
         }
@@ -375,14 +554,20 @@ impl Lowering<'_> {
         let start = self.lower_expr(&loop_stmt.start, scopes, format!("{id}.start"), false)?;
         if start.ty != Type::I64 {
             return Err(Error::at(
-                format!("for range start expects i64, got {}", start.ty),
+                format!(
+                    "for range start expects i64, got {}",
+                    self.structs.type_name(start.ty)
+                ),
                 start.span.clone(),
             ));
         }
         let end = self.lower_expr(&loop_stmt.end, scopes, format!("{id}.end"), false)?;
         if end.ty != Type::I64 {
             return Err(Error::at(
-                format!("for range end expects i64, got {}", end.ty),
+                format!(
+                    "for range end expects i64, got {}",
+                    self.structs.type_name(end.ty)
+                ),
                 end.span.clone(),
             ));
         }
@@ -417,6 +602,55 @@ impl Lowering<'_> {
     ) -> Result<HirExpr> {
         let span = expr.span.clone();
         let (ty, kind) = match &expr.kind {
+            ExprKind::Struct(name, fields) => {
+                let Some(&index) = self.structs.ids.get(name) else {
+                    return Err(Error::at(format!("unknown struct {name}"), span));
+                };
+                let ty = Type::Struct(index);
+                let mut seen = HashSet::new();
+                let mut values = Vec::new();
+                for init in fields {
+                    let field = self.structs.field(ty, &init.name, init.span.clone())?;
+                    if !seen.insert(field.offset) {
+                        return Err(Error::at(
+                            format!("duplicate field {} on {name}", field.name),
+                            init.span.clone(),
+                        ));
+                    }
+                    let value = self.lower_expr(
+                        &init.value,
+                        scopes,
+                        format!("{id}.field_{}", field.name),
+                        false,
+                    )?;
+                    if value.ty != field.ty {
+                        return Err(Error::at(
+                            format!(
+                                "field {name}.{} expects {}, got {}",
+                                field.name,
+                                self.structs.type_name(field.ty),
+                                self.structs.type_name(value.ty)
+                            ),
+                            value.span,
+                        ));
+                    }
+                    values.push((field.offset, value));
+                }
+                for field in &self.structs.layouts[index].fields {
+                    if !seen.contains(&field.offset) {
+                        return Err(Error::at(
+                            format!("missing field {} on {name}", field.name),
+                            span,
+                        ));
+                    }
+                }
+                (ty, HirExprKind::Struct(values))
+            }
+            ExprKind::Field(base, name, field_span) => {
+                let base = self.lower_expr(base, scopes, format!("{id}.base"), false)?;
+                let field = self.structs.field(base.ty, name, field_span.clone())?;
+                (field.ty, HirExprKind::Field(Box::new(base), field.offset))
+            }
             ExprKind::Int(text) => {
                 let value = text
                     .parse::<i64>()
@@ -446,7 +680,10 @@ impl Lowering<'_> {
                         (Type::I64, HirExprKind::Unary(*op, Box::new(value)))
                     }
                     (UnaryOp::Neg, got) => {
-                        return Err(Error::at(format!("unary - expects i64, got {got}"), span))
+                        return Err(Error::at(
+                            format!("unary - expects i64, got {}", self.structs.type_name(got)),
+                            span,
+                        ))
                     }
                 }
             }
@@ -455,13 +692,23 @@ impl Lowering<'_> {
                 let right = self.lower_expr(right, scopes, format!("{id}.r"), false)?;
                 if left.ty != right.ty {
                     return Err(Error::at(
-                        format!("operands differ: {} and {}", left.ty, right.ty),
+                        format!(
+                            "operands differ: {} and {}",
+                            self.structs.type_name(left.ty),
+                            self.structs.type_name(right.ty)
+                        ),
                         span,
                     ));
                 }
-                if matches!(left.ty, Type::Buffer | Type::Slice | Type::Unit) {
+                if matches!(
+                    left.ty,
+                    Type::Buffer | Type::Slice | Type::Unit | Type::Struct(_)
+                ) {
                     return Err(Error::at(
-                        format!("operator does not accept {} operands", left.ty),
+                        format!(
+                            "operator does not accept {} operands",
+                            self.structs.type_name(left.ty)
+                        ),
                         span,
                     ));
                 }
@@ -497,7 +744,10 @@ impl Lowering<'_> {
                 let condition = self.lower_expr(condition, scopes, format!("{id}.cond"), false)?;
                 if condition.ty != Type::Bool {
                     return Err(Error::at(
-                        format!("if condition expects bool, got {}", condition.ty),
+                        format!(
+                            "if condition expects bool, got {}",
+                            self.structs.type_name(condition.ty)
+                        ),
                         condition.span.clone(),
                     ));
                 }
@@ -507,7 +757,11 @@ impl Lowering<'_> {
                     self.lower_block(else_block, scopes, &format!("{id}.else"))?;
                 if then_ty != else_ty {
                     return Err(Error::at(
-                        format!("if branches differ: {then_ty} and {else_ty}"),
+                        format!(
+                            "if branches differ: {} and {}",
+                            self.structs.type_name(then_ty),
+                            self.structs.type_name(else_ty)
+                        ),
                         span,
                     ));
                 }
@@ -530,14 +784,20 @@ impl Lowering<'_> {
                 let base = self.lower_expr(base, scopes, format!("{id}.base"), false)?;
                 if !matches!(base.ty, Type::Buffer | Type::Slice) {
                     return Err(Error::at(
-                        format!("indexing expects i64 buffer or [i64], got {}", base.ty),
+                        format!(
+                            "indexing expects i64 buffer or [i64], got {}",
+                            self.structs.type_name(base.ty)
+                        ),
                         base.span.clone(),
                     ));
                 }
                 let index = self.lower_expr(index, scopes, format!("{id}.idx"), false)?;
                 if index.ty != Type::I64 {
                     return Err(Error::at(
-                        format!("buffer index expects i64, got {}", index.ty),
+                        format!(
+                            "buffer index expects i64, got {}",
+                            self.structs.type_name(index.ty)
+                        ),
                         index.span.clone(),
                     ));
                 }
@@ -586,7 +846,10 @@ impl Lowering<'_> {
                 for (label, arg) in ["length", "fill"].iter().zip(&lowered) {
                     if arg.ty != Type::I64 {
                         return Err(Error::at(
-                            format!("buffer {label} expects i64, got {}", arg.ty),
+                            format!(
+                                "buffer {label} expects i64, got {}",
+                                self.structs.type_name(arg.ty)
+                            ),
                             arg.span.clone(),
                         ));
                     }
@@ -610,7 +873,10 @@ impl Lowering<'_> {
                 let value = lowered.into_iter().next().expect("length checked above");
                 if !matches!(value.ty, Type::Buffer | Type::Slice) {
                     return Err(Error::at(
-                        format!("len expects i64 buffer or [i64], got {}", value.ty),
+                        format!(
+                            "len expects i64 buffer or [i64], got {}",
+                            self.structs.type_name(value.ty)
+                        ),
                         value.span.clone(),
                     ));
                 }
@@ -639,7 +905,7 @@ impl Lowering<'_> {
                         format!(
                             "{} expects i64, got {}",
                             if name == "arg" { "arg index" } else { name },
-                            value.ty
+                            self.structs.type_name(value.ty)
                         ),
                         value.span.clone(),
                     ));
@@ -676,20 +942,24 @@ impl Lowering<'_> {
                             format!(
                                 "{name} argument {} expects {}, got {}",
                                 index + 1,
-                                expected,
-                                arg.ty
+                                self.structs.type_name(*expected),
+                                self.structs.type_name(arg.ty)
                             ),
                             arg.span.clone(),
                         ));
                     }
                 }
-                Ok((Type::I64, HirExprKind::Call(name.to_owned(), lowered)))
+                Ok((
+                    signature.result,
+                    HirExprKind::Call(name.to_owned(), lowered),
+                ))
             }
         }
     }
 }
 
 pub fn lower(program: &Program) -> Result<HirProgram> {
+    let structs = Structs::collect(program)?;
     let mut signatures = HashMap::new();
     let mut names = HashSet::new();
     for function in &program.functions {
@@ -705,21 +975,28 @@ pub fn lower(program: &Program) -> Result<HirProgram> {
                 function.name_span.clone(),
             ));
         }
-        signatures.insert(
-            function.name.clone(),
-            Signature {
-                params: function
-                    .params
-                    .iter()
-                    .map(|param| match param.ty {
-                        ParamType::I64 => Type::I64,
-                        ParamType::SliceI64 => Type::Slice,
-                    })
-                    .collect(),
-            },
-        );
+        let result = structs.resolve(&function.return_type, function.return_span.clone())?;
+        if result == Type::Slice {
+            return Err(Error::at(
+                "cannot return a borrowed slice",
+                function.return_span.clone(),
+            ));
+        }
+        if function.name == "main" && result != Type::I64 {
+            return Err(Error::at(
+                "main must return i64",
+                function.return_span.clone(),
+            ));
+        }
+        let params = function
+            .params
+            .iter()
+            .map(|param| structs.resolve(&param.ty, param.ty_span.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        signatures.insert(function.name.clone(), Signature { params, result });
     }
     let lowering = Lowering {
+        structs: &structs,
         signatures: &signatures,
         writes_bytes: std::cell::Cell::new(false),
     };
@@ -740,22 +1017,20 @@ pub fn lower(program: &Program) -> Result<HirProgram> {
     Ok(HirProgram {
         functions,
         writes_bytes: lowering.writes_bytes.get(),
+        structs,
     })
 }
 
 fn lower_function(function: &Function, lowering: &Lowering<'_>) -> Result<HirFunction> {
     let mut scopes = vec![HashMap::new()];
     let mut params = Vec::new();
-    for param in &function.params {
-        let ty = match param.ty {
-            ParamType::I64 => Type::I64,
-            ParamType::SliceI64 => Type::Slice,
-        };
+    let signature = &lowering.signatures[&function.name];
+    for (param, &ty) in function.params.iter().zip(&signature.params) {
         lowering.bind(&mut scopes, &param.name, ty, false, param.span.clone())?;
         params.push((param.name.clone(), ty));
     }
     let (body, body_type) = lowering.lower_block(&function.body, &mut scopes, "")?;
-    if body_type != Type::I64 {
+    if body_type != signature.result {
         let span = function
             .body
             .tail
@@ -763,14 +1038,19 @@ fn lower_function(function: &Function, lowering: &Lowering<'_>) -> Result<HirFun
             .map(|tail| tail.span.clone())
             .unwrap_or(function.body.span.clone());
         return Err(Error::at(
-            format!("{} returns i64, got {body_type}", function.name),
+            format!(
+                "{} returns {}, got {}",
+                function.name,
+                lowering.structs.type_name(signature.result),
+                lowering.structs.type_name(body_type)
+            ),
             span,
         ));
     }
     Ok(HirFunction {
         name: function.name.clone(),
         params,
-        return_type: Type::I64,
+        return_type: signature.result,
         body,
         span: function.span.clone(),
     })
