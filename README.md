@@ -313,10 +313,10 @@ and a load per resumed `perform`" describes that retained path, not every
 
 To put a number on the difference rather than only describe it: on the host the
 5cd09d8 table was taken on (Ryzen 7 5700X, GCC 16.2.1, rustc 1.100.1),
-`python3 bench/v2/dynamic/run.py --trials 7` reports wall medians of 1.25 ms for
-`call_loop` against 1.46 ms for C++ and 1.40 ms for Rust, 31.42 ms for
-`dot_product` against 24.57 and 23.95, and 6.21 ms for `effects` against 5.12 and
-5.60. Those are one run of one machine over the dynamic workloads, not the fixed
+`python3 bench/v2/dynamic/run.py --trials 20` reports wall medians of 1.26 ms for
+`call_loop` against 1.46 ms for C++ and 1.45 ms for Rust, 6.76 ms for
+`dot_product` against 22.82 and 21.88, and 4.23 ms for `effects` against 3.92 and
+4.30. Those are one run of one machine over the dynamic workloads, not the fixed
 workloads of the table above, so read the ratios inside the run; `--baseline` is
 what compares two `sangc` builds on the same host in the same run.
 
