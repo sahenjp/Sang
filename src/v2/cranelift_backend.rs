@@ -13,6 +13,9 @@ use cranelift_module::{FuncId, Linkage, Module};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 
+mod buffer_access;
+mod numeric;
+
 pub const RUNTIME_ERROR_SYMBOL: &str = "sangc_v2_rt_error";
 pub const BUFFER_ALLOC_SYMBOL: &str = "sangc_v2_rt_buffer_alloc";
 pub const BUFFER_LEN_SYMBOL: &str = "sangc_v2_rt_buffer_len";
@@ -197,6 +200,7 @@ pub fn compile_function<M: Backend>(
             .is_aggregate()
             .then(|| builder.append_block_param(prologue, types::I64));
         let mut values: HashMap<ValueId, ir::Value> = HashMap::new();
+        let constants = numeric::constant_values(function);
         for (block_index, mir_block) in function.blocks.iter().enumerate() {
             for param in &mir_block.params {
                 let ty = function
@@ -372,6 +376,29 @@ pub fn compile_function<M: Backend>(
                             BinOp::Add => builder.ins().iadd(a, b),
                             BinOp::Sub => builder.ins().isub(a, b),
                             BinOp::Mul => builder.ins().imul(a, b),
+                            // A positive constant divisor cannot trap, so the
+                            // exact strength reduction preserves overflow,
+                            // negative results and every runtime diagnostic.
+                            BinOp::Div
+                                if constants.get(right).is_some_and(|&c| (1..).contains(&c)) =>
+                            {
+                                numeric::lower_positive_constant(
+                                    &mut builder,
+                                    BinOp::Div,
+                                    a,
+                                    constants[right],
+                                )
+                            }
+                            BinOp::Rem
+                                if constants.get(right).is_some_and(|&c| (1..).contains(&c)) =>
+                            {
+                                numeric::lower_positive_constant(
+                                    &mut builder,
+                                    BinOp::Rem,
+                                    a,
+                                    constants[right],
+                                )
+                            }
                             BinOp::Div => builder.ins().sdiv(a, b),
                             BinOp::Rem => builder.ins().srem(a, b),
                             BinOp::Eq => builder.ins().icmp(IntCC::Equal, a, b),
@@ -485,12 +512,7 @@ pub fn compile_function<M: Backend>(
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
                         let callee = runtime_ref(module, &mut builder, ids, BUFFER_LEN_SYMBOL)?;
-                        let call = builder.ins().call(callee, &[buffer]);
-                        let result = builder
-                            .inst_results(call)
-                            .first()
-                            .copied()
-                            .ok_or_else(|| Error::new("internal len without result"))?;
+                        let result = buffer_access::lower_len(&mut builder, callee, buffer);
                         values.insert(*dst, result);
                     }
                     MirInst::BufferLoad { dst, buffer, index } => {
@@ -503,12 +525,7 @@ pub fn compile_function<M: Backend>(
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
                         let callee = runtime_ref(module, &mut builder, ids, BUFFER_LOAD_SYMBOL)?;
-                        let call = builder.ins().call(callee, &[buffer, index]);
-                        let result = builder
-                            .inst_results(call)
-                            .first()
-                            .copied()
-                            .ok_or_else(|| Error::new("internal load without result"))?;
+                        let result = buffer_access::lower_load(&mut builder, callee, buffer, index);
                         values.insert(*dst, result);
                     }
                     MirInst::BufferStore {
@@ -529,7 +546,7 @@ pub fn compile_function<M: Backend>(
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
                         let callee = runtime_ref(module, &mut builder, ids, BUFFER_STORE_SYMBOL)?;
-                        builder.ins().call(callee, &[buffer, index, value]);
+                        buffer_access::lower_store(&mut builder, callee, buffer, index, value);
                     }
                     MirInst::BufferFree { buffer } => {
                         let buffer = values

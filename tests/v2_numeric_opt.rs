@@ -1,0 +1,353 @@
+//! Numerical differential tests for the Cranelift backend's inlined buffer
+//! bounds checks and exact strength reduction of constant divisors, run
+//! through both native backends with runtime-supplied arguments.
+
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static ID: AtomicUsize = AtomicUsize::new(0);
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "sang-v2-numeric-opt-{}-{unique}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// One runtime invocation: the argument list handed to `arg(n)`.
+type Args = Vec<String>;
+
+fn write_source(dir: &TempDir, source: &str) {
+    fs::write(dir.0.join("main.sg"), source).unwrap();
+}
+
+fn jit(dir: &TempDir, args: &Args) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sangc"));
+    command
+        .arg("v2")
+        .current_dir(&dir.0)
+        .args(["run", "main.sg", "--"])
+        .args(args);
+    command.output().unwrap()
+}
+
+/// Builds the source once and returns a runner for the AOT binary.
+fn aot(dir: &TempDir) -> impl FnMut(&Args) -> Output + '_ {
+    let build = Command::new(env!("CARGO_BIN_EXE_sangc"))
+        .arg("v2")
+        .current_dir(&dir.0)
+        .args(["build", "main.sg", "-o", "program"])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "aot build: {}", stderr(&build));
+    move |args: &Args| {
+        Command::new(dir.0.join("program"))
+            .current_dir(&dir.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+/// Runs the source once per argument list in the JIT and once per argument
+/// list in a freshly built AOT binary, asserting the printed result both
+/// times.
+fn assert_backends_print_per_arg(
+    dir: &TempDir,
+    source: &str,
+    arg_lists: &[Args],
+    expected: &[i64],
+) {
+    assert_eq!(arg_lists.len(), expected.len());
+    write_source(dir, source);
+    for (args, want) in arg_lists.iter().zip(expected) {
+        let out = jit(dir, args);
+        assert!(
+            out.status.success(),
+            "jit {source} with {args:?}: {}",
+            stderr(&out)
+        );
+        assert_eq!(
+            stdout(&out),
+            format!("{want}\n"),
+            "jit {source} with {args:?}"
+        );
+    }
+    let mut aot = aot(dir);
+    for (args, want) in arg_lists.iter().zip(expected) {
+        let out = aot(args);
+        assert!(out.status.success(), "aot {source} with {args:?}");
+        assert_eq!(
+            stdout(&out),
+            format!("{want}\n"),
+            "aot {source} with {args:?}"
+        );
+    }
+}
+
+/// Asserts both backends exit with the given runtime diagnostic instead of a
+/// crash, for every provided argument list.
+fn assert_backends_error_per_arg(dir: &TempDir, source: &str, arg_lists: &[Args], message: &str) {
+    write_source(dir, source);
+    for args in arg_lists {
+        let out = jit(dir, args);
+        assert_eq!(out.status.code(), Some(1), "jit {source} with {args:?}");
+        assert!(stdout(&out).is_empty(), "jit {source} with {args:?}");
+        let error = stderr(&out);
+        assert!(
+            error.contains(message),
+            "jit {source} with {args:?}: {error}"
+        );
+        assert!(!error.contains("panicked"), "jit {source} with {args:?}");
+    }
+    let mut aot = aot(dir);
+    for args in arg_lists {
+        let out = aot(args);
+        assert_eq!(out.status.code(), Some(1), "aot {source} with {args:?}");
+        assert!(stdout(&out).is_empty(), "aot {source} with {args:?}");
+        let error = stderr(&out);
+        assert!(
+            error.contains(message),
+            "aot {source} with {args:?}: {error}"
+        );
+        assert!(!error.contains("panicked"), "aot {source} with {args:?}");
+    }
+}
+
+fn args(values: &[&str]) -> Args {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+/// Every divisor covers one power of two, one reciprocal case, the `c == 1`
+/// fold and the extremes of the 64-bit range, on negative and non-negative
+/// dividends. The expected values come from the host's truncating
+/// arithmetic, which is the semantics of the generated code.
+#[test]
+fn constant_divisors_match_host_arithmetic_on_edges() {
+    let dir = TempDir::new();
+    for c in [1i64, 2, 3, 17, 4096, 65537, i64::MAX] {
+        for (template, op) in [
+            ("fn main() i64 { arg(0) / C }", "div"),
+            ("fn main() i64 { arg(0) % C }", "rem"),
+        ] {
+            let source = template.replace('C', &c.to_string());
+            let mut arg_lists = Vec::new();
+            let mut expected = Vec::new();
+            for a in [i64::MIN, -c, -1, 0, 1, c - 1, c, 123456789, i64::MAX] {
+                arg_lists.push(vec![a.to_string()]);
+                let want = if op == "div" { a / c } else { a % c };
+                expected.push(want);
+            }
+            assert_backends_print_per_arg(&dir, &source, &arg_lists, &expected);
+        }
+    }
+}
+
+/// Divisors that can trap keep the checked-division blocks, so every
+/// diagnostic is still produced for literal and runtime divisors.
+#[test]
+fn division_traps_remain_runtime_diagnostics() {
+    let dir = TempDir::new();
+    assert_backends_error_per_arg(
+        &dir,
+        "fn main() i64 { arg(0) / 0 }",
+        &[args(&["5"]), args(&["0"]), args(&["-3"])],
+        "division by zero",
+    );
+    let dir = TempDir::new();
+    assert_backends_error_per_arg(
+        &dir,
+        "fn main() i64 { arg(0) % 0 }",
+        &[args(&["5"]), args(&["-1"])],
+        "division by zero",
+    );
+    let dir = TempDir::new();
+    assert_backends_error_per_arg(
+        &dir,
+        "fn main() i64 { -9223372036854775808 / -1 }",
+        &[args(&["0"])],
+        "integer division overflow",
+    );
+    let dir = TempDir::new();
+    assert_backends_error_per_arg(
+        &dir,
+        "fn main() i64 { arg(0) / -1 }",
+        &[args(&["-9223372036854775808"])],
+        "integer division overflow",
+    );
+    let dir = TempDir::new();
+    assert_backends_error_per_arg(
+        &dir,
+        "fn main() i64 { arg(0) % -1 }",
+        &[args(&["-9223372036854775808"])],
+        "integer division overflow",
+    );
+    // Runtime divisors are never strength-reduced, so their traps and their
+    // truncating results both stay exact.
+    let dir = TempDir::new();
+    assert_backends_error_per_arg(
+        &dir,
+        "fn main() i64 { arg(0) / arg(1) }",
+        &[args(&["5", "0"])],
+        "division by zero",
+    );
+    let dir = TempDir::new();
+    assert_backends_error_per_arg(
+        &dir,
+        "fn main() i64 { arg(0) / arg(1) }",
+        &[args(&["-9223372036854775808", "-1"])],
+        "integer division overflow",
+    );
+    let dir = TempDir::new();
+    assert_backends_print_per_arg(
+        &dir,
+        "fn main() i64 { arg(0) / arg(1) + arg(0) % arg(1) }",
+        &[
+            args(&["7", "2"]),
+            args(&["-7", "2"]),
+            args(&["9", "-4"]),
+            args(&["-9", "-4"]),
+        ],
+        &[4, -4, -1, 1],
+    );
+}
+
+/// The inlined buffer checks accept the exact in-bounds range and delegate
+/// every failure to the runtime helper with its unchanged diagnostics.
+#[test]
+fn buffer_access_keeps_exact_bounds() {
+    let dir = TempDir::new();
+    let source = "fn main() i64 {
+        let n = arg(0);
+        mut b = buffer(n, 0);
+        b[0] = 17;
+        b[n - 1] = 23;
+        b[0] + b[n - 1] + len(b)
+    }";
+    assert_backends_print_per_arg(
+        &dir,
+        source,
+        &[args(&["1"]), args(&["2"]), args(&["5"]), args(&["9"])],
+        &[47, 42, 45, 49],
+    );
+
+    let dir = TempDir::new();
+    let source = "fn main() i64 {
+        let n = arg(0);
+        mut b = buffer(n, 7);
+        mut sum = 0;
+        for i in 0..n {
+            b[i] = i % 17 - i / 23;
+            sum = sum + b[i]
+        }
+        sum
+    }";
+    let cases = [1i64, 2, 17, 64, 1000];
+    let arg_lists: Vec<Args> = cases.iter().map(|n| vec![n.to_string()]).collect();
+    let expected: Vec<i64> = cases
+        .iter()
+        .map(|&n| (0..n).map(|i| i % 17 - i / 23).sum())
+        .collect();
+    assert_backends_print_per_arg(&dir, source, &arg_lists, &expected);
+}
+
+#[test]
+fn buffer_out_of_bounds_stays_a_runtime_diagnostic() {
+    let dir = TempDir::new();
+    assert_backends_error_per_arg(
+        &dir,
+        "fn main() i64 { let b = buffer(arg(0), 0); b[arg(0)] }",
+        &[args(&["5"]), args(&["1"]), args(&["0"])],
+        "index out of bounds",
+    );
+    let dir = TempDir::new();
+    assert_backends_error_per_arg(
+        &dir,
+        "fn main() i64 { let b = buffer(arg(0), 0); b[-1] }",
+        &[args(&["5"])],
+        "index out of bounds",
+    );
+    let dir = TempDir::new();
+    assert_backends_error_per_arg(
+        &dir,
+        "fn main() i64 { mut b = buffer(arg(0), 0); b[arg(0)] = 9; 1 }",
+        &[args(&["5"]), args(&["0"])],
+        "index out of bounds",
+    );
+    // An empty buffer has no valid index, including zero.
+    let dir = TempDir::new();
+    assert_backends_error_per_arg(
+        &dir,
+        "fn main() i64 { let b = buffer(0, 0); b[0] }",
+        &[args(&["0"])],
+        "index out of bounds",
+    );
+    // The last valid index is accepted by both the fast path and the checks.
+    let dir = TempDir::new();
+    assert_backends_print_per_arg(
+        &dir,
+        "fn main() i64 { mut b = buffer(4, 0); b[3] = 41; b[3] }",
+        &[args(&["0"])],
+        &[41],
+    );
+}
+
+/// A whole numeric program on runtime inputs, differentially checked against
+/// the same computation written directly against host arithmetic.
+#[test]
+fn numeric_loops_match_the_host_on_runtime_inputs() {
+    let dir = TempDir::new();
+    let source = "fn dot(a, b [i64]) i64 {
+        mut sum = 0;
+        for i in 0..len(a) {
+            sum = sum + a[i] * b[i]
+        }
+        sum
+    }
+    fn main() i64 {
+        let n = arg(0);
+        mut a = buffer(n, 0);
+        mut b = buffer(n, 0);
+        for i in 0..n {
+            a[i] = i % 17;
+            b[i] = i % 23
+        }
+        dot(a, b)
+    }";
+    let cases = [1i64, 2, 17, 256, 1000];
+    let arg_lists: Vec<Args> = cases.iter().map(|n| vec![n.to_string()]).collect();
+    let expected: Vec<i64> = cases
+        .iter()
+        .map(|&n| (0..n).map(|i| (i % 17) * (i % 23)).sum())
+        .collect();
+    assert_backends_print_per_arg(&dir, source, &arg_lists, &expected);
+}
