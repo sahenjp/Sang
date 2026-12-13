@@ -1,0 +1,31 @@
+# A stateful effect whose state evolves from the loop counter and starts from
+# the seed, so the handler is called a run-time number of times with run-time
+# values.
+effect State {
+    op get() i64
+    op set(value i64) i64
+}
+
+fn step(n, k i64) i64 !State {
+    let current = perform State::get();
+    perform State::set((current + n) % k)
+}
+
+fn main() i64 {
+    let n = arg(0);
+    let seed = arg(1);
+    let k = seed % 50 + 50;
+    mut total = seed;
+    mut i = 0;
+    while i < n {
+        handle {
+            step(i + 1, k)
+            perform State::get()
+        } with {
+            State::get() => resume(total),
+            State::set(value) => { total = value; resume(0) }
+        }
+        i = i + 1
+    }
+    total
+}

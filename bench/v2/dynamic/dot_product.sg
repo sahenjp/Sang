@@ -1,0 +1,21 @@
+# Dot product of two buffers whose length and contents depend on command-line
+# arguments, so the length is unknown until run time.
+fn dot(a, b [i64]) i64 {
+    mut sum = 0;
+    for i in 0..len(a) {
+        sum = sum + a[i] * b[i]
+    }
+    sum
+}
+
+fn main() i64 {
+    let n = arg(0);
+    let seed = arg(1);
+    mut a = buffer(n, 0);
+    mut b = buffer(n, 0);
+    for i in 0..n {
+        a[i] = (i + seed) % 17;
+        b[i] = (i * 3 + seed) % 23
+    }
+    dot(a, b)
+}
