@@ -203,7 +203,17 @@ pub fn compile_function<M: Backend>(
         let mut values: HashMap<ValueId, ir::Value> = HashMap::new();
         let constants = numeric::constant_values(function);
         let invariant_divisors = invariant_div::entry_divisors(function);
+        // One preparation per defining block, ahead of every loop that uses
+        // the divisor; operations key their lookup by their own operand id.
+        let mut divisor_sites: BTreeMap<usize, Vec<(ValueId, ValueId)>> = BTreeMap::new();
+        for (operand, site) in &invariant_divisors {
+            divisor_sites
+                .entry(site.block)
+                .or_default()
+                .push((*operand, site.value));
+        }
         let mut prepared = HashMap::new();
+        let mut prepared_values = HashMap::new();
         for (block_index, mir_block) in function.blocks.iter().enumerate() {
             for param in &mir_block.params {
                 let ty = function
@@ -740,9 +750,12 @@ pub fn compile_function<M: Backend>(
                     }
                 }
             }
-            if block_index == 0 && !invariant_divisors.is_empty() {
-                for &id in &invariant_divisors {
-                    prepared.insert(id, invariant_div::prepare(&mut builder, values[&id]));
+            if let Some(sites) = divisor_sites.get(&block_index) {
+                for &(operand, value) in sites {
+                    let divisor = prepared_values
+                        .entry(value)
+                        .or_insert_with(|| invariant_div::prepare(&mut builder, values[&value]));
+                    prepared.insert(operand, divisor.clone());
                 }
             }
             match mir_block

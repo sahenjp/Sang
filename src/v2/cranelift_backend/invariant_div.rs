@@ -1,12 +1,13 @@
-//! Strength reduction for a runtime divisor defined in the function entry
-//! and reused by a loop. The entry computes one multiplier per SSA value.
+//! Strength reduction for a runtime divisor that is invariant inside a loop
+//! and reused by one of its divisions. The block that defines the divisor
+//! computes one multiplier per SSA value, ahead of the loop.
 //! The checked MIR still diagnoses zero and MIN/-1 at the original operation.
 
-use crate::v2::mir::{BlockId, MirFunction, MirInst, ValueId};
+use crate::v2::mir::{BlockId, MirFunction, MirInst, Terminator, ValueId};
 use crate::v2::syntax::BinOp;
 use cranelift_codegen::ir::{self, condcodes::IntCC, types, InstBuilder};
 use cranelift_frontend::FunctionBuilder;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn is_cyclic(function: &MirFunction, start: BlockId) -> bool {
     let mut visited = vec![false; function.blocks.len()];
@@ -27,41 +28,162 @@ fn is_cyclic(function: &MirFunction, start: BlockId) -> bool {
     false
 }
 
-pub(super) fn entry_divisors(function: &MirFunction) -> BTreeSet<ValueId> {
-    let entry = &function.blocks[0];
-    let available: HashSet<_> = entry
-        .params
-        .iter()
-        .copied()
-        .chain(
-            entry
-                .instructions
-                .iter()
-                .filter(|inst| !matches!(inst, MirInst::Const { .. }))
-                .filter_map(MirInst::destination),
-        )
+/// One edge of the CFG: a target block and the arguments it receives.
+fn edges(terminator: &Terminator) -> Vec<(BlockId, &[ValueId])> {
+    match terminator {
+        Terminator::Jump { target, args } => vec![(*target, args)],
+        Terminator::Branch {
+            then_target,
+            then_args,
+            else_target,
+            else_args,
+            ..
+        } => vec![(*then_target, then_args), (*else_target, else_args)],
+        Terminator::Return { .. } | Terminator::RuntimeError { .. } | Terminator::Propagate => {
+            Vec::new()
+        }
+    }
+}
+
+/// Maps every block parameter that all predecessors feed with the same value
+/// to that value, so a loop-carried operand written as a block parameter is
+/// recognized as the preheader value it forwards.
+fn uniform_params(function: &MirFunction) -> HashMap<ValueId, ValueId> {
+    let mut forward: HashMap<ValueId, ValueId> = HashMap::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        for (position, &param) in block.params.iter().enumerate() {
+            let mut common: Option<ValueId> = None;
+            let mut fed = false;
+            for other in &function.blocks {
+                if let Some(terminator) = &other.terminator {
+                    for (target, args) in edges(terminator) {
+                        if target != index {
+                            continue;
+                        }
+                        match args.get(position).copied() {
+                            Some(arg) => {
+                                fed = true;
+                                match common {
+                                    None => common = Some(arg),
+                                    Some(value) if value == arg => {}
+                                    _ => common = None,
+                                }
+                            }
+                            None => common = None,
+                        }
+                    }
+                }
+            }
+            if fed {
+                if let Some(value) = common {
+                    if value != param {
+                        forward.insert(param, value);
+                    }
+                }
+            }
+        }
+    }
+    // Resolve chains of forwarded parameters to the value they carry.
+    let mut resolved = forward.clone();
+    loop {
+        let mut changed = false;
+        for (param, value) in &forward {
+            let mut target = *value;
+            let mut steps = 0;
+            while let Some(&next) = forward.get(&target) {
+                if next == target || steps > forward.len() {
+                    break;
+                }
+                target = next;
+                steps += 1;
+            }
+            if resolved.get(param) != Some(&target) {
+                resolved.insert(*param, target);
+                changed = true;
+            }
+        }
+        if !changed {
+            return resolved;
+        }
+    }
+}
+
+/// Where one recognized divisor is prepared: the block that defines the
+/// value it forwards, and the value itself.
+pub(super) struct DivisorSite {
+    pub(super) block: BlockId,
+    pub(super) value: ValueId,
+}
+
+/// Every division or remainder inside a loop whose divisor is invariant there:
+/// defined outside every loop, or forwarded unchanged through block
+/// parameters. The map is keyed by the operand id the operation uses.
+pub(super) fn entry_divisors(function: &MirFunction) -> BTreeMap<ValueId, DivisorSite> {
+    let cyclic: Vec<bool> = (0..function.blocks.len())
+        .map(|id| is_cyclic(function, id))
         .collect();
-    let mut divisors = BTreeSet::new();
+    // Definition block of every value; entry parameters count as defined by
+    // the entry block.
+    let mut definition: HashMap<ValueId, BlockId> = HashMap::new();
+    if let Some(entry) = function.blocks.first() {
+        for &param in &entry.params {
+            definition.insert(param, 0);
+        }
+    }
+    for (id, block) in function.blocks.iter().enumerate() {
+        for inst in &block.instructions {
+            if let Some(dst) = inst.destination() {
+                definition.insert(dst, id);
+            }
+        }
+    }
+    let forwarded = uniform_params(function);
+    let resolve = |value: ValueId| forwarded.get(&value).copied().unwrap_or(value);
+    // Values a loop cannot redefine: literals stay on the constant-divisor
+    // path, so only non-`Const` definitions outside every loop qualify, plus
+    // the entry parameters, which are function inputs.
+    let mut literals = HashSet::new();
+    for block in &function.blocks {
+        for inst in &block.instructions {
+            if let MirInst::Const { dst, .. } = inst {
+                literals.insert(*dst);
+            }
+        }
+    }
+    let mut invariant: HashMap<ValueId, BlockId> = HashMap::new();
+    if let Some(entry) = function.blocks.first() {
+        for &param in &entry.params {
+            invariant.insert(param, 0);
+        }
+    }
+    for (value, &block) in &definition {
+        if !cyclic[block] && !literals.contains(value) {
+            invariant.insert(*value, block);
+        }
+    }
+    let mut divisors = BTreeMap::new();
     for (id, block) in function.blocks.iter().enumerate().skip(1) {
-        let mut candidates = block
-            .instructions
-            .iter()
-            .filter_map(|inst| match inst {
-                MirInst::Binary {
-                    op: BinOp::Div | BinOp::Rem,
-                    right,
-                    ..
-                } if available.contains(right) => Some(*right),
-                _ => None,
-            })
-            .peekable();
-        if candidates.peek().is_some() && is_cyclic(function, id) {
-            divisors.extend(candidates);
+        if !cyclic[id] {
+            continue;
+        }
+        for inst in &block.instructions {
+            if let MirInst::Binary {
+                op: BinOp::Div | BinOp::Rem,
+                right,
+                ..
+            } = inst
+            {
+                let value = resolve(*right);
+                if let Some(&def) = invariant.get(&value) {
+                    divisors.insert(*right, DivisorSite { block: def, value });
+                }
+            }
         }
     }
     divisors
 }
 
+#[derive(Clone)]
 pub(super) struct Divisor {
     magnitude: ir::Value,
     multiplier: ir::Value,

@@ -165,15 +165,26 @@ fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
         aot_native::PRINT_RESULT_DEFINE,
         u8::from(!analysis.hir.writes_bytes)
     );
-    let status = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
-        .args(["-std=c11", "-O2"])
-        .arg(&print_result)
-        .arg(&runtime_file)
-        .arg(&object_file)
-        .arg("-o")
-        .arg(&staged_output)
-        .status()
-        .map_err(|e| format!("native linker: {e}"))?;
+    let linker = || std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    // A static link skips the dynamic loader's relocation work at startup,
+    // which every AOT binary pays on every run. Hosts without a static libc
+    // fall back to the default dynamic link, so a missing libc.a is not an
+    // error; a genuine failure is reported by the second attempt.
+    let link = |extra: &[&str]| {
+        Command::new(linker())
+            .args(["-std=c11", "-O2"])
+            .args(extra)
+            .arg(&print_result)
+            .arg(&runtime_file)
+            .arg(&object_file)
+            .arg("-o")
+            .arg(&staged_output)
+            .status()
+    };
+    let status = match link(&["-static"]) {
+        Ok(status) if status.success() => status,
+        _ => link(&[]).map_err(|e| format!("native linker: {e}"))?,
+    };
     if !status.success() {
         return Err("native link failed".into());
     }
