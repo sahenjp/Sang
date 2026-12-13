@@ -1,0 +1,14 @@
+fn main() i64 {
+    let n = arg(0);
+    mut a = buffer(n, 0);
+    mut b = buffer(n, 0);
+    mut s = 0;
+    for i in 0..n {
+        a[i] = i % 17;
+        b[i] = i % 23;
+    }
+    for i in 0..n {
+        s = s + a[i] * b[i];
+    }
+    s
+}

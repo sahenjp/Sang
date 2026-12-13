@@ -1,0 +1,8 @@
+fn main() i64 {
+    let n = arg(0);
+    mut s = 1;
+    for i in 0..n {
+        s = (s * 48271 + i) % 2147483647;
+    }
+    s
+}
