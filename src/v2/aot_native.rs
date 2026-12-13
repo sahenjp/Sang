@@ -9,7 +9,7 @@ use super::mir::MirProgram;
 use cranelift_codegen::ir::{types, InstBuilder};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilder;
-use cranelift_module::{default_libcall_names, DataDescription, FuncId, Linkage, Module};
+use cranelift_module::{default_libcall_names, DataDescription, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -24,11 +24,6 @@ pub const RUNTIME_SOURCE: &str = include_str!("runtime_native.c");
 pub const PRINT_RESULT_DEFINE: &str = "SANG_PRINT_RESULT";
 
 impl Backend for ObjectModule {
-    fn extern_is_resolvable(&self, _id: FuncId) -> bool {
-        // An object file carries an undefined symbol; the linker answers.
-        true
-    }
-
     fn cstr_address(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
@@ -80,7 +75,7 @@ pub fn compile_object(program: &MirProgram) -> Result<Vec<u8>> {
 
     let mut ids = HashMap::new();
     cranelift_backend::declare_runtime(&mut module, &mut ids)?;
-    cranelift_backend::declare_externs(&mut module, program, &mut ids, Linkage::Import)?;
+    cranelift_backend::declare_externs(&mut module, &program.externs, &mut ids, Linkage::Import)?;
     let signatures =
         cranelift_backend::declare_program(&mut module, program, &mut ids, object_symbol)?;
     cranelift_backend::compile_program(&mut module, program, &ids, &signatures)?;

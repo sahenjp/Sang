@@ -28,6 +28,12 @@ fn is_word(kind: TokenKind) -> bool {
             | TokenKind::Struct
             | TokenKind::Enum
             | TokenKind::Match
+            | TokenKind::Effect
+            | TokenKind::Op
+            | TokenKind::Perform
+            | TokenKind::Handle
+            | TokenKind::With
+            | TokenKind::Resume
             | TokenKind::Let
             | TokenKind::Mut
             | TokenKind::While
@@ -149,6 +155,18 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
             collect_expr_semicolons(base, insert);
             collect_expr_semicolons(index, insert);
         }
+        ExprKind::Perform(_, _, args) => {
+            for arg in args {
+                collect_expr_semicolons(arg, insert);
+            }
+        }
+        ExprKind::Handle(body, arms) => {
+            collect_block_semicolons(body, insert);
+            for arm in arms {
+                collect_block_semicolons(&arm.body, insert);
+            }
+        }
+        ExprKind::Resume(value) => collect_expr_semicolons(value, insert),
         ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::CStr(_) | ExprKind::Var(_) => {}
     }
 }
@@ -233,6 +251,9 @@ pub fn format(parsed: &Parsed) -> String {
                 | NodeKind::Function
                 | NodeKind::StructDef
                 | NodeKind::EnumDef
+                | NodeKind::EffectDef
+                | NodeKind::OpDef
+                | NodeKind::HandleArm
         ) {
             starts.push(node.span.start);
         }
@@ -301,11 +322,13 @@ pub fn format(parsed: &Parsed) -> String {
                 if depth == 0
                     && matches!(
                         next_significant,
-                        Some(TokenKind::Fn | TokenKind::Struct | TokenKind::Enum)
+                        Some(
+                            TokenKind::Fn | TokenKind::Struct | TokenKind::Enum | TokenKind::Effect
+                        )
                     )
                 {
                     out.push_str("\n\n");
-                } else if next_significant == Some(TokenKind::Else) {
+                } else if matches!(next_significant, Some(TokenKind::Else | TokenKind::With)) {
                     out.push(' ');
                 }
             }
@@ -335,6 +358,13 @@ pub fn format(parsed: &Parsed) -> String {
             TokenKind::DotDot | TokenKind::Dot | TokenKind::ColonColon => {
                 indent(&mut out, depth);
                 out.push_str(&token.text);
+            }
+            TokenKind::Bang => {
+                indent(&mut out, depth);
+                if !out.ends_with(' ') && !out.ends_with('\n') && !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push('!');
             }
             kind if is_operator(kind) && tight_angles.contains(&index) => {
                 if kind == TokenKind::Gt {
@@ -416,6 +446,7 @@ pub fn format(parsed: &Parsed) -> String {
                 && !matches!(
                     next_significant,
                     Some(TokenKind::Else)
+                        | Some(TokenKind::With)
                         | Some(TokenKind::Comma)
                         | Some(TokenKind::Dot)
                         | Some(TokenKind::RParen)

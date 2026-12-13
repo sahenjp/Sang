@@ -1,10 +1,13 @@
 use super::cranelift_backend::{
     self, Backend, ARG_SYMBOL, BUFFER_ALLOC_SYMBOL, BUFFER_FREE_SYMBOL, BUFFER_LEN_SYMBOL,
-    BUFFER_LOAD_SYMBOL, BUFFER_STORE_SYMBOL, CALL_STACK_BUDGET_BYTES, READ_BYTE_SYMBOL,
-    RUNTIME_ERROR_CALL_DEPTH, RUNTIME_ERROR_SYMBOL, WRITE_BYTE_SYMBOL,
+    BUFFER_LOAD_SYMBOL, BUFFER_STORE_SYMBOL, CALL_STACK_BUDGET_BYTES, EFFECT_ABORT_SYMBOL,
+    EFFECT_FIND_SYMBOL, EFFECT_PENDING_SYMBOL, EFFECT_POP_SYMBOL, EFFECT_PUSH_SYMBOL,
+    EFFECT_TAKE_SYMBOL, READ_BYTE_SYMBOL, RUNTIME_ERROR_CALL_DEPTH, RUNTIME_ERROR_SYMBOL,
+    RUNTIME_ERROR_UNHANDLED_EFFECT, WRITE_BYTE_SYMBOL,
 };
 use super::error::{Error, Result};
-use super::hir::HirProgram;
+use super::hir::{ExternSignature, HirProgram};
+use super::hir::{FRAME_EFFECT_WORD, FRAME_PREV_WORD};
 use super::mir::MirProgram;
 use cranelift_codegen::ir::{self, types, InstBuilder};
 use cranelift_codegen::settings::{self, Configurable};
@@ -13,6 +16,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::io::{self, Read, Write};
 
@@ -20,11 +24,89 @@ thread_local! {
     static JIT_ARGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
+/// One dynamic handler stack per thread, so parallel tests never see each
+/// other's frames. Frames themselves live in the JIT'd function's stack.
+#[derive(Default)]
+struct HandlerState {
+    head: i64,
+    abort_frame: i64,
+    abort_value: i64,
+}
+
+thread_local! {
+    static HANDLERS: RefCell<HandlerState> = RefCell::new(HandlerState::default());
+}
+
+/// Reads or writes one word of a handler frame the JIT'd code allocated.
+///
+/// # Safety
+/// `frame` must be a live handler frame created by `HandlerEnter` in a
+/// function that is still executing on this thread.
+unsafe fn frame_word(frame: i64, word: usize) -> *mut i64 {
+    unsafe { (frame as *mut i64).add(word) }
+}
+
+extern "C" fn sangc_effect_push(frame: i64) {
+    HANDLERS.with(|state| {
+        let mut state = state.borrow_mut();
+        // SAFETY: the caller allocated this frame in its own stack.
+        unsafe { frame_word(frame, FRAME_PREV_WORD).write(state.head) };
+        state.head = frame;
+    });
+}
+
+extern "C" fn sangc_effect_pop(frame: i64) {
+    HANDLERS.with(|state| {
+        let mut state = state.borrow_mut();
+        // SAFETY: the frame was pushed by `sangc_effect_push` and is still live.
+        state.head = unsafe { frame_word(frame, FRAME_PREV_WORD).read() };
+    });
+}
+
+extern "C" fn sangc_effect_find(effect: i64) -> i64 {
+    HANDLERS.with(|state| {
+        let state = state.borrow();
+        let mut frame = state.head;
+        while frame != 0 {
+            // SAFETY: every frame on the chain is live for the enclosing call.
+            let found = unsafe { frame_word(frame, FRAME_EFFECT_WORD).read() };
+            if found == effect {
+                return frame;
+            }
+            frame = unsafe { frame_word(frame, FRAME_PREV_WORD).read() };
+        }
+        0
+    })
+}
+
+extern "C" fn sangc_effect_pending() -> i64 {
+    HANDLERS.with(|state| state.borrow().abort_frame)
+}
+
+extern "C" fn sangc_effect_abort(frame: i64, value: i64) {
+    HANDLERS.with(|state| {
+        let mut state = state.borrow_mut();
+        state.abort_frame = frame;
+        state.abort_value = value;
+    });
+}
+
+extern "C" fn sangc_effect_take() -> i64 {
+    HANDLERS.with(|state| {
+        let mut state = state.borrow_mut();
+        let value = state.abort_value;
+        state.abort_frame = 0;
+        state.abort_value = 0;
+        value
+    })
+}
+
 extern "C" fn sangc_runtime_error(code: i64) {
     match code {
         1 => eprintln!("sang runtime error: division by zero"),
         2 => eprintln!("sang runtime error: integer division overflow"),
         RUNTIME_ERROR_CALL_DEPTH => eprintln!("sang runtime error: maximum call depth exceeded"),
+        RUNTIME_ERROR_UNHANDLED_EFFECT => eprintln!("sang runtime error: unhandled effect"),
         _ => eprintln!("sang runtime error: unknown runtime error {code}"),
     }
     std::process::exit(1);
@@ -173,10 +255,6 @@ extern "C" fn sangc_arg(index: i64) -> i64 {
 }
 
 impl Backend for JITModule {
-    fn extern_is_resolvable(&self, id: FuncId) -> bool {
-        !JITModule::get_address(self, &id.into()).is_null()
-    }
-
     fn cstr_address(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
@@ -187,7 +265,9 @@ impl Backend for JITModule {
     }
 }
 
-fn compile(program: &MirProgram) -> Result<(JITModule, FuncId)> {
+fn prepare_module(
+    externs: &BTreeMap<String, ExternSignature>,
+) -> Result<(JITModule, HashMap<String, FuncId>)> {
     let mut flags = settings::builder();
     flags
         .set("use_colocated_libcalls", "false")
@@ -210,13 +290,29 @@ fn compile(program: &MirProgram) -> Result<(JITModule, FuncId)> {
     jit_builder.symbol(READ_BYTE_SYMBOL, sangc_read_byte as *const u8);
     jit_builder.symbol(WRITE_BYTE_SYMBOL, sangc_write_byte as *const u8);
     jit_builder.symbol(ARG_SYMBOL, sangc_arg as *const u8);
+    jit_builder.symbol(EFFECT_PUSH_SYMBOL, sangc_effect_push as *const u8);
+    jit_builder.symbol(EFFECT_POP_SYMBOL, sangc_effect_pop as *const u8);
+    jit_builder.symbol(EFFECT_FIND_SYMBOL, sangc_effect_find as *const u8);
+    jit_builder.symbol(EFFECT_PENDING_SYMBOL, sangc_effect_pending as *const u8);
+    jit_builder.symbol(EFFECT_ABORT_SYMBOL, sangc_effect_abort as *const u8);
+    jit_builder.symbol(EFFECT_TAKE_SYMBOL, sangc_effect_take as *const u8);
     let mut module = JITModule::new(jit_builder);
 
-    let mut ids = std::collections::HashMap::new();
+    let mut ids = HashMap::new();
     cranelift_backend::declare_runtime(&mut module, &mut ids)?;
     // An unresolved Import panics during relocation. Preemptible uses the
-    // same process lookup but lets `extern_is_resolvable` diagnose it first.
-    cranelift_backend::declare_externs(&mut module, program, &mut ids, Linkage::Preemptible)?;
+    // same process lookup but lets us diagnose a missing symbol first.
+    cranelift_backend::declare_externs(&mut module, externs, &mut ids, Linkage::Preemptible)?;
+    for name in externs.keys() {
+        if module.get_address(&ids[name].into()).is_null() {
+            return Err(Error::new(format!("unresolved extern C symbol {name}")));
+        }
+    }
+    Ok((module, ids))
+}
+
+fn compile(program: &MirProgram) -> Result<(JITModule, FuncId)> {
+    let (mut module, mut ids) = prepare_module(&program.externs)?;
     let signatures = cranelift_backend::declare_program(&mut module, program, &mut ids, |name| {
         (name.to_owned(), Linkage::Local)
     })?;
@@ -236,42 +332,17 @@ pub fn compile_check(program: &MirProgram) -> Result<()> {
     compile(program).map(|_| ())
 }
 
-/// Resolve every extern symbol the program calls, whether or not `main` can
-/// reach the caller. Both backends bind these names at link time, so one
-/// lookup keeps `check`, `run` and `build` in agreement instead of letting the
-/// native optimizer drop an unreachable caller and hide a missing symbol.
+/// Validate imports without compiling or executing any Sang function.
 pub fn check_externs(program: &HirProgram) -> Result<()> {
-    for name in program.called_externs() {
-        if !symbol_is_resolvable(name) {
-            return Err(Error::new(format!("unresolved extern C symbol {name}")));
-        }
+    check_imports(&program.required_externs())
+}
+
+/// Native builds use the same symbol lookup as the JIT, before linking.
+pub(super) fn check_imports(externs: &BTreeMap<String, ExternSignature>) -> Result<()> {
+    if !externs.is_empty() {
+        prepare_module(externs)?;
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn symbol_is_resolvable(name: &str) -> bool {
-    use std::ffi::{c_char, c_void};
-    // glibc and musl spell the default handle as a null pointer; Darwin uses -2.
-    #[cfg(target_os = "macos")]
-    let handle = -2isize as *mut c_void;
-    #[cfg(not(target_os = "macos"))]
-    let handle = std::ptr::null_mut();
-    extern "C" {
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-    let Ok(name) = CString::new(name) else {
-        return false;
-    };
-    // SAFETY: `handle` is the platform default handle and `name` is a live
-    // NUL-terminated string; dlsym only reads both.
-    !unsafe { dlsym(handle, name.as_ptr()) }.is_null()
-}
-
-/// Non-unix hosts expose no process symbol table; the platform linker decides.
-#[cfg(not(unix))]
-fn symbol_is_resolvable(_name: &str) -> bool {
-    true
 }
 
 /// Compile all functions to native code with Cranelift and execute `main`.

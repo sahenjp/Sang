@@ -1,5 +1,8 @@
 use super::error::{Error, Result};
-use super::hir::{CType, Structs, Type};
+use super::hir::{
+    CType, ExternSignature, Structs, Type, FRAME_CAPTURE_BASE, FRAME_EFFECT_WORD, FRAME_SITE_WORD,
+    FRAME_TAG_WORD, FRAME_VALUE_WORD,
+};
 use super::mir::{MirFunction, MirInst, MirProgram, Terminator, ValueId};
 use super::syntax::{BinOp, UnaryOp};
 use cranelift_codegen::ir;
@@ -7,7 +10,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, UserFuncName};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId, Linkage, Module};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 
 pub const RUNTIME_ERROR_SYMBOL: &str = "sangc_v2_rt_error";
@@ -19,8 +22,15 @@ pub const BUFFER_FREE_SYMBOL: &str = "sangc_v2_rt_buffer_free";
 pub const READ_BYTE_SYMBOL: &str = "sangc_v2_rt_read_byte";
 pub const WRITE_BYTE_SYMBOL: &str = "sangc_v2_rt_write_byte";
 pub const ARG_SYMBOL: &str = "sangc_v2_rt_arg";
+pub const EFFECT_PUSH_SYMBOL: &str = "sangc_v2_rt_effect_push";
+pub const EFFECT_POP_SYMBOL: &str = "sangc_v2_rt_effect_pop";
+pub const EFFECT_FIND_SYMBOL: &str = "sangc_v2_rt_effect_find";
+pub const EFFECT_PENDING_SYMBOL: &str = "sangc_v2_rt_effect_pending";
+pub const EFFECT_ABORT_SYMBOL: &str = "sangc_v2_rt_effect_abort";
+pub const EFFECT_TAKE_SYMBOL: &str = "sangc_v2_rt_effect_take";
 
 pub const RUNTIME_ERROR_CALL_DEPTH: i64 = 3;
+pub const RUNTIME_ERROR_UNHANDLED_EFFECT: i64 = 4;
 pub const CALL_STACK_BUDGET_BYTES: i64 = 2 * 1024 * 1024;
 
 const FRAME_BASE_BYTES: i64 = 256;
@@ -29,11 +39,6 @@ const FRAME_BYTES_PER_SLOT: i64 = 8;
 /// Host behaviour that differs between the JIT and the object backends while
 /// the MIR lowering itself stays identical.
 pub trait Backend: Module {
-    /// Whether an imported symbol already has a usable address. The JIT can
-    /// answer this from the process symbol table; an object file leaves the
-    /// question to the linker.
-    fn extern_is_resolvable(&self, id: FuncId) -> bool;
-
     /// Materializes a NUL-terminated literal that the emitted code can pass to
     /// C functions. The JIT borrows the MIR-owned bytes; an object file needs
     /// its own copy because the image runs in a different process.
@@ -82,6 +87,7 @@ fn frame_cost(function: &MirFunction, structs: &Structs) -> i64 {
             MirInst::Call { args, dst, .. } => {
                 args.len() + 1 + usize::from(function.values[*dst].is_aggregate())
             }
+            MirInst::EffectDispatch { args, .. } => args.len() + 2,
             _ => 0,
         })
         .max()
@@ -397,11 +403,6 @@ pub fn compile_function<M: Backend>(
                             );
                         }
                         if let Some(external) = program.externs.get(callee) {
-                            if !module.extern_is_resolvable(callee_id) {
-                                return Err(Error::new(format!(
-                                    "unresolved extern C symbol {callee}"
-                                )));
-                            }
                             for (arg, ty) in call_args.iter_mut().zip(&external.params) {
                                 if *ty == CType::I32 {
                                     *arg = builder.ins().ireduce(types::I32, *arg);
@@ -565,6 +566,167 @@ pub fn compile_function<M: Backend>(
                             .ok_or_else(|| Error::new("internal arg without result"))?;
                         values.insert(*dst, result);
                     }
+                    MirInst::HandlerEnter {
+                        dst,
+                        effect,
+                        site,
+                        captures,
+                        ..
+                    } => {
+                        // The frame lives in this function's stack: the runtime
+                        // only links it, so entering a handler allocates nothing.
+                        let words = FRAME_CAPTURE_BASE + captures.len();
+                        let slot = builder.create_sized_stack_slot(ir::StackSlotData::new(
+                            ir::StackSlotKind::ExplicitSlot,
+                            (words * 8) as u32,
+                            3,
+                        ));
+                        let frame = builder.ins().stack_addr(types::I64, slot, 0);
+                        let flags = ir::MemFlagsData::new();
+                        let effect_id = builder.ins().iconst(types::I64, *effect as i64);
+                        builder.ins().store(
+                            flags,
+                            effect_id,
+                            frame,
+                            (FRAME_EFFECT_WORD * 8) as i32,
+                        );
+                        let site_id = builder.ins().iconst(types::I64, *site as i64);
+                        builder
+                            .ins()
+                            .store(flags, site_id, frame, (FRAME_SITE_WORD * 8) as i32);
+                        let clear = builder.ins().iconst(types::I64, 0);
+                        builder
+                            .ins()
+                            .store(flags, clear, frame, (FRAME_TAG_WORD * 8) as i32);
+                        builder
+                            .ins()
+                            .store(flags, clear, frame, (FRAME_VALUE_WORD * 8) as i32);
+                        for (index, capture) in captures.iter().enumerate() {
+                            let value = values
+                                .get(capture)
+                                .copied()
+                                .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                            builder.ins().store(
+                                flags,
+                                value,
+                                frame,
+                                ((FRAME_CAPTURE_BASE + index) * 8) as i32,
+                            );
+                        }
+                        let push = runtime_ref(module, &mut builder, ids, EFFECT_PUSH_SYMBOL)?;
+                        builder.ins().call(push, &[frame]);
+                        values.insert(*dst, frame);
+                    }
+                    MirInst::HandlerExit { frame } => {
+                        let frame = values
+                            .get(frame)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let pop = runtime_ref(module, &mut builder, ids, EFFECT_POP_SYMBOL)?;
+                        builder.ins().call(pop, &[frame]);
+                    }
+                    MirInst::EffectFind { dst, effect } => {
+                        let effect_id = builder.ins().iconst(types::I64, *effect as i64);
+                        let find = runtime_ref(module, &mut builder, ids, EFFECT_FIND_SYMBOL)?;
+                        let call = builder.ins().call(find, &[effect_id]);
+                        let result =
+                            builder.inst_results(call).first().copied().ok_or_else(|| {
+                                Error::new("internal effect lookup without result")
+                            })?;
+                        values.insert(*dst, result);
+                    }
+                    MirInst::EffectPending { dst } => {
+                        let pending =
+                            runtime_ref(module, &mut builder, ids, EFFECT_PENDING_SYMBOL)?;
+                        let call = builder.ins().call(pending, &[]);
+                        let result = builder
+                            .inst_results(call)
+                            .first()
+                            .copied()
+                            .ok_or_else(|| Error::new("internal abort state without result"))?;
+                        values.insert(*dst, result);
+                    }
+                    MirInst::EffectTake { dst } => {
+                        let take = runtime_ref(module, &mut builder, ids, EFFECT_TAKE_SYMBOL)?;
+                        let call = builder.ins().call(take, &[]);
+                        let result =
+                            builder.inst_results(call).first().copied().ok_or_else(|| {
+                                Error::new("internal abort payload without result")
+                            })?;
+                        values.insert(*dst, result);
+                    }
+                    MirInst::EffectAbort { frame, value } => {
+                        let frame = values
+                            .get(frame)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let value = values
+                            .get(value)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let abort = runtime_ref(module, &mut builder, ids, EFFECT_ABORT_SYMBOL)?;
+                        builder.ins().call(abort, &[frame, value]);
+                    }
+                    MirInst::EffectDispatch {
+                        frame,
+                        dispatch,
+                        args,
+                    } => {
+                        let callee_id = ids.get(dispatch).copied().ok_or_else(|| {
+                            Error::new("internal unknown effect dispatch function")
+                        })?;
+                        let dispatch_ref = module.declare_func_in_func(callee_id, builder.func);
+                        let mut call_args = Vec::with_capacity(args.len() + 2);
+                        call_args.push(
+                            values
+                                .get(frame)
+                                .copied()
+                                .ok_or_else(|| Error::new("internal unresolved MIR value"))?,
+                        );
+                        for arg in args {
+                            call_args.push(
+                                values
+                                    .get(arg)
+                                    .copied()
+                                    .ok_or_else(|| Error::new("internal unresolved MIR value"))?,
+                            );
+                        }
+                        call_args.push(fuel);
+                        builder.ins().call(dispatch_ref, &call_args);
+                    }
+                    MirInst::FrameLoad { dst, frame, offset } => {
+                        let frame = values
+                            .get(frame)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let value = builder.ins().load(
+                            types::I64,
+                            ir::MemFlagsData::new(),
+                            frame,
+                            (*offset * 8) as i32,
+                        );
+                        values.insert(*dst, value);
+                    }
+                    MirInst::FrameStore {
+                        frame,
+                        offset,
+                        value,
+                    } => {
+                        let frame = values
+                            .get(frame)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let value = values
+                            .get(value)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        builder.ins().store(
+                            ir::MemFlagsData::new(),
+                            value,
+                            frame,
+                            (*offset * 8) as i32,
+                        );
+                    }
                 }
             }
             match mir_block
@@ -631,6 +793,16 @@ pub fn compile_function<M: Backend>(
                     builder.ins().call(runtime, &[code]);
                     builder.ins().trap(ir::TrapCode::unwrap_user(1));
                 }
+                // An aborted handler leaves through the normal return; the
+                // runtime abort state tells each caller to keep unwinding.
+                Terminator::Propagate => {
+                    if result_ptr.is_some() {
+                        builder.ins().return_(&[]);
+                    } else {
+                        let zero = builder.ins().iconst(cl_type(function.return_type), 0);
+                        builder.ins().return_(&[zero]);
+                    }
+                }
                 Terminator::Return { value } => {
                     let value = values
                         .get(value)
@@ -687,17 +859,23 @@ pub fn declare_runtime<M: Module>(module: &mut M, ids: &mut HashMap<String, Func
     declare(READ_BYTE_SYMBOL, 0, true)?;
     declare(WRITE_BYTE_SYMBOL, 1, true)?;
     declare(ARG_SYMBOL, 1, true)?;
+    declare(EFFECT_PUSH_SYMBOL, 1, false)?;
+    declare(EFFECT_POP_SYMBOL, 1, false)?;
+    declare(EFFECT_FIND_SYMBOL, 1, true)?;
+    declare(EFFECT_PENDING_SYMBOL, 0, true)?;
+    declare(EFFECT_ABORT_SYMBOL, 2, false)?;
+    declare(EFFECT_TAKE_SYMBOL, 0, true)?;
     Ok(())
 }
 
-/// Declares every `extern "C"` symbol the program names.
+/// Declare imports in deterministic order, even if optimization removed a call.
 pub fn declare_externs<M: Module>(
     module: &mut M,
-    program: &MirProgram,
+    externs: &BTreeMap<String, ExternSignature>,
     ids: &mut HashMap<String, FuncId>,
     linkage: Linkage,
 ) -> Result<()> {
-    for (name, external) in &program.externs {
+    for (name, external) in externs {
         let abi_param = |ty: CType| match ty {
             CType::I32 => AbiParam::new(types::I32).sext(),
             CType::I64 | CType::CStr => AbiParam::new(types::I64),

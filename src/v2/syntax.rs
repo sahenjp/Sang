@@ -7,7 +7,35 @@ pub struct Program {
     pub imports: Vec<Import>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
+    pub effects: Vec<EffectDef>,
     pub functions: Vec<Function>,
+}
+
+/// `effect Fail { op fail(code i64) i64 }` declares one operation per handler
+/// slot. Every operation carries `i64` values only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectDef {
+    pub name: String,
+    pub name_span: Range<usize>,
+    pub ops: Vec<OpDef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpDef {
+    pub name: String,
+    pub name_span: Range<usize>,
+    pub params: Vec<Param>,
+    pub return_type: ParamType,
+    pub return_span: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandleArm {
+    pub effect: String,
+    pub op: String,
+    pub bindings: Vec<(String, Range<usize>)>,
+    pub span: Range<usize>,
+    pub body: Block,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +87,8 @@ pub struct Function {
     pub params: Vec<Param>,
     pub return_type: ParamType,
     pub return_span: Range<usize>,
+    /// Declared effects from a trailing `!Name, Other` annotation.
+    pub effects: Vec<(String, Range<usize>)>,
     /// Only an extern "C" declaration has no body.
     pub body: Option<Block>,
     pub span: Range<usize>,
@@ -190,6 +220,12 @@ pub enum ExprKind {
     Call(String, Vec<ParamType>, Vec<Expr>),
     If(Box<Expr>, Box<Block>, Box<Block>),
     Index(Box<Expr>, Box<Expr>),
+    /// `perform Fail::fail(code)`.
+    Perform(String, String, Vec<Expr>),
+    /// `handle { body } with { Fail::fail(code) => value }`.
+    Handle(Box<Block>, Vec<HandleArm>),
+    /// `resume(value)` inside a handler arm.
+    Resume(Box<Expr>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +290,12 @@ pub enum NodeKind {
     IfExpr,
     IndexExpr,
     ParenExpr,
+    EffectDef,
+    OpDef,
+    PerformExpr,
+    HandleExpr,
+    HandleArm,
+    ResumeExpr,
     Error,
 }
 
@@ -337,6 +379,7 @@ pub(super) fn parse_at(source: &str, base: usize) -> Result<Parsed> {
     let mut imports = Vec::new();
     let mut structs = Vec::new();
     let mut enums = Vec::new();
+    let mut effects = Vec::new();
     let mut functions = Vec::new();
     loop {
         parser.eat_trivia();
@@ -359,16 +402,23 @@ pub(super) fn parse_at(source: &str, base: usize) -> Result<Parsed> {
             structs.push(parser.struct_def()?);
         } else if parser.at(TokenKind::Enum) {
             enums.push(parser.enum_def()?);
+        } else if parser.at(TokenKind::Effect) {
+            effects.push(parser.effect_def()?);
         } else {
             let span = parser.significant_span().unwrap_or(end..end);
             return Err(Error::at(
-                "expected import, fn, extern, struct or enum declaration",
+                "expected import, fn, extern, struct, enum or effect declaration",
                 span,
             ));
         }
     }
     parser.complete();
-    if imports.is_empty() && structs.is_empty() && enums.is_empty() && functions.is_empty() {
+    if imports.is_empty()
+        && structs.is_empty()
+        && enums.is_empty()
+        && effects.is_empty()
+        && functions.is_empty()
+    {
         return Err(Error::new("expected at least one declaration"));
     }
     let separator_adjusted_tokens = functions.iter().fold(meaningful_tokens, |count, function| {
@@ -403,6 +453,7 @@ pub(super) fn parse_at(source: &str, base: usize) -> Result<Parsed> {
             imports,
             structs,
             enums,
+            effects,
             functions,
         },
         cst,
@@ -467,6 +518,13 @@ fn missing_semicolons_in_expr(expr: &Expr) -> usize {
         ExprKind::Index(base, index) => {
             missing_semicolons_in_expr(base).saturating_add(missing_semicolons_in_expr(index))
         }
+        ExprKind::Perform(_, _, args) => args.iter().map(missing_semicolons_in_expr).sum(),
+        ExprKind::Handle(body, arms) => missing_semicolons_in_block(body).saturating_add(
+            arms.iter()
+                .map(|arm| missing_semicolons_in_block(&arm.body))
+                .sum::<usize>(),
+        ),
+        ExprKind::Resume(value) => missing_semicolons_in_expr(value),
         ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::CStr(_) | ExprKind::Var(_) => 0,
     }
 }
@@ -765,6 +823,27 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
+    /// A parenthesized item list that may be empty, as `perform E::op()` and
+    /// `E::op() => ...` both allow.
+    fn paren_items<T>(&mut self, mut parse: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let mut items = Vec::new();
+        if !self.eat(TokenKind::LParen) {
+            return Ok(items);
+        }
+        if self.at(TokenKind::RParen) {
+            self.expect(TokenKind::RParen, ")")?;
+            return Ok(items);
+        }
+        loop {
+            items.push(parse(self)?);
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, ")")?;
+        Ok(items)
+    }
+
     fn enum_def(&mut self) -> Result<EnumDef> {
         self.start(NodeKind::EnumDef);
         self.expect(TokenKind::Enum, "enum")?;
@@ -808,6 +887,38 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Fn, "fn")?;
         let (name, name_span) = self.expect_ident()?;
         let generics = self.generic_params()?;
+        let params = self.parameter_list()?;
+        let (return_type, return_span) = self.param_type()?;
+        let effects = self.effect_annotation()?;
+        let body = if external {
+            if self.at(TokenKind::LBrace) {
+                return Err(Error::at(
+                    "extern function cannot have a body",
+                    self.significant_span().unwrap(),
+                ));
+            }
+            self.eat(TokenKind::Semicolon);
+            None
+        } else {
+            Some(self.block()?)
+        };
+        let end = self.last_significant_end;
+        self.complete();
+        Ok(Function {
+            name,
+            name_span,
+            generics,
+            params,
+            return_type,
+            return_span,
+            effects,
+            body,
+            span: start..end,
+        })
+    }
+
+    /// `(a, b i64)` shared by function declarations and effect operations.
+    fn parameter_list(&mut self) -> Result<Vec<Param>> {
         self.expect(TokenKind::LParen, "(")?;
         self.start(NodeKind::ParamList);
         let mut params = Vec::new();
@@ -841,29 +952,129 @@ impl<'a> Parser<'a> {
         }
         self.complete();
         self.expect(TokenKind::RParen, ")")?;
-        let (return_type, return_span) = self.param_type()?;
-        let body = if external {
-            if self.at(TokenKind::LBrace) {
-                return Err(Error::at(
-                    "extern function cannot have a body",
-                    self.significant_span().unwrap(),
-                ));
+        Ok(params)
+    }
+
+    /// A trailing `!Fail, State` after the return type; empty for a pure
+    /// function.
+    fn effect_annotation(&mut self) -> Result<Vec<(String, Range<usize>)>> {
+        let mut effects = Vec::new();
+        if !self.at(TokenKind::Bang) {
+            return Ok(effects);
+        }
+        self.expect(TokenKind::Bang, "!")?;
+        loop {
+            effects.push(self.expect_ident()?);
+            if !self.eat(TokenKind::Comma) {
+                break;
             }
-            self.eat(TokenKind::Semicolon);
-            None
-        } else {
-            Some(self.block()?)
-        };
-        let end = self.last_significant_end;
+        }
+        Ok(effects)
+    }
+
+    fn effect_def(&mut self) -> Result<EffectDef> {
+        self.start(NodeKind::EffectDef);
+        self.expect(TokenKind::Effect, "effect")?;
+        let (name, name_span) = self.expect_ident()?;
+        self.expect(TokenKind::LBrace, "{")?;
+        let mut ops = Vec::new();
+        while !self.at(TokenKind::RBrace) {
+            self.eat_trivia();
+            self.start(NodeKind::OpDef);
+            self.expect(TokenKind::Op, "op")?;
+            let (op_name, op_span) = self.expect_ident()?;
+            let params = self.parameter_list()?;
+            let (return_type, return_span) = self.param_type()?;
+            ops.push(OpDef {
+                name: op_name,
+                name_span: op_span,
+                params,
+                return_type,
+                return_span,
+            });
+            self.complete();
+            self.item_separator("operations")?;
+        }
+        self.expect(TokenKind::RBrace, "}")?;
         self.complete();
-        Ok(Function {
+        Ok(EffectDef {
             name,
             name_span,
-            generics,
-            params,
-            return_type,
-            return_span,
-            body,
+            ops,
+        })
+    }
+
+    /// `perform Fail::fail(1)`.
+    fn perform_expr(&mut self) -> Result<Expr> {
+        self.start(NodeKind::PerformExpr);
+        let start = self.expect(TokenKind::Perform, "perform")?.span.start;
+        let (effect, _) = self.expect_ident()?;
+        self.expect(TokenKind::ColonColon, "::")?;
+        let (op, _) = self.expect_ident()?;
+        let args = self.paren_items(|p| p.expr(0, false))?;
+        let end = self.last_significant_end;
+        self.complete();
+        Ok(Expr {
+            kind: ExprKind::Perform(effect, op, args),
+            span: start..end,
+        })
+    }
+
+    /// `resume(value)`; only meaningful as a handler arm result.
+    fn resume_expr(&mut self) -> Result<Expr> {
+        self.start(NodeKind::ResumeExpr);
+        let start = self.expect(TokenKind::Resume, "resume")?.span.start;
+        self.expect(TokenKind::LParen, "(")?;
+        let value = self.expr(0, false)?;
+        let close = self.expect(TokenKind::RParen, ")")?.clone();
+        self.complete();
+        Ok(Expr {
+            kind: ExprKind::Resume(Box::new(value)),
+            span: start..close.span.end,
+        })
+    }
+
+    /// `handle { body } with { Effect::op(params) => value, ... }`.
+    fn handle_expr(&mut self) -> Result<Expr> {
+        self.start(NodeKind::HandleExpr);
+        let start = self.expect(TokenKind::Handle, "handle")?.span.start;
+        let body = self.block()?;
+        self.expect(TokenKind::With, "with")?;
+        self.expect(TokenKind::LBrace, "{")?;
+        let mut arms = Vec::new();
+        while !self.at(TokenKind::RBrace) {
+            self.eat_trivia();
+            self.start(NodeKind::HandleArm);
+            let (effect, effect_span) = self.expect_ident()?;
+            self.expect(TokenKind::ColonColon, "::")?;
+            let (op, _) = self.expect_ident()?;
+            let bindings = self.paren_items(Self::expect_ident)?;
+            let span = effect_span.start..self.last_significant_end;
+            self.expect(TokenKind::FatArrow, "=>")?;
+            let body = if self.at(TokenKind::LBrace) {
+                self.block()?
+            } else {
+                let tail = self.expr(0, false)?;
+                Block {
+                    statements: Vec::new(),
+                    span: tail.span.clone(),
+                    tail: Some(tail),
+                }
+            };
+            arms.push(HandleArm {
+                effect,
+                op,
+                bindings,
+                span,
+                body,
+            });
+            self.complete();
+            self.item_separator("handler arms")?;
+        }
+        let end = self.expect(TokenKind::RBrace, "}")?.span.end;
+        self.complete();
+        Ok(Expr {
+            kind: ExprKind::Handle(Box::new(body), arms),
             span: start..end,
         })
     }
@@ -1429,6 +1640,9 @@ impl<'a> Parser<'a> {
             }
             Some(TokenKind::If) => self.if_expr(),
             Some(TokenKind::Match) => self.match_expr(),
+            Some(TokenKind::Perform) => self.perform_expr(),
+            Some(TokenKind::Handle) => self.handle_expr(),
+            Some(TokenKind::Resume) => self.resume_expr(),
             Some(TokenKind::Unknown) => {
                 let span = self.significant_span().unwrap_or(0..0);
                 Err(Error::at("unexpected character", span))

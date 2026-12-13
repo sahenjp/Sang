@@ -11,6 +11,12 @@ pub enum TokenKind {
     Struct,
     Enum,
     Match,
+    Effect,
+    Op,
+    Perform,
+    Handle,
+    With,
+    Resume,
     Let,
     Mut,
     For,
@@ -33,6 +39,7 @@ pub enum TokenKind {
     Dot,
     Colon,
     ColonColon,
+    Bang,
     FatArrow,
     Eq,
     Plus,
@@ -67,6 +74,12 @@ fn keyword(text: &str) -> TokenKind {
         "struct" => TokenKind::Struct,
         "enum" => TokenKind::Enum,
         "match" => TokenKind::Match,
+        "effect" => TokenKind::Effect,
+        "op" => TokenKind::Op,
+        "perform" => TokenKind::Perform,
+        "handle" => TokenKind::Handle,
+        "with" => TokenKind::With,
+        "resume" => TokenKind::Resume,
         "fn" => TokenKind::Fn,
         "let" => TokenKind::Let,
         "mut" => TokenKind::Mut,
@@ -199,7 +212,7 @@ pub fn lex(source: &str) -> Vec<Token> {
                         end = offset + 2;
                         TokenKind::BangEq
                     } else {
-                        TokenKind::Unknown
+                        TokenKind::Bang
                     }
                 }
                 '<' => {

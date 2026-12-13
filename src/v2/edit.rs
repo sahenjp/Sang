@@ -43,6 +43,10 @@ fn kind(expr: &HirExpr) -> &'static str {
         HirExprKind::Arg(_) => "arg",
         HirExprKind::ReadByte => "read_byte",
         HirExprKind::WriteByte(_) => "write_byte",
+        HirExprKind::Perform(..) => "perform",
+        HirExprKind::Handle(_) => "handle",
+        HirExprKind::Resume { .. } => "resume",
+        HirExprKind::FrameLoad(_) => "frame",
     }
 }
 
@@ -65,6 +69,7 @@ fn collect_block(function: &str, block: &HirBlock, source: &str, out: &mut Vec<E
                 collect_block(function, &loop_stmt.body, source, out);
             }
             HirStmt::Eval(value) => collect_expr(function, value, source, out),
+            HirStmt::FrameStore { value, .. } => collect_expr(function, value, source, out),
         }
     }
     if let Some(tail) = &block.tail {
@@ -127,7 +132,15 @@ fn collect_expr(function: &str, expr: &HirExpr, source: &str, out: &mut Vec<Expr
             collect_expr(function, len, source, out);
             collect_expr(function, fill, source, out);
         }
+        HirExprKind::Perform(_, _, args) => {
+            for arg in args {
+                collect_expr(function, arg, source, out);
+            }
+        }
+        HirExprKind::Handle(handle) => collect_block(function, &handle.body, source, out),
+        HirExprKind::Resume { value, .. } => collect_expr(function, value, source, out),
         HirExprKind::ReadByte
+        | HirExprKind::FrameLoad(_)
         | HirExprKind::Int(_)
         | HirExprKind::Bool(_)
         | HirExprKind::CStr(_)
@@ -209,6 +222,9 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
                         .or_else(|| block_expr(&loop_stmt.body, local))
                 }
                 HirStmt::Eval(value) => find_in_expr(value, local, OperandContext::None),
+                HirStmt::FrameStore { value, .. } => {
+                    find_in_expr(value, local, OperandContext::None)
+                }
             };
             if found.is_some() {
                 return found;
@@ -255,7 +271,13 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
             }
             HirExprKind::Buffer(len, fill) => find_in_expr(len, local, OperandContext::None)
                 .or_else(|| find_in_expr(fill, local, OperandContext::None)),
+            HirExprKind::Perform(_, _, args) => args
+                .iter()
+                .find_map(|arg| find_in_expr(arg, local, OperandContext::None)),
+            HirExprKind::Handle(handle) => block_expr(&handle.body, local),
+            HirExprKind::Resume { value, .. } => find_in_expr(value, local, OperandContext::None),
             HirExprKind::ReadByte
+            | HirExprKind::FrameLoad(_)
             | HirExprKind::Int(_)
             | HirExprKind::Bool(_)
             | HirExprKind::CStr(_)

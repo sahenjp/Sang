@@ -135,9 +135,7 @@ fn unique_staging_dir(parent: &Path) -> std::result::Result<PathBuf, String> {
 
 fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
     let analysis = analyze_file(file)?;
-    // An unreachable caller still binds its symbol at link time, which would
-    // otherwise hide a missing symbol that `check` and `run` reject.
-    jit::check_externs(&analysis.hir).map_err(|e| format!("{file}: {}", e.message))?;
+    jit::check_imports(&analysis.mir.externs).map_err(|e| format!("{file}: {}", e.message))?;
     let requested_output = PathBuf::from(output);
     if requested_output.as_os_str().is_empty() {
         return Err("output path is empty".into());

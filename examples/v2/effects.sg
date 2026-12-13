@@ -1,0 +1,44 @@
+// Algebraic effects. `perform` calls the innermost handler for its effect, so
+// the handler decides whether the caller resumes or abandons the block.
+effect Fail {
+    op fail(code i64) i64
+}
+
+effect State {
+    op get() i64
+    op set(value i64) i64
+}
+// A declared `!Fail` lets callers handle the effect anywhere up the stack.
+fn div_safe(a, b i64) i64 !Fail {
+    if b == 0 {
+        perform Fail::fail(b - 1)
+    } else {
+        a / b
+    }
+}
+// The handler reads and writes `total` through its frame slots.
+fn add(n i64) i64 !State {
+    let current = perform State::get();
+    perform State::set(current + n)
+}
+
+fn main() i64 {
+    mut total = 0;
+    let counted = handle {
+        add(7);
+        add(11);
+        perform State::get()
+    } with {
+        State::get() => resume(total),
+        State::set(value) => {
+            total = value;
+            resume(0)
+        }
+    };
+    let failed = handle {
+        div_safe(84, 2) + div_safe(1, 0)
+    } with {
+        Fail::fail(code) => 0 - code
+    };
+    counted * 100 + failed
+}

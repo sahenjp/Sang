@@ -35,9 +35,59 @@ void sangc_v2_rt_error(int64_t code) {
         sang_simple_error("division by zero");
     } else if (code == 2) {
         sang_simple_error("integer division overflow");
+    } else if (code == 4) {
+        sang_simple_error("unhandled effect");
     } else {
         sang_simple_error("maximum call depth exceeded");
     }
+}
+
+// Dynamic handler stack. A `handle` block allocates its frame on its own stack
+// and links it here; a `perform` walks the chain to find the frame of its
+// effect. Words: 0 previous frame, 1 effect id, 2 handler site, 3 result tag,
+// 4 result value, 5.. captured values.
+static int64_t sang_effect_head;
+static int64_t sang_abort_frame;
+static int64_t sang_abort_value;
+
+static int64_t *sang_frame_word(int64_t frame, size_t word) {
+    return (int64_t *)(uintptr_t)frame + word;
+}
+
+void sangc_v2_rt_effect_push(int64_t frame) {
+    *sang_frame_word(frame, 0) = sang_effect_head;
+    sang_effect_head = frame;
+}
+
+void sangc_v2_rt_effect_pop(int64_t frame) {
+    sang_effect_head = *sang_frame_word(frame, 0);
+}
+
+int64_t sangc_v2_rt_effect_find(int64_t effect) {
+    int64_t frame = sang_effect_head;
+    while (frame != 0) {
+        if (*sang_frame_word(frame, 1) == effect) {
+            return frame;
+        }
+        frame = *sang_frame_word(frame, 0);
+    }
+    return 0;
+}
+
+int64_t sangc_v2_rt_effect_pending(void) {
+    return sang_abort_frame;
+}
+
+void sangc_v2_rt_effect_abort(int64_t frame, int64_t value) {
+    sang_abort_frame = frame;
+    sang_abort_value = value;
+}
+
+int64_t sangc_v2_rt_effect_take(void) {
+    int64_t value = sang_abort_value;
+    sang_abort_frame = 0;
+    sang_abort_value = 0;
+    return value;
 }
 
 int64_t sangc_v2_rt_read_byte(void) {

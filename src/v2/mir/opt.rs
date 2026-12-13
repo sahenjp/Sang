@@ -63,6 +63,21 @@ fn is_scalar(ty: Type) -> bool {
     matches!(ty, Type::I64 | Type::Bool | Type::Unit)
 }
 
+fn is_effect_inst(inst: &MirInst) -> bool {
+    matches!(
+        inst,
+        MirInst::EffectFind { .. }
+            | MirInst::EffectPending { .. }
+            | MirInst::EffectAbort { .. }
+            | MirInst::EffectTake { .. }
+            | MirInst::EffectDispatch { .. }
+            | MirInst::HandlerEnter { .. }
+            | MirInst::HandlerExit { .. }
+            | MirInst::FrameLoad { .. }
+            | MirInst::FrameStore { .. }
+    )
+}
+
 fn instruction_count(function: &MirFunction) -> usize {
     function
         .blocks
@@ -119,6 +134,17 @@ fn inline_candidates(
             continue;
         }
         if function.blocks.is_empty() || instruction_count(function) > INLINE_INSTRUCTION_LIMIT {
+            continue;
+        }
+        // A handler frame is bound to the function that allocated it, and an
+        // abort unwinds through that function's epilogue, so effectful bodies
+        // stay where they are. Every unoptimized function carries an unreachable
+        // abort epilogue, so only instructions decide.
+        let effectful = function
+            .blocks
+            .iter()
+            .any(|block| block.instructions.iter().any(is_effect_inst));
+        if effectful {
             continue;
         }
         // Ownership is verified per function. Restricting inlining to values the
@@ -477,6 +503,18 @@ fn remove_unreachable_blocks(function: &mut MirFunction) -> bool {
     let mut reachable = vec![false; count];
     let mut queue = VecDeque::from([0usize]);
     reachable[0] = true;
+    // A handle's unwind block is referenced by its `HandlerEnter` rather than
+    // by a terminator, so it stays even when no handler aborts in this body.
+    for block in &function.blocks {
+        for inst in &block.instructions {
+            if let MirInst::HandlerEnter { unwind, .. } = inst {
+                if *unwind < count && !reachable[*unwind] {
+                    reachable[*unwind] = true;
+                    queue.push_back(*unwind);
+                }
+            }
+        }
+    }
     while let Some(index) = queue.pop_front() {
         let mut targets = Vec::new();
         if let Some(terminator) = &function.blocks[index].terminator {
@@ -501,6 +539,11 @@ fn remove_unreachable_blocks(function: &mut MirFunction) -> bool {
         }
     }
     for block in &mut blocks {
+        for inst in &mut block.instructions {
+            if let MirInst::HandlerEnter { unwind, .. } = inst {
+                *unwind = map[*unwind];
+            }
+        }
         if let Some(terminator) = &mut block.terminator {
             for_each_target(terminator, &mut |target| *target = map[*target]);
         }
@@ -679,9 +722,33 @@ fn inst_uses(inst: &MirInst, f: &mut impl FnMut(ValueId)) {
         MirInst::BufferFree { buffer } => f(*buffer),
         MirInst::WriteByte { byte, .. } => f(*byte),
         MirInst::Arg { index, .. } => f(*index),
+        MirInst::EffectDispatch { frame, args, .. } => {
+            f(*frame);
+            for arg in args {
+                f(*arg);
+            }
+        }
+        MirInst::EffectAbort { frame, value } => {
+            f(*frame);
+            f(*value);
+        }
+        MirInst::HandlerEnter { captures, .. } => {
+            for capture in captures {
+                f(*capture);
+            }
+        }
+        MirInst::HandlerExit { frame } => f(*frame),
+        MirInst::FrameLoad { frame, .. } => f(*frame),
+        MirInst::FrameStore { frame, value, .. } => {
+            f(*frame);
+            f(*value);
+        }
         MirInst::Const { .. }
         | MirInst::CStr { .. }
         | MirInst::LocalGet { .. }
+        | MirInst::EffectFind { .. }
+        | MirInst::EffectPending { .. }
+        | MirInst::EffectTake { .. }
         | MirInst::ReadByte { .. } => {}
     }
 }
@@ -704,11 +771,20 @@ fn for_each_destination(inst: &mut MirInst, f: &mut impl FnMut(&mut ValueId)) {
         | MirInst::BufferLoad { dst, .. }
         | MirInst::ReadByte { dst }
         | MirInst::WriteByte { dst, .. }
-        | MirInst::Arg { dst, .. } => f(dst),
+        | MirInst::Arg { dst, .. }
+        | MirInst::EffectFind { dst, .. }
+        | MirInst::EffectPending { dst }
+        | MirInst::EffectTake { dst }
+        | MirInst::HandlerEnter { dst, .. }
+        | MirInst::FrameLoad { dst, .. } => f(dst),
         MirInst::FieldSet { .. }
         | MirInst::LocalSet { .. }
         | MirInst::BufferStore { .. }
-        | MirInst::BufferFree { .. } => {}
+        | MirInst::BufferFree { .. }
+        | MirInst::EffectAbort { .. }
+        | MirInst::EffectDispatch { .. }
+        | MirInst::HandlerExit { .. }
+        | MirInst::FrameStore { .. } => {}
     }
 }
 
@@ -754,9 +830,33 @@ fn for_each_use(inst: &mut MirInst, f: &mut impl FnMut(&mut ValueId)) {
         MirInst::BufferFree { buffer } => f(buffer),
         MirInst::WriteByte { byte, .. } => f(byte),
         MirInst::Arg { index, .. } => f(index),
+        MirInst::EffectDispatch { frame, args, .. } => {
+            f(frame);
+            for arg in args.iter_mut() {
+                f(arg);
+            }
+        }
+        MirInst::EffectAbort { frame, value } => {
+            f(frame);
+            f(value);
+        }
+        MirInst::HandlerEnter { captures, .. } => {
+            for capture in captures.iter_mut() {
+                f(capture);
+            }
+        }
+        MirInst::HandlerExit { frame } => f(frame),
+        MirInst::FrameLoad { frame, .. } => f(frame),
+        MirInst::FrameStore { frame, value, .. } => {
+            f(frame);
+            f(value);
+        }
         MirInst::Const { .. }
         | MirInst::CStr { .. }
         | MirInst::LocalGet { .. }
+        | MirInst::EffectFind { .. }
+        | MirInst::EffectPending { .. }
+        | MirInst::EffectTake { .. }
         | MirInst::ReadByte { .. } => {}
     }
 }
@@ -783,7 +883,16 @@ fn for_each_local(inst: &mut MirInst, f: &mut impl FnMut(&mut super::LocalId)) {
         | MirInst::BufferFree { .. }
         | MirInst::ReadByte { .. }
         | MirInst::WriteByte { .. }
-        | MirInst::Arg { .. } => {}
+        | MirInst::Arg { .. }
+        | MirInst::EffectFind { .. }
+        | MirInst::EffectPending { .. }
+        | MirInst::EffectAbort { .. }
+        | MirInst::EffectTake { .. }
+        | MirInst::EffectDispatch { .. }
+        | MirInst::HandlerEnter { .. }
+        | MirInst::HandlerExit { .. }
+        | MirInst::FrameLoad { .. }
+        | MirInst::FrameStore { .. } => {}
     }
 }
 
@@ -814,7 +923,7 @@ fn for_each_terminator_value(terminator: &mut Terminator, f: &mut impl FnMut(&mu
             }
         }
         Terminator::Return { value } => f(value),
-        Terminator::RuntimeError { .. } => {}
+        Terminator::RuntimeError { .. } | Terminator::Propagate => {}
     }
 }
 
@@ -829,7 +938,7 @@ fn for_each_target(terminator: &mut Terminator, f: &mut impl FnMut(&mut BlockId)
             f(then_target);
             f(else_target);
         }
-        Terminator::Return { .. } | Terminator::RuntimeError { .. } => {}
+        Terminator::Return { .. } | Terminator::RuntimeError { .. } | Terminator::Propagate => {}
     }
 }
 
@@ -848,7 +957,7 @@ fn for_each_target_readonly(terminator: &Terminator, f: &mut impl FnMut(BlockId)
             f(*then_target);
             f(*else_target);
         }
-        Terminator::Return { .. } | Terminator::RuntimeError { .. } => {}
+        Terminator::Return { .. } | Terminator::RuntimeError { .. } | Terminator::Propagate => {}
     }
 }
 
@@ -871,7 +980,7 @@ fn terminator_uses(terminator: &Terminator, f: &mut impl FnMut(ValueId)) {
             }
         }
         Terminator::Return { value } => f(*value),
-        Terminator::RuntimeError { .. } => {}
+        Terminator::RuntimeError { .. } | Terminator::Propagate => {}
     }
 }
 
@@ -887,10 +996,11 @@ mod tests {
         let parsed = syntax::parse(source).unwrap();
         let hir = hir::lower(&parsed.program).unwrap();
         MirProgram {
+            effects: hir.effects.clone(),
             functions: hir
                 .functions
                 .iter()
-                .map(|function| build_function(function).unwrap())
+                .map(|function| build_function(function, &HashSet::new(), &[]).unwrap())
                 .collect(),
             externs: hir.externs.clone(),
             structs: hir.structs.clone(),

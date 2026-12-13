@@ -76,6 +76,26 @@ fn example_runs_in_jit_and_aot_from_another_directory() {
 }
 
 #[test]
+fn imported_bool_recursion_and_unused_byte_writer_preserve_main_output() {
+    Project::new(&[
+        (
+            "main.sg",
+            r#"import "lib.sg"
+fn main() i64 { if toggle(yes(), 4) { 42 } else { 0 } }"#,
+        ),
+        (
+            "lib.sg",
+            r#"fn yes() bool { true }
+fn toggle(flag bool, n i64) bool {
+    if n == 0 { flag } else { toggle(flag == false, n - 1) }
+}
+fn unused() i64 { write_byte(65) }"#,
+        ),
+    ])
+    .both();
+}
+
+#[test]
 fn diamond_links_shared_types_functions_and_externs_once() {
     Project::new(&[
         (

@@ -1,7 +1,7 @@
 use super::error::{Error, Result};
 use super::syntax::{
-    Assign, BinOp, Block, Expr, ExprKind, For, Function, IndexAssign, Let, MatchArm, Param,
-    ParamType, Program, UnaryOp, VariantDef,
+    Assign, BinOp, Block, Expr, ExprKind, For, Function, HandleArm, IndexAssign, Let, MatchArm,
+    Param, ParamType, Program, Stmt, UnaryOp, VariantDef,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::CString;
@@ -40,6 +40,20 @@ impl fmt::Display for Type {
         }
     }
 }
+/// Word layout of a handler frame. A `handle` block allocates one frame on its
+/// own stack: the runtime links it into a global handler stack through word
+/// zero, and every `perform` reads the tag and value words back.
+pub const FRAME_PREV_WORD: usize = 0;
+pub const FRAME_EFFECT_WORD: usize = 1;
+pub const FRAME_SITE_WORD: usize = 2;
+pub const FRAME_TAG_WORD: usize = 3;
+pub const FRAME_VALUE_WORD: usize = 4;
+pub const FRAME_CAPTURE_BASE: usize = 5;
+
+/// Name of the hidden first parameter of a handler arm or dispatch function.
+/// `$` cannot appear in a Sang identifier, so user code cannot name it.
+pub const FRAME_PARAM: &str = "$frame";
+
 /// A generic declaration whose layout is built once per concrete argument list.
 #[derive(Clone, Debug)]
 enum TemplateBody {
@@ -641,9 +655,26 @@ impl Structs {
     }
 }
 
+/// One declared effect. Every operation carries and returns an `i64`.
+#[derive(Clone, Debug)]
+pub struct EffectInfo {
+    pub name: String,
+    pub ops: Vec<EffectOp>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EffectOp {
+    pub name: String,
+    pub params: Vec<Type>,
+    /// Symbol of the generated `(frame, args...) -> i64` dispatch function,
+    /// which selects the arm of the frame's handler site.
+    pub dispatch: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct HirProgram {
     pub structs: Structs,
+    pub effects: Vec<EffectInfo>,
     pub externs: BTreeMap<String, ExternSignature>,
     /// Byte output reachable from `main` replaces the implicit printed result,
     /// even for empty streams. Output only reachable from unused functions does
@@ -659,6 +690,10 @@ pub struct HirFunction {
     pub return_type: Type,
     pub body: HirBlock,
     pub span: Range<usize>,
+    /// Whether this function can reach a `perform`, directly or through a
+    /// callee. A handler abort unwinds through the return of every such
+    /// function, so each call site checks the abort state afterwards.
+    pub may_abort: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -675,6 +710,32 @@ pub enum HirStmt {
     For(HirFor),
     While(HirExpr, HirBlock),
     Eval(HirExpr),
+    /// Write one word of the enclosing handler frame.
+    FrameStore {
+        offset: usize,
+        value: HirExpr,
+    },
+}
+
+/// A `handle { body } with { ... }` expression. The arms live in generated
+/// functions, so this node carries their symbols plus the frame slots that
+/// connect them to the enclosing scope.
+#[derive(Clone, Debug)]
+pub struct HirHandle {
+    pub effect: usize,
+    pub site: usize,
+    pub body: HirBlock,
+    pub captures: Vec<HirCapture>,
+    /// One arm symbol per declared operation, in declaration order.
+    pub arms: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HirCapture {
+    pub name: String,
+    pub ty: Type,
+    pub offset: usize,
+    pub mutable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -748,6 +809,18 @@ pub enum HirExprKind {
     Arg(Box<HirExpr>),
     ReadByte,
     WriteByte(Box<HirExpr>),
+    /// `perform Effect::op(args)`: the effect id, the operation index and the
+    /// argument values.
+    Perform(usize, usize, Vec<HirExpr>),
+    Handle(Box<HirHandle>),
+    /// Leave a handler arm: `abort` marks a plain value as the handler's
+    /// result instead of a value returned to the perform site.
+    Resume {
+        abort: bool,
+        value: Box<HirExpr>,
+    },
+    /// Read one word of the enclosing handler frame.
+    FrameLoad(usize),
 }
 
 const BUILTINS: [&str; 5] = ["buffer", "len", "arg", "read_byte", "write_byte"];
@@ -811,6 +884,8 @@ fn child_path(base: &str, segment: &str) -> String {
 struct Binding {
     ty: Type,
     mutable: bool,
+    /// Frame slot when the binding is a handler-arm capture.
+    capture: Option<usize>,
 }
 
 /// One pending monomorphized body. It is lowered after the function that
@@ -833,6 +908,12 @@ struct Mono<'a> {
     pending: VecDeque<PendingInstance>,
     /// Requested instantiations, by declaration name and type arguments.
     instances: HashMap<(String, Vec<Type>), String>,
+    effects: Vec<EffectInfo>,
+    effect_ids: HashMap<String, usize>,
+    /// Declared effects per function symbol, including generated arms.
+    declared: HashMap<String, BTreeSet<usize>>,
+    /// Arm symbols per effect, then per handle site, then per operation.
+    handlers: Vec<Vec<Vec<String>>>,
 }
 
 impl Mono<'_> {
@@ -882,6 +963,15 @@ struct Lowering<'a, 'm> {
     mono: &'m mut Mono<'a>,
     /// Type arguments of the instantiation being lowered, empty otherwise.
     subst: HashMap<String, Type>,
+    /// Effects the enclosing declaration promises to perform.
+    declared_effects: BTreeSet<usize>,
+    /// Effects handled by the `handle` blocks that enclose the code being
+    /// lowered, innermost last.
+    handled: Vec<usize>,
+    /// Effects whose handler arms are being lowered right now.
+    arm_effects: Vec<usize>,
+    /// Whether the enclosing declaration can reach a `perform`.
+    enclosing_may_abort: bool,
 }
 
 impl Lowering<'_, '_> {
@@ -903,13 +993,26 @@ impl Lowering<'_, '_> {
                 span,
             ));
         }
-        if scopes.iter().any(|scope| scope.contains_key(name)) {
+        // A handler arm may shadow a captured outer binding with its own
+        // parameter or local, so only real bindings collide.
+        let shadowed = scopes
+            .iter()
+            .filter_map(|scope| scope.get(name))
+            .any(|binding| binding.capture.is_none());
+        if shadowed {
             return Err(Error::at(format!("duplicate binding {name}"), span));
         }
         scopes
             .last_mut()
             .ok_or_else(|| Error::new("internal missing scope"))?
-            .insert(name.to_owned(), Binding { ty, mutable });
+            .insert(
+                name.to_owned(),
+                Binding {
+                    ty,
+                    mutable,
+                    capture: None,
+                },
+            );
         Ok(())
     }
 
@@ -1038,6 +1141,32 @@ impl Lowering<'_, '_> {
         id: String,
     ) -> Result<HirStmt> {
         let target = self.lookup(scopes, &assign.name, assign.name_span.clone())?;
+        if let Some(offset) = target.capture {
+            if !assign.fields.is_empty() {
+                return Err(Error::at(
+                    "a captured handler binding has no fields",
+                    assign.name_span.clone(),
+                ));
+            }
+            if !target.mutable {
+                return Err(Error::at(
+                    format!("cannot assign immutable binding {}", assign.name),
+                    assign.name_span.clone(),
+                ));
+            }
+            let value = self.lower_expr(&assign.value, scopes, id, false)?;
+            if value.ty != Type::I64 {
+                return Err(Error::at(
+                    format!(
+                        "assignment to {} expects i64, got {}",
+                        assign.name,
+                        self.type_name(value.ty)
+                    ),
+                    assign.value.span.clone(),
+                ));
+            }
+            return Ok(HirStmt::FrameStore { offset, value });
+        }
         if !target.mutable {
             return Err(Error::at(
                 format!("cannot assign immutable binding {}", assign.name),
@@ -1210,7 +1339,32 @@ impl Lowering<'_, '_> {
             ExprKind::Bool(value) => (Type::Bool, HirExprKind::Bool(*value)),
             ExprKind::Var(name) => {
                 let binding = self.lookup(scopes, name, span.clone())?;
-                (binding.ty, HirExprKind::Var(name.clone()))
+                match binding.capture {
+                    Some(offset) => (binding.ty, HirExprKind::FrameLoad(offset)),
+                    None => (binding.ty, HirExprKind::Var(name.clone())),
+                }
+            }
+            ExprKind::Perform(effect, op, args) => {
+                self.lower_perform(effect, op, args, scopes, &id, span.clone())?
+            }
+            ExprKind::Handle(body, arms) => {
+                self.lower_handle(body, arms, scopes, &id, span.clone())?
+            }
+            ExprKind::Resume(value) => {
+                let value = self.lower_expr(value, scopes, format!("{id}.x"), false)?;
+                if value.ty != Type::I64 {
+                    return Err(Error::at(
+                        format!("resume expects i64, got {}", self.type_name(value.ty)),
+                        value.span.clone(),
+                    ));
+                }
+                (
+                    Type::Unit,
+                    HirExprKind::Resume {
+                        abort: false,
+                        value: Box::new(value),
+                    },
+                )
             }
             ExprKind::Unary(op, value) => {
                 if matches!(op, UnaryOp::Neg) {
@@ -1949,6 +2103,7 @@ impl Lowering<'_, '_> {
                 let Some(signature) = self.mono.signatures.get(name).cloned() else {
                     return Err(Error::at(format!("unknown function {name}"), span));
                 };
+                self.check_callee_effects(name, &span)?;
                 let lowered = self.lower_args(args, scopes, &id)?;
                 self.check_arguments(name, &signature, &lowered, span)?;
                 Ok((
@@ -1957,6 +2112,335 @@ impl Lowering<'_, '_> {
                 ))
             }
         }
+    }
+
+    /// `perform Effect::op(args)`. The effect must be handled by an enclosing
+    /// `handle` or promised by the enclosing declaration's `!` annotation.
+    fn lower_perform(
+        &mut self,
+        effect: &str,
+        op: &str,
+        args: &[Expr],
+        scopes: &mut Vec<HashMap<String, Binding>>,
+        id: &str,
+        span: Range<usize>,
+    ) -> Result<(Type, HirExprKind)> {
+        let Some(&effect_id) = self.mono.effect_ids.get(effect) else {
+            return Err(Error::at(format!("unknown effect {effect}"), span));
+        };
+        let ops = self.mono.effects[effect_id].ops.clone();
+        let Some(op_index) = ops.iter().position(|candidate| candidate.name == op) else {
+            return Err(Error::at(format!("unknown operation {effect}::{op}"), span));
+        };
+        if self.arm_effects.last() == Some(&effect_id) {
+            return Err(Error::at(
+                format!("{effect}::{op} cannot be performed inside its own handler"),
+                span,
+            ));
+        }
+        if !self.handled.contains(&effect_id) && !self.declared_effects.contains(&effect_id) {
+            return Err(Error::at(
+                format!(
+                    "unhandled effect {effect}: {effect}::{op} needs an enclosing handler \
+                     or a declared !{effect}"
+                ),
+                span,
+            ));
+        }
+        let params = ops[op_index].params.clone();
+        if args.len() != params.len() {
+            return Err(Error::at(
+                format!(
+                    "{effect}::{op} expects {} arguments, got {}",
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        let mut lowered = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            let value = self.lower_expr(arg, scopes, format!("{id}.arg{index}"), false)?;
+            if value.ty != params[index] {
+                return Err(Error::at(
+                    format!(
+                        "{effect}::{op} argument {} expects {}, got {}",
+                        index + 1,
+                        self.type_name(params[index]),
+                        self.type_name(value.ty)
+                    ),
+                    value.span.clone(),
+                ));
+            }
+            lowered.push(value);
+        }
+        Ok((
+            Type::I64,
+            HirExprKind::Perform(effect_id, op_index, lowered),
+        ))
+    }
+
+    /// A call may only cross an effect boundary the caller declares. A handler
+    /// arm must not call back into the effect it handles, which would re-enter
+    /// its own frame.
+    fn check_callee_effects(&self, name: &str, span: &Range<usize>) -> Result<()> {
+        let Some(declared) = self.mono.declared.get(name) else {
+            return Ok(());
+        };
+        for &effect in declared {
+            let effect_name = &self.mono.effects[effect].name;
+            if self.arm_effects.last() == Some(&effect) {
+                return Err(Error::at(
+                    format!("{name} performs {effect_name}, which the current handler handles"),
+                    span.clone(),
+                ));
+            }
+            if self.handled.contains(&effect) || self.declared_effects.contains(&effect) {
+                continue;
+            }
+            return Err(Error::at(
+                format!(
+                    "{name} performs {effect_name}, which the caller neither handles \
+                     nor declares as !{effect_name}"
+                ),
+                span.clone(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lower one handler arm into its own function. Arm parameters bind the
+    /// operation payload; every other name the arm reads resolves to a frame
+    /// slot that the enclosing `handle` initializes and writes back.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_arm(
+        &mut self,
+        effect_id: usize,
+        effect_name: &str,
+        site: usize,
+        op_index: usize,
+        op: &EffectOp,
+        arm: &HandleArm,
+        scopes: &[HashMap<String, Binding>],
+        captures: &mut Vec<HirCapture>,
+        offsets: &mut HashMap<String, usize>,
+    ) -> Result<String> {
+        if arm.bindings.len() != op.params.len() {
+            return Err(Error::at(
+                format!(
+                    "{effect_name}::{} expects {} handler parameters, got {}",
+                    op.name,
+                    op.params.len(),
+                    arm.bindings.len()
+                ),
+                arm.span.clone(),
+            ));
+        }
+        let parameters: Vec<&str> = arm.bindings.iter().map(|(name, _)| name.as_str()).collect();
+        let free = arm_free_names(&arm.body, &arm.span, &parameters)?;
+        let mut arm_scope: HashMap<String, Binding> = HashMap::new();
+        arm_scope.insert(
+            FRAME_PARAM.to_owned(),
+            Binding {
+                ty: Type::I64,
+                mutable: false,
+                capture: None,
+            },
+        );
+        for name in &free {
+            let binding = self.lookup(scopes, name, arm.span.clone())?;
+            if binding.ty != Type::I64 {
+                return Err(Error::at(
+                    format!(
+                        "handler arm captures {} binding {name}; only i64 can be captured",
+                        self.type_name(binding.ty)
+                    ),
+                    arm.span.clone(),
+                ));
+            }
+            let offset = match offsets.get(name).copied() {
+                Some(offset) => offset,
+                None => {
+                    let offset = FRAME_CAPTURE_BASE + captures.len();
+                    captures.push(HirCapture {
+                        name: name.clone(),
+                        ty: binding.ty,
+                        offset,
+                        mutable: binding.mutable,
+                    });
+                    offsets.insert(name.clone(), offset);
+                    offset
+                }
+            };
+            arm_scope.insert(
+                name.clone(),
+                Binding {
+                    ty: binding.ty,
+                    mutable: binding.mutable,
+                    capture: Some(offset),
+                },
+            );
+        }
+        let mut arm_scopes = vec![arm_scope, HashMap::new()];
+        for ((name, name_span), ty) in arm.bindings.iter().zip(&op.params) {
+            self.bind(&mut arm_scopes, name, *ty, false, name_span.clone())?;
+        }
+        self.arm_effects.push(effect_id);
+        let lowered =
+            self.lower_block(&arm.body, &mut arm_scopes, &format!("arm{site}_{op_index}"));
+        self.arm_effects.pop();
+        let (mut block, ty) = lowered?;
+        let (abort, value, tail_span) = match block.tail.take() {
+            Some(HirExpr {
+                kind: HirExprKind::Resume { value, .. },
+                span,
+                ..
+            }) => (false, *value, span),
+            Some(value) => {
+                if ty != Type::I64 {
+                    return Err(Error::at(
+                        format!("handler arm must produce i64, got {}", self.type_name(ty)),
+                        arm.span.clone(),
+                    ));
+                }
+                let span = value.span.clone();
+                (true, value, span)
+            }
+            None => {
+                return Err(Error::at(
+                    "handler arm needs a result or resume(...)",
+                    arm.span.clone(),
+                ))
+            }
+        };
+        block.tail = Some(HirExpr {
+            id: format!("arm{site}_{op_index}.resume"),
+            ty: Type::Unit,
+            kind: HirExprKind::Resume {
+                abort,
+                value: Box::new(value),
+            },
+            span: tail_span,
+        });
+        let name = format!("{effect_name}${site}${op_index}$arm");
+        let mut params = vec![(FRAME_PARAM.to_owned(), Type::I64)];
+        for (binding, ty) in arm.bindings.iter().zip(&op.params) {
+            params.push((binding.0.clone(), *ty));
+        }
+        self.mono.signatures.insert(
+            name.clone(),
+            Signature {
+                params: params.iter().map(|(_, ty)| *ty).collect(),
+                result: Type::Unit,
+            },
+        );
+        self.mono
+            .declared
+            .insert(name.clone(), self.declared_effects.clone());
+        self.mono.functions.push(HirFunction {
+            name: name.clone(),
+            params,
+            return_type: Type::Unit,
+            body: block,
+            span: arm.span.clone(),
+            may_abort: self.enclosing_may_abort,
+        });
+        Ok(name)
+    }
+
+    /// `handle { body } with { Effect::op(params) => value, ... }`. The named
+    /// operations must cover the whole effect, and every arm runs as its own
+    /// function so a `perform` can call it from any frame.
+    fn lower_handle(
+        &mut self,
+        body: &Block,
+        arms: &[HandleArm],
+        scopes: &mut Vec<HashMap<String, Binding>>,
+        id: &str,
+        span: Range<usize>,
+    ) -> Result<(Type, HirExprKind)> {
+        let Some(first) = arms.first() else {
+            return Err(Error::at("handle needs at least one handler arm", span));
+        };
+        let effect_name = first.effect.clone();
+        let Some(&effect_id) = self.mono.effect_ids.get(effect_name.as_str()) else {
+            return Err(Error::at(
+                format!("unknown effect {effect_name}"),
+                first.span.clone(),
+            ));
+        };
+        let ops = self.mono.effects[effect_id].ops.clone();
+        let mut chosen: Vec<Option<&HandleArm>> = vec![None; ops.len()];
+        for arm in arms {
+            if arm.effect != effect_name {
+                return Err(Error::at(
+                    "handler arms must all handle the same effect",
+                    arm.span.clone(),
+                ));
+            }
+            let Some(index) = ops.iter().position(|op| op.name == arm.op) else {
+                return Err(Error::at(
+                    format!("unknown operation {effect_name}::{}", arm.op),
+                    arm.span.clone(),
+                ));
+            };
+            if chosen[index].is_some() {
+                return Err(Error::at(
+                    format!("duplicate handler arm {effect_name}::{}", arm.op),
+                    arm.span.clone(),
+                ));
+            }
+            chosen[index] = Some(arm);
+        }
+        for (index, op) in ops.iter().enumerate() {
+            if chosen[index].is_none() {
+                return Err(Error::at(
+                    format!("handle must handle {effect_name}::{}", op.name),
+                    span,
+                ));
+            }
+        }
+        let site = self.mono.handlers[effect_id].len();
+        self.mono.handlers[effect_id].push(vec![String::new(); ops.len()]);
+        let mut captures: Vec<HirCapture> = Vec::new();
+        let mut offsets: HashMap<String, usize> = HashMap::new();
+        let mut arm_names = Vec::with_capacity(ops.len());
+        for (index, op) in ops.iter().enumerate() {
+            let arm = chosen[index].expect("exhaustiveness checked above");
+            let name = self.lower_arm(
+                effect_id,
+                &effect_name,
+                site,
+                index,
+                op,
+                arm,
+                scopes,
+                &mut captures,
+                &mut offsets,
+            )?;
+            self.mono.handlers[effect_id][site][index] = name.clone();
+            arm_names.push(name);
+        }
+        self.handled.push(effect_id);
+        let lowered = self.lower_block(body, scopes, &format!("{id}.body"));
+        self.handled.pop();
+        let (handle_body, ty) = lowered?;
+        if ty != Type::I64 {
+            return Err(Error::at(
+                format!("handle body must produce i64, got {}", self.type_name(ty)),
+                body.span.clone(),
+            ));
+        }
+        Ok((
+            Type::I64,
+            HirExprKind::Handle(Box::new(HirHandle {
+                effect: effect_id,
+                site,
+                body: handle_body,
+                captures,
+                arms: arm_names,
+            })),
+        ))
     }
 
     fn lower_generic_call(
@@ -2007,8 +2491,393 @@ impl Lowering<'_, '_> {
         };
         let mangled = self.instance(name, index, &concrete, &span)?;
         let signature = self.mono.signature(&mangled)?;
+        self.check_callee_effects(&mangled, &span)?;
         self.check_arguments(name, &signature, &lowered, span)?;
         Ok((signature.result, HirExprKind::Call(mangled, lowered)))
+    }
+}
+
+/// Free variables of one handler arm body, in first-appearance order. Names
+/// that the arm binds itself (parameters, `let`s, loop variables, match
+/// payloads) are excluded; everything the arm reads from outside becomes a
+/// frame slot.
+fn arm_free_names(block: &Block, span: &Range<usize>, parameters: &[&str]) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let mut bound: Vec<HashSet<String>> =
+        vec![parameters.iter().map(|name| (*name).to_owned()).collect()];
+    free_block(block, &mut bound, &mut names, span, true)?;
+    Ok(names)
+}
+
+fn free_bound(bound: &[HashSet<String>], name: &str) -> bool {
+    bound.iter().any(|scope| scope.contains(name))
+}
+
+fn free_block(
+    block: &Block,
+    bound: &mut Vec<HashSet<String>>,
+    names: &mut Vec<String>,
+    span: &Range<usize>,
+    tail: bool,
+) -> Result<()> {
+    bound.push(HashSet::new());
+    let result = (|| {
+        for statement in &block.statements {
+            free_stmt(statement, bound, names, span)?;
+        }
+        if let Some(value) = &block.tail {
+            free_expr(value, bound, names, span, tail)?;
+        }
+        Ok(())
+    })();
+    bound.pop();
+    result
+}
+
+fn free_stmt(
+    statement: &Stmt,
+    bound: &mut Vec<HashSet<String>>,
+    names: &mut Vec<String>,
+    span: &Range<usize>,
+) -> Result<()> {
+    match statement {
+        Stmt::Let(binding) => {
+            free_expr(&binding.value, bound, names, span, false)?;
+            bound
+                .last_mut()
+                .expect("scope pushed by free_block")
+                .insert(binding.name.clone());
+        }
+        Stmt::Assign(assign) => {
+            if !free_bound(bound, &assign.name) && !names.contains(&assign.name) {
+                names.push(assign.name.clone());
+            }
+            free_expr(&assign.value, bound, names, span, false)?;
+        }
+        Stmt::IndexAssign(assign) => {
+            if !free_bound(bound, &assign.name) && !names.contains(&assign.name) {
+                names.push(assign.name.clone());
+            }
+            free_expr(&assign.index, bound, names, span, false)?;
+            free_expr(&assign.value, bound, names, span, false)?;
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            free_expr(condition, bound, names, span, false)?;
+            free_block(body, bound, names, span, false)?;
+        }
+        Stmt::For(loop_stmt) => {
+            free_expr(&loop_stmt.start, bound, names, span, false)?;
+            free_expr(&loop_stmt.end, bound, names, span, false)?;
+            bound.push(HashSet::from([loop_stmt.name.clone()]));
+            let result = free_block(&loop_stmt.body, bound, names, span, false);
+            bound.pop();
+            result?;
+        }
+        Stmt::Eval(eval) => free_expr(&eval.value, bound, names, span, false)?,
+    }
+    Ok(())
+}
+
+fn free_expr(
+    expr: &Expr,
+    bound: &mut Vec<HashSet<String>>,
+    names: &mut Vec<String>,
+    span: &Range<usize>,
+    tail: bool,
+) -> Result<()> {
+    match &expr.kind {
+        ExprKind::Resume(value) => {
+            if !tail {
+                return Err(Error::at(
+                    "resume must be the last expression of a handler arm",
+                    expr.span.clone(),
+                ));
+            }
+            free_expr(value, bound, names, span, false)?;
+        }
+        ExprKind::Var(name) => {
+            if !free_bound(bound, name) && !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        ExprKind::Variant(_, _, _, args) | ExprKind::Perform(_, _, args) => {
+            for arg in args {
+                free_expr(arg, bound, names, span, false)?;
+            }
+        }
+        ExprKind::Call(_, _, args) => {
+            for arg in args {
+                free_expr(arg, bound, names, span, false)?;
+            }
+        }
+        ExprKind::Struct(_, _, fields) => {
+            for field in fields {
+                free_expr(&field.value, bound, names, span, false)?;
+            }
+        }
+        ExprKind::Match(value, arms) => {
+            free_expr(value, bound, names, span, false)?;
+            for arm in arms {
+                bound.push(arm.bindings.iter().map(|(name, _)| name.clone()).collect());
+                let result = free_block(&arm.body, bound, names, span, false);
+                bound.pop();
+                result?;
+            }
+        }
+        ExprKind::Field(value, _, _) | ExprKind::Unary(_, value) => {
+            free_expr(value, bound, names, span, false)?;
+        }
+        ExprKind::Binary(_, left, right) | ExprKind::Index(left, right) => {
+            free_expr(left, bound, names, span, false)?;
+            free_expr(right, bound, names, span, false)?;
+        }
+        ExprKind::If(condition, then_block, else_block) => {
+            free_expr(condition, bound, names, span, false)?;
+            free_block(then_block, bound, names, span, false)?;
+            free_block(else_block, bound, names, span, false)?;
+        }
+        // A nested `handle` lowers its own arms against its own site, so only
+        // its body can capture from this arm.
+        ExprKind::Handle(body, _) => free_block(body, bound, names, span, false)?,
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::CStr(_) => {}
+    }
+    Ok(())
+}
+
+/// Which declarations can reach a `perform`. A handler abort leaves each of
+/// them through its ordinary return, so their call sites check the abort state.
+fn abortable_declarations(decls: &[&Function]) -> HashSet<String> {
+    let mut performs = HashSet::new();
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    for declaration in decls {
+        let mut scan = SyntaxScan::default();
+        if let Some(body) = &declaration.body {
+            scan_block(body, &mut scan);
+        }
+        if scan.performs {
+            performs.insert(declaration.name.clone());
+        }
+        edges.insert(declaration.name.as_str(), scan.calls);
+    }
+    let mut abortable = performs;
+    loop {
+        let mut changed = false;
+        for (name, callees) in &edges {
+            if abortable.contains(*name) {
+                continue;
+            }
+            if callees.iter().any(|callee| abortable.contains(*callee)) {
+                abortable.insert((*name).to_owned());
+                changed = true;
+            }
+        }
+        if !changed {
+            return abortable;
+        }
+    }
+}
+
+#[derive(Default)]
+struct SyntaxScan<'a> {
+    calls: Vec<&'a str>,
+    performs: bool,
+}
+
+fn scan_block<'a>(block: &'a Block, scan: &mut SyntaxScan<'a>) {
+    for statement in &block.statements {
+        match statement {
+            Stmt::Let(binding) => scan_expr(&binding.value, scan),
+            Stmt::Assign(assign) => scan_expr(&assign.value, scan),
+            Stmt::IndexAssign(assign) => {
+                scan_expr(&assign.index, scan);
+                scan_expr(&assign.value, scan);
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                scan_expr(condition, scan);
+                scan_block(body, scan);
+            }
+            Stmt::For(loop_stmt) => {
+                scan_expr(&loop_stmt.start, scan);
+                scan_expr(&loop_stmt.end, scan);
+                scan_block(&loop_stmt.body, scan);
+            }
+            Stmt::Eval(eval) => scan_expr(&eval.value, scan),
+        }
+    }
+    if let Some(value) = &block.tail {
+        scan_expr(value, scan);
+    }
+}
+
+fn scan_expr<'a>(expr: &'a Expr, scan: &mut SyntaxScan<'a>) {
+    match &expr.kind {
+        ExprKind::Call(name, _, args) => {
+            // Only declaration names matter; a call to an unknown name keeps
+            // its own diagnostic and cannot reach a handler.
+            scan.calls.push(name.as_str());
+            for arg in args {
+                scan_expr(arg, scan);
+            }
+        }
+        ExprKind::Perform(_, _, args) => {
+            scan.performs = true;
+            for arg in args {
+                scan_expr(arg, scan);
+            }
+        }
+        ExprKind::Handle(body, arms) => {
+            scan_block(body, scan);
+            for arm in arms {
+                scan_block(&arm.body, scan);
+            }
+        }
+        ExprKind::Resume(value) | ExprKind::Field(value, _, _) | ExprKind::Unary(_, value) => {
+            scan_expr(value, scan)
+        }
+        ExprKind::Variant(_, _, _, args) => {
+            for arg in args {
+                scan_expr(arg, scan);
+            }
+        }
+        ExprKind::Struct(_, _, fields) => {
+            for field in fields {
+                scan_expr(&field.value, scan);
+            }
+        }
+        ExprKind::Binary(_, left, right) | ExprKind::Index(left, right) => {
+            scan_expr(left, scan);
+            scan_expr(right, scan);
+        }
+        ExprKind::Match(value, arms) => {
+            scan_expr(value, scan);
+            for arm in arms {
+                scan_block(&arm.body, scan);
+            }
+        }
+        ExprKind::If(condition, then_block, else_block) => {
+            scan_expr(condition, scan);
+            scan_block(then_block, scan);
+            scan_block(else_block, scan);
+        }
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::CStr(_) | ExprKind::Var(_) => {}
+    }
+}
+
+fn int_expr(id: String, value: i64) -> HirExpr {
+    HirExpr {
+        id,
+        ty: Type::I64,
+        kind: HirExprKind::Int(value),
+        span: 0..0,
+    }
+}
+
+fn var_expr(id: String, name: &str) -> HirExpr {
+    HirExpr {
+        id,
+        ty: Type::I64,
+        kind: HirExprKind::Var(name.to_owned()),
+        span: 0..0,
+    }
+}
+
+/// One dispatch function per operation selects the handler arm of the frame the
+/// `perform` reached, so a `perform` never needs a function pointer.
+fn generate_dispatchers(mono: &mut Mono<'_>) {
+    let effects = mono.effects.clone();
+    let handlers = mono.handlers.clone();
+    let abortable: HashSet<String> = mono
+        .functions
+        .iter()
+        .filter(|function| function.may_abort)
+        .map(|function| function.name.clone())
+        .collect();
+    let declared = mono.declared.clone();
+    for (effect_id, effect) in effects.iter().enumerate() {
+        if handlers[effect_id].is_empty() {
+            continue;
+        }
+        for (op_index, op) in effect.ops.iter().enumerate() {
+            let arms: Vec<(usize, String)> = handlers[effect_id]
+                .iter()
+                .enumerate()
+                .map(|(site, site_arms)| (site, site_arms[op_index].clone()))
+                .collect();
+            let mut params = vec![(FRAME_PARAM.to_owned(), Type::I64)];
+            for index in 0..op.params.len() {
+                params.push((format!("$arg{index}"), Type::I64));
+            }
+            let mut tail = int_expr(format!("{}$fallback", op.dispatch), 0);
+            for (site, arm) in arms.iter().rev() {
+                let mut args = vec![var_expr(format!("$d{site}.frame"), FRAME_PARAM)];
+                for index in 0..op.params.len() {
+                    args.push(var_expr(
+                        format!("$d{site}.arg{index}"),
+                        &format!("$arg{index}"),
+                    ));
+                }
+                let call = HirExpr {
+                    id: format!("$d{site}.call"),
+                    ty: Type::Unit,
+                    kind: HirExprKind::Call(arm.clone(), args),
+                    span: 0..0,
+                };
+                let condition = HirExpr {
+                    id: format!("$d{site}.cond"),
+                    ty: Type::Bool,
+                    kind: HirExprKind::Binary(
+                        BinOp::Eq,
+                        Box::new(HirExpr {
+                            id: format!("$d{site}.site"),
+                            ty: Type::I64,
+                            kind: HirExprKind::FrameLoad(FRAME_SITE_WORD),
+                            span: 0..0,
+                        }),
+                        Box::new(int_expr(format!("$d{site}.value"), *site as i64)),
+                    ),
+                    span: 0..0,
+                };
+                tail = HirExpr {
+                    id: format!("$d{site}.if"),
+                    ty: Type::I64,
+                    kind: HirExprKind::If(
+                        Box::new(condition),
+                        Box::new(HirBlock {
+                            statements: vec![HirStmt::Eval(call)],
+                            tail: Some(int_expr(format!("$d{site}.done"), 0)),
+                        }),
+                        Box::new(HirBlock {
+                            statements: Vec::new(),
+                            tail: Some(tail),
+                        }),
+                    ),
+                    span: 0..0,
+                };
+            }
+            let may_abort = arms.iter().any(|(_, arm)| abortable.contains(arm));
+            let mut arm_declared = BTreeSet::new();
+            for (_, arm) in &arms {
+                if let Some(set) = declared.get(arm) {
+                    arm_declared.extend(set.iter().copied());
+                }
+            }
+            mono.declared.insert(op.dispatch.clone(), arm_declared);
+            mono.functions.push(HirFunction {
+                name: op.dispatch.clone(),
+                params,
+                return_type: Type::I64,
+                body: HirBlock {
+                    statements: Vec::new(),
+                    tail: Some(tail),
+                },
+                span: 0..0,
+                may_abort,
+            });
+        }
     }
 }
 
@@ -2031,6 +2900,65 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
     let mut signatures = HashMap::new();
     let mut externs = BTreeMap::new();
     let mut templates = HashMap::new();
+    let mut effects: Vec<EffectInfo> = Vec::new();
+    let mut effect_ids: HashMap<String, usize> = HashMap::new();
+    let mut effect_count = 0usize;
+    for module in modules {
+        for declaration in &module.effects {
+            if effect_ids.contains_key(declaration.name.as_str()) {
+                return Err(Error::at(
+                    format!("duplicate effect {}", declaration.name),
+                    declaration.name_span.clone(),
+                ));
+            }
+            if declaration.ops.is_empty() {
+                return Err(Error::at(
+                    "effect must declare at least one operation",
+                    declaration.name_span.clone(),
+                ));
+            }
+            let mut ops: Vec<EffectOp> = Vec::new();
+            for op in &declaration.ops {
+                if ops.iter().any(|candidate| candidate.name == op.name) {
+                    return Err(Error::at(
+                        format!("duplicate operation {}::{}", declaration.name, op.name),
+                        op.name_span.clone(),
+                    ));
+                }
+                let mut params = Vec::with_capacity(op.params.len());
+                for param in &op.params {
+                    let ty = structs.resolve(&param.ty, &HashMap::new(), param.ty_span.clone())?;
+                    if ty != Type::I64 {
+                        return Err(Error::at(
+                            "effect operation parameters must be i64",
+                            param.ty_span.clone(),
+                        ));
+                    }
+                    params.push(ty);
+                }
+                let result =
+                    structs.resolve(&op.return_type, &HashMap::new(), op.return_span.clone())?;
+                if result != Type::I64 {
+                    return Err(Error::at(
+                        "effect operation results must be i64",
+                        op.return_span.clone(),
+                    ));
+                }
+                ops.push(EffectOp {
+                    name: op.name.clone(),
+                    params,
+                    dispatch: format!("{}${}$dispatch", declaration.name, op.name),
+                });
+            }
+            effect_ids.insert(declaration.name.clone(), effects.len());
+            effect_count += 1;
+            effects.push(EffectInfo {
+                name: declaration.name.clone(),
+                ops,
+            });
+        }
+    }
+    let mut declared: HashMap<String, BTreeSet<usize>> = HashMap::new();
     for (index, function) in decls.iter().enumerate() {
         if BUILTINS.contains(&function.name.as_str()) {
             return Err(Error::at(
@@ -2090,9 +3018,16 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
                     function.return_span.clone(),
                 ));
             }
+            if let Some((name, span)) = function.effects.first() {
+                return Err(Error::at(
+                    format!("extern function cannot declare !{name}"),
+                    span.clone(),
+                ));
+            }
             let external = ExternSignature { params, result };
             signatures.insert(function.name.clone(), external.signature());
             externs.insert(function.name.clone(), external);
+            declared.insert(function.name.clone(), BTreeSet::new());
             continue;
         }
         let result = structs.resolve(
@@ -2116,8 +3051,25 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
         for param in &function.params {
             params.push(structs.resolve(&param.ty, &HashMap::new(), param.ty_span.clone())?);
         }
+        let mut declared_effects = BTreeSet::new();
+        for (name, span) in &function.effects {
+            let Some(&effect) = effect_ids.get(name.as_str()) else {
+                return Err(Error::at(format!("unknown effect {name}"), span.clone()));
+            };
+            if !declared_effects.insert(effect) {
+                return Err(Error::at(format!("duplicate effect {name}"), span.clone()));
+            }
+        }
+        if function.name == "main" && !declared_effects.is_empty() {
+            return Err(Error::at(
+                "main cannot declare effects: handle them here instead",
+                function.name_span.clone(),
+            ));
+        }
+        declared.insert(function.name.clone(), declared_effects);
         signatures.insert(function.name.clone(), Signature { params, result });
     }
+    let abortable = abortable_declarations(&decls);
     let mut mono = Mono {
         structs,
         signatures,
@@ -2126,6 +3078,10 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
         functions: Vec::new(),
         pending: VecDeque::new(),
         instances: HashMap::new(),
+        effects,
+        effect_ids,
+        declared,
+        handlers: vec![Vec::new(); effect_count],
     };
     // Every plain function is checked, used or not. Generic bodies are checked
     // once per concrete instantiation, which is all that can execute.
@@ -2137,10 +3093,20 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
         // Extern declarations are checked for duplicate and builtin parameter
         // names here even though they produce no body.
         let signature = mono.signature(&function.name)?;
+        let declared_effects = mono
+            .declared
+            .get(&function.name)
+            .cloned()
+            .unwrap_or_default();
+        let enclosing_may_abort = abortable.contains(function.name.as_str());
         let lowered = {
             let mut lowering = Lowering {
                 mono: &mut mono,
                 subst: HashMap::new(),
+                declared_effects,
+                handled: Vec::new(),
+                arm_effects: Vec::new(),
+                enclosing_may_abort,
             };
             lower_function(function, &mut lowering, &signature, &function.name)?
         };
@@ -2156,10 +3122,20 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
             signature,
         } = pending;
         let function = mono.decls[index];
+        let declared_effects = mono
+            .declared
+            .get(&function.name)
+            .cloned()
+            .unwrap_or_default();
+        let enclosing_may_abort = abortable.contains(function.name.as_str());
         let lowered = {
             let mut lowering = Lowering {
                 mono: &mut mono,
                 subst,
+                declared_effects,
+                handled: Vec::new(),
+                arm_effects: Vec::new(),
+                enclosing_may_abort,
             };
             lower_function(function, &mut lowering, &signature, &name)?
         }
@@ -2176,11 +3152,13 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
     } else {
         return Err(Error::new("missing fn main"));
     }
+    generate_dispatchers(&mut mono);
     Ok(HirProgram {
         writes_bytes: reachable_writes_bytes(&mono.functions),
         functions: mono.functions,
         externs,
         structs: mono.structs,
+        effects: mono.effects,
     })
 }
 
@@ -2222,6 +3200,7 @@ fn lower_function(
         return_type: signature.result,
         body,
         span: function.span.clone(),
+        may_abort: lowering.enclosing_may_abort,
     }))
 }
 
@@ -2251,6 +3230,7 @@ fn block_effects(block: &HirBlock, effects: &mut Effects) {
                 block_effects(&loop_stmt.body, effects);
             }
             HirStmt::Eval(value) => expr_effects(value, effects),
+            HirStmt::FrameStore { value, .. } => expr_effects(value, effects),
         }
     }
     if let Some(tail) = &block.tail {
@@ -2296,10 +3276,23 @@ fn expr_effects(expr: &HirExpr, effects: &mut Effects) {
             block_effects(then_block, effects);
             block_effects(else_block, effects);
         }
+        HirExprKind::Perform(_, _, args) => {
+            for arg in args {
+                expr_effects(arg, effects);
+            }
+        }
+        HirExprKind::Handle(handle) => {
+            // The arms are separate functions, so reachability has to follow the
+            // handle to the code they run.
+            effects.calls.extend(handle.arms.iter().cloned());
+            block_effects(&handle.body, effects);
+        }
+        HirExprKind::Resume { value, .. } => expr_effects(value, effects),
         HirExprKind::Int(_)
         | HirExprKind::Bool(_)
         | HirExprKind::CStr(_)
         | HirExprKind::Var(_)
+        | HirExprKind::FrameLoad(_)
         | HirExprKind::ReadByte => {}
     }
 }
@@ -2337,10 +3330,20 @@ fn reachable_writes_bytes(functions: &[HirFunction]) -> bool {
 }
 
 impl HirProgram {
+    pub(super) fn required_externs(&self) -> BTreeMap<String, ExternSignature> {
+        self.called_externs()
+            .into_iter()
+            .map(|name| (name.to_owned(), self.externs[name].clone()))
+            .collect()
+    }
+
     /// Extern symbols called from any function body. A declaration alone is not
     /// a use, and an unreachable caller still binds its symbol at link time.
     pub fn called_externs(&self) -> BTreeSet<&str> {
         let mut called = BTreeSet::new();
+        if self.externs.is_empty() {
+            return called;
+        }
         for function in &self.functions {
             let mut effects = Effects::default();
             block_effects(&function.body, &mut effects);

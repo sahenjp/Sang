@@ -165,8 +165,26 @@ fn main() i64 { sang_test_no_such_symbol() }
 
 #[test]
 fn missing_symbol_is_rejected_identically_by_check_run_and_build() {
-    // An unreachable caller still binds its symbol at link time, so the C
-    // optimizer must not let `build` accept what `check` and `run` reject.
+    assert_missing_symbol(
+        "fn unreachable_caller() i64 { sang_test_no_such_symbol_xyz() }\nfn main() i64 { 7 }",
+    );
+}
+
+#[test]
+fn folding_a_dead_branch_does_not_hide_a_missing_symbol() {
+    assert_missing_symbol(
+        "fn main() i64 { if false { sang_test_no_such_symbol_xyz() } else { 42 } }",
+    );
+}
+
+fn assert_missing_symbol(functions: &str) {
+    let source = format!("extern \"C\" fn sang_test_no_such_symbol_xyz() i64\n{functions}\n");
+    let analysis = analyze(&source).unwrap();
+    let error = jit::compile_check(&analysis.mir).unwrap_err();
+    assert_eq!(
+        error.message,
+        "unresolved extern C symbol sang_test_no_such_symbol_xyz"
+    );
     static ID: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "sang-extern-consistency-{}-{}",
@@ -174,14 +192,7 @@ fn missing_symbol_is_rejected_identically_by_check_run_and_build() {
         ID.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&dir).unwrap();
-    fs::write(
-        dir.join("main.sg"),
-        r#"extern "C" fn sang_test_no_such_symbol_xyz() i64
-fn unreachable_caller() i64 { sang_test_no_such_symbol_xyz() }
-fn main() i64 { 7 }
-"#,
-    )
-    .unwrap();
+    fs::write(dir.join("main.sg"), source).unwrap();
     let cli = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_sangc"))
             .current_dir(&dir)

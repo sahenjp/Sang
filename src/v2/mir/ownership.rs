@@ -377,7 +377,16 @@ fn transfer_inst(
         | MirInst::Binary { .. }
         | MirInst::ReadByte { .. }
         | MirInst::WriteByte { .. }
-        | MirInst::Arg { .. } => {}
+        | MirInst::Arg { .. }
+        | MirInst::EffectFind { .. }
+        | MirInst::EffectPending { .. }
+        | MirInst::EffectAbort { .. }
+        | MirInst::EffectTake { .. }
+        | MirInst::EffectDispatch { .. }
+        | MirInst::HandlerEnter { .. }
+        | MirInst::HandlerExit { .. }
+        | MirInst::FrameLoad { .. }
+        | MirInst::FrameStore { .. } => {}
     }
     Ok(())
 }
@@ -392,7 +401,9 @@ fn terminator_edges(terminator: &Terminator) -> Vec<(BlockId, &[ValueId])> {
             else_args,
             ..
         } => vec![(*then_target, then_args), (*else_target, else_args)],
-        Terminator::Return { .. } | Terminator::RuntimeError { .. } => Vec::new(),
+        Terminator::Return { .. } | Terminator::RuntimeError { .. } | Terminator::Propagate => {
+            Vec::new()
+        }
     }
 }
 
@@ -467,6 +478,23 @@ fn initial_state(function: &MirFunction, model: &Model) -> OwnershipState {
     state
 }
 
+/// Blocks that an abandoning handler jumps to. They run after the resources of
+/// the abandoned region were dropped on purpose, so they take the ownership
+/// state the handler was entered with instead of the aborting block's state.
+fn abort_targets(function: &MirFunction) -> Vec<bool> {
+    let mut targets = vec![false; function.blocks.len()];
+    for block in &function.blocks {
+        for inst in &block.instructions {
+            if let MirInst::HandlerEnter { unwind, .. } = inst {
+                if *unwind < targets.len() {
+                    targets[*unwind] = true;
+                }
+            }
+        }
+    }
+    targets
+}
+
 fn analyze(
     function: &MirFunction,
     model: &Model,
@@ -475,6 +503,7 @@ fn analyze(
     if function.blocks.is_empty() {
         return Err(error("internal MIR function without an entry block"));
     }
+    let abandon = abort_targets(function);
     let mut inputs = vec![None; function.blocks.len()];
     inputs[0] = Some(initial_state(function, model));
     let mut worklist = VecDeque::from([0usize]);
@@ -489,12 +518,29 @@ fn analyze(
         let mut state = input;
         for inst in &block.instructions {
             transfer_inst(&mut state, function, model, signatures, inst, false)?;
+            if let MirInst::HandlerEnter { unwind, .. } = inst {
+                // Everything allocated inside the body is abandoned, and
+                // everything the caller owned is still owned here.
+                let changed = match inputs.get_mut(*unwind).and_then(Option::as_mut) {
+                    Some(current) => merge_state(current, &state),
+                    None => {
+                        if let Some(slot) = inputs.get_mut(*unwind) {
+                            *slot = Some(state.clone());
+                        }
+                        true
+                    }
+                };
+                if changed && !queued[*unwind] && *unwind < inputs.len() {
+                    queued[*unwind] = true;
+                    worklist.push_back(*unwind);
+                }
+            }
         }
         let Some(terminator) = &block.terminator else {
             continue;
         };
         for (target, args) in terminator_edges(terminator) {
-            if target >= function.blocks.len() {
+            if target >= function.blocks.len() || abandon[target] {
                 continue;
             }
             let edge = apply_edge_args(&state, function, target, args);
@@ -684,7 +730,16 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
                 | MirInst::BufferAlloc { .. }
                 | MirInst::ReadByte { .. }
                 | MirInst::WriteByte { .. }
-                | MirInst::Arg { .. } => {}
+                | MirInst::Arg { .. }
+                | MirInst::EffectFind { .. }
+                | MirInst::EffectPending { .. }
+                | MirInst::EffectAbort { .. }
+                | MirInst::EffectTake { .. }
+                | MirInst::EffectDispatch { .. }
+                | MirInst::HandlerEnter { .. }
+                | MirInst::HandlerExit { .. }
+                | MirInst::FrameLoad { .. }
+                | MirInst::FrameStore { .. } => {}
             }
         }
         if let Some(terminator) = &block.terminator {
@@ -710,7 +765,7 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
                     }
                 }
                 Terminator::Return { value } => note_use(function, &mut uses, *value, position),
-                Terminator::RuntimeError { .. } => {}
+                Terminator::RuntimeError { .. } | Terminator::Propagate => {}
             }
         }
     }
@@ -781,6 +836,9 @@ fn validate_terminator(
                 }
             }
         }
+        // An aborting handler leaves the frame immediately, so buffers owned
+        // by the abandoned scope stay allocated until the process exits.
+        Terminator::Propagate => {}
         Terminator::RuntimeError { .. } => {}
     }
     Ok(())
@@ -849,6 +907,7 @@ mod tests {
 
     fn verify(function: MirFunction) -> Result<()> {
         validate(&MirProgram {
+            effects: Vec::new(),
             externs: Default::default(),
             structs: Default::default(),
             functions: vec![function],

@@ -1,7 +1,8 @@
 use super::error::{Error, Result};
 use super::hir::{
-    ExternSignature, HirBlock, HirExpr, HirExprKind, HirFor, HirFunction, HirIndexAssign, HirLet,
-    HirProgram, HirStmt, Signature, Structs, Type,
+    EffectInfo, ExternSignature, HirBlock, HirExpr, HirExprKind, HirFor, HirFunction, HirHandle,
+    HirIndexAssign, HirLet, HirProgram, HirStmt, Signature, Structs, Type, FRAME_PARAM,
+    FRAME_TAG_WORD, FRAME_VALUE_WORD,
 };
 use super::syntax::{BinOp, UnaryOp};
 use std::collections::{BTreeMap, HashMap};
@@ -16,6 +17,9 @@ pub type LocalId = usize;
 #[derive(Clone, Debug)]
 pub struct MirProgram {
     pub structs: Structs,
+    /// Declared effects, with the dispatch symbol of every operation.
+    pub effects: Vec<EffectInfo>,
+    /// Symbols called before optimization, including calls in folded branches.
     pub externs: BTreeMap<String, ExternSignature>,
     pub functions: Vec<MirFunction>,
 }
@@ -133,6 +137,56 @@ pub enum MirInst {
         dst: ValueId,
         index: ValueId,
     },
+    /// The innermost handler frame for `effect`, or zero when the effect is
+    /// unhandled. The compiler rejects unhandled effects, so zero is a guard.
+    EffectFind {
+        dst: ValueId,
+        effect: usize,
+    },
+    /// The frame a handler abort is unwinding to, or zero.
+    EffectPending {
+        dst: ValueId,
+    },
+    /// Records that `frame` is aborting with `value`.
+    EffectAbort {
+        frame: ValueId,
+        value: ValueId,
+    },
+    /// Clears the abort state and yields the value the handler produced.
+    EffectTake {
+        dst: ValueId,
+    },
+    /// Calls the dispatch function of one operation with the frame the
+    /// `perform` reached.
+    EffectDispatch {
+        frame: ValueId,
+        dispatch: String,
+        args: Vec<ValueId>,
+    },
+    /// Allocates this `handle`'s frame on the stack, links it into the global
+    /// handler stack and stores the captured values.
+    HandlerEnter {
+        dst: ValueId,
+        effect: usize,
+        site: usize,
+        captures: Vec<ValueId>,
+        /// Where this handle's body unwinds to when a handler aborts.
+        unwind: BlockId,
+    },
+    /// Unlinks a handler frame.
+    HandlerExit {
+        frame: ValueId,
+    },
+    FrameLoad {
+        dst: ValueId,
+        frame: ValueId,
+        offset: usize,
+    },
+    FrameStore {
+        frame: ValueId,
+        offset: usize,
+        value: ValueId,
+    },
 }
 
 impl MirInst {
@@ -154,11 +208,20 @@ impl MirInst {
             | MirInst::BufferLoad { dst, .. }
             | MirInst::ReadByte { dst }
             | MirInst::WriteByte { dst, .. }
-            | MirInst::Arg { dst, .. } => Some(*dst),
+            | MirInst::Arg { dst, .. }
+            | MirInst::EffectFind { dst, .. }
+            | MirInst::EffectPending { dst }
+            | MirInst::EffectTake { dst }
+            | MirInst::HandlerEnter { dst, .. }
+            | MirInst::FrameLoad { dst, .. } => Some(*dst),
             MirInst::FieldSet { .. }
             | MirInst::LocalSet { .. }
             | MirInst::BufferStore { .. }
-            | MirInst::BufferFree { .. } => None,
+            | MirInst::BufferFree { .. }
+            | MirInst::EffectAbort { .. }
+            | MirInst::EffectDispatch { .. }
+            | MirInst::HandlerExit { .. }
+            | MirInst::FrameStore { .. } => None,
         }
     }
 }
@@ -182,6 +245,9 @@ pub enum Terminator {
     RuntimeError {
         code: i64,
     },
+    /// Leave the function immediately because a handler further up the call
+    /// stack is aborting. The runtime abort state carries the payload.
+    Propagate,
 }
 
 #[derive(Clone, Copy)]
@@ -190,19 +256,61 @@ enum VarLoc {
     Local(LocalId),
 }
 
-struct Builder {
+struct Builder<'a> {
     values: Vec<Type>,
     locals: Vec<Type>,
     blocks: Vec<MirBlock>,
+    /// Where an aborting call or `perform` jumps: the innermost enclosing
+    /// `handle` unwind block, then the function's propagate epilogue.
+    propagate: Vec<BlockId>,
+    /// Functions whose return may carry a handler abort.
+    abortable: &'a std::collections::HashSet<String>,
+    /// Declared effects, for the dispatch symbol of each operation.
+    effects: &'a [EffectInfo],
 }
 
-impl Builder {
-    fn new() -> Self {
-        Self {
+impl Builder<'_> {
+    fn new<'a>(
+        abortable: &'a std::collections::HashSet<String>,
+        effects: &'a [EffectInfo],
+    ) -> Builder<'a> {
+        Builder {
             values: Vec::new(),
             locals: Vec::new(),
             blocks: Vec::new(),
+            propagate: Vec::new(),
+            abortable,
+            effects,
         }
+    }
+
+    fn propagate_target(&self) -> Result<BlockId> {
+        self.propagate
+            .last()
+            .copied()
+            .ok_or_else(|| Error::new("internal missing abort target"))
+    }
+
+    /// Branch on the runtime abort state so an aborting call unwinds to the
+    /// innermost handler. Pure code pays nothing.
+    fn check_abort(&mut self, end: BlockId) -> Result<BlockId> {
+        let pending = self.value(Type::I64);
+        self.inst(end, MirInst::EffectPending { dst: pending });
+        let zero = self.const_int(end, 0);
+        let raised = self.binary_inst(end, Type::Bool, BinOp::Ne, pending, zero);
+        let target = self.propagate_target()?;
+        let resumed = self.block();
+        self.terminate(
+            end,
+            Terminator::Branch {
+                condition: raised,
+                then_target: target,
+                then_args: Vec::new(),
+                else_target: resumed,
+                else_args: Vec::new(),
+            },
+        )?;
+        Ok(resumed)
     }
 
     fn value(&mut self, ty: Type) -> ValueId {
@@ -469,6 +577,19 @@ impl Builder {
                 let (_, end) = self.lower_expr(value, current, env)?;
                 Ok(end)
             }
+            HirStmt::FrameStore { offset, value } => {
+                let (frame, current) = self.lower_var(FRAME_PARAM, current, env)?;
+                let (value, end) = self.lower_expr(value, current, env)?;
+                self.inst(
+                    end,
+                    MirInst::FrameStore {
+                        frame,
+                        offset: *offset,
+                        value,
+                    },
+                );
+                Ok(end)
+            }
         }
     }
 
@@ -597,6 +718,236 @@ impl Builder {
             }
             None => Err(Error::new(format!("internal missing variable {name}"))),
         }
+    }
+
+    /// `perform Effect::op(args)`. The value a handler resumes with becomes the
+    /// expression result; an aborting handler records the frame and unwinds.
+    fn lower_perform(
+        &mut self,
+        effect: usize,
+        op: usize,
+        args: &[HirExpr],
+        current: BlockId,
+        env: &mut HashMap<String, VarLoc>,
+    ) -> Result<(ValueId, BlockId)> {
+        let mut values = Vec::new();
+        let mut current = current;
+        for arg in args {
+            let (value, next) = self.lower_expr(arg, current, env)?;
+            values.push(value);
+            current = next;
+        }
+        let frame = self.value(Type::I64);
+        self.inst(current, MirInst::EffectFind { dst: frame, effect });
+        let zero = self.const_int(current, 0);
+        let missing = self.binary_inst(current, Type::Bool, BinOp::Eq, frame, zero);
+        let dispatch = self.block();
+        let unhandled = self.block();
+        self.terminate(
+            current,
+            Terminator::Branch {
+                condition: missing,
+                then_target: unhandled,
+                then_args: Vec::new(),
+                else_target: dispatch,
+                else_args: Vec::new(),
+            },
+        )?;
+        // Code 4 is the runtime's "unhandled effect" diagnostic.
+        self.terminate(unhandled, Terminator::RuntimeError { code: 4 })?;
+
+        let dispatch_symbol = self
+            .dispatch_symbol(effect, op)?
+            .ok_or_else(|| Error::new("internal missing effect operation"))?;
+        self.inst(
+            dispatch,
+            MirInst::EffectDispatch {
+                frame,
+                dispatch: dispatch_symbol,
+                args: values,
+            },
+        );
+        // An arm may itself abort to a frame further out, which sets the abort
+        // state without touching this frame's tag.
+        let resumed = self.check_abort(dispatch)?;
+        let tag = self.value(Type::I64);
+        self.inst(
+            resumed,
+            MirInst::FrameLoad {
+                dst: tag,
+                frame,
+                offset: FRAME_TAG_WORD,
+            },
+        );
+        let zero = self.const_int(resumed, 0);
+        let aborting = self.binary_inst(resumed, Type::Bool, BinOp::Ne, tag, zero);
+        let abort = self.block();
+        let value = self.block();
+        self.terminate(
+            resumed,
+            Terminator::Branch {
+                condition: aborting,
+                then_target: abort,
+                then_args: Vec::new(),
+                else_target: value,
+                else_args: Vec::new(),
+            },
+        )?;
+        let aborting_value = self.value(Type::I64);
+        self.inst(
+            abort,
+            MirInst::FrameLoad {
+                dst: aborting_value,
+                frame,
+                offset: FRAME_VALUE_WORD,
+            },
+        );
+        self.inst(
+            abort,
+            MirInst::EffectAbort {
+                frame,
+                value: aborting_value,
+            },
+        );
+        let target = self.propagate_target()?;
+        self.terminate(
+            abort,
+            Terminator::Jump {
+                target,
+                args: Vec::new(),
+            },
+        )?;
+        let resumed_value = self.value(Type::I64);
+        self.inst(
+            value,
+            MirInst::FrameLoad {
+                dst: resumed_value,
+                frame,
+                offset: FRAME_VALUE_WORD,
+            },
+        );
+        Ok((resumed_value, value))
+    }
+
+    /// `handle { body } with { ... }`. The frame lives in this function's stack,
+    /// so entering and leaving a handler costs two runtime calls and no
+    /// allocation.
+    fn lower_handle(
+        &mut self,
+        handle: &HirHandle,
+        current: BlockId,
+        env: &mut HashMap<String, VarLoc>,
+    ) -> Result<(ValueId, BlockId)> {
+        let mut captures = Vec::with_capacity(handle.captures.len());
+        let mut current = current;
+        for capture in &handle.captures {
+            let (value, next) = self.lower_var(&capture.name, current, env)?;
+            captures.push(value);
+            current = next;
+        }
+        let frame = self.value(Type::I64);
+        let unwind = self.block();
+        self.inst(
+            current,
+            MirInst::HandlerEnter {
+                dst: frame,
+                effect: handle.effect,
+                site: handle.site,
+                captures,
+                unwind,
+            },
+        );
+        self.propagate.push(unwind);
+        let lowered = self.lower_block(&handle.body, current, env);
+        self.propagate.pop();
+        let (body_value, body_end) = lowered?;
+        let body_value =
+            body_value.ok_or_else(|| Error::new("internal handler body without a value"))?;
+        let merge = self.block();
+
+        let normal = self.write_back_captures(frame, handle, body_end, env)?;
+        self.inst(normal, MirInst::HandlerExit { frame });
+        self.terminate(
+            normal,
+            Terminator::Jump {
+                target: merge,
+                args: vec![body_value],
+            },
+        )?;
+
+        // An abort unwinds here: detach the frame, then claim the payload only
+        // when this frame is the one that aborted.
+        let unwound = self.write_back_captures(frame, handle, unwind, env)?;
+        self.inst(unwound, MirInst::HandlerExit { frame });
+        let pending = self.value(Type::I64);
+        self.inst(unwound, MirInst::EffectPending { dst: pending });
+        let ours = self.binary_inst(unwound, Type::Bool, BinOp::Eq, pending, frame);
+        let target = self.propagate_target()?;
+        let claimed = self.block();
+        self.terminate(
+            unwound,
+            Terminator::Branch {
+                condition: ours,
+                then_target: claimed,
+                then_args: Vec::new(),
+                else_target: target,
+                else_args: Vec::new(),
+            },
+        )?;
+        let taken = self.value(Type::I64);
+        self.inst(claimed, MirInst::EffectTake { dst: taken });
+        self.terminate(
+            claimed,
+            Terminator::Jump {
+                target: merge,
+                args: vec![taken],
+            },
+        )?;
+
+        let dst = self.value(Type::I64);
+        if let Some(block) = self.blocks.get_mut(merge) {
+            block.params.push(dst);
+        }
+        Ok((dst, merge))
+    }
+
+    /// Copy handler frame slots back into the enclosing mutable bindings, so a
+    /// handler that updates captured state is visible after the `handle`.
+    fn write_back_captures(
+        &mut self,
+        frame: ValueId,
+        handle: &HirHandle,
+        current: BlockId,
+        env: &mut HashMap<String, VarLoc>,
+    ) -> Result<BlockId> {
+        let current = current;
+        for capture in &handle.captures {
+            if !capture.mutable {
+                continue;
+            }
+            let Some(VarLoc::Local(local)) = env.get(&capture.name).copied() else {
+                continue;
+            };
+            let value = self.value(Type::I64);
+            self.inst(
+                current,
+                MirInst::FrameLoad {
+                    dst: value,
+                    frame,
+                    offset: capture.offset,
+                },
+            );
+            self.inst(current, MirInst::LocalSet { local, value });
+        }
+        Ok(current)
+    }
+
+    fn dispatch_symbol(&self, effect: usize, op: usize) -> Result<Option<String>> {
+        Ok(self
+            .effects
+            .get(effect)
+            .and_then(|effect| effect.ops.get(op))
+            .map(|op| op.dispatch.clone()))
     }
 
     fn lower_expr(
@@ -763,6 +1114,13 @@ impl Builder {
                         args: values,
                     },
                 );
+                // A callee that can reach a `perform` may leave through a
+                // handler abort, so its result is only usable when no abort is
+                // pending. Pure callees need no check.
+                if self.abortable.contains(function.as_str()) {
+                    let end = self.check_abort(end)?;
+                    return Ok((dst, end));
+                }
                 Ok((dst, end))
             }
             HirExprKind::Index(base, index) => {
@@ -800,6 +1158,46 @@ impl Builder {
                 let (index, end) = self.lower_expr(index, current, env)?;
                 let dst = self.value(Type::I64);
                 self.inst(end, MirInst::Arg { dst, index });
+                Ok((dst, end))
+            }
+            HirExprKind::Perform(effect, op, args) => {
+                self.lower_perform(*effect, *op, args, current, env)
+            }
+            HirExprKind::Handle(handle) => self.lower_handle(handle, current, env),
+            HirExprKind::Resume { abort, value } => {
+                let (frame, current) = self.lower_var(FRAME_PARAM, current, env)?;
+                let (value, end) = self.lower_expr(value, current, env)?;
+                let tag = self.const_int(end, i64::from(*abort));
+                self.inst(
+                    end,
+                    MirInst::FrameStore {
+                        frame,
+                        offset: FRAME_TAG_WORD,
+                        value: tag,
+                    },
+                );
+                self.inst(
+                    end,
+                    MirInst::FrameStore {
+                        frame,
+                        offset: FRAME_VALUE_WORD,
+                        value,
+                    },
+                );
+                let dst = self.const_typed(end, Type::Unit, 0);
+                Ok((dst, end))
+            }
+            HirExprKind::FrameLoad(offset) => {
+                let (frame, end) = self.lower_var(FRAME_PARAM, current, env)?;
+                let dst = self.value(Type::I64);
+                self.inst(
+                    end,
+                    MirInst::FrameLoad {
+                        dst,
+                        frame,
+                        offset: *offset,
+                    },
+                );
                 Ok((dst, end))
             }
             HirExprKind::If(condition, then_block, else_block) => {
@@ -865,13 +1263,20 @@ impl Builder {
 }
 
 pub fn build(program: &HirProgram) -> Result<MirProgram> {
+    let abortable: std::collections::HashSet<String> = program
+        .functions
+        .iter()
+        .filter(|function| function.may_abort)
+        .map(|function| function.name.clone())
+        .collect();
     let mut functions = Vec::new();
     for function in &program.functions {
-        functions.push(build_function(function)?);
+        functions.push(build_function(function, &abortable, &program.effects)?);
     }
     let mut program = MirProgram {
         functions,
-        externs: program.externs.clone(),
+        effects: program.effects.clone(),
+        externs: program.required_externs(),
         structs: program.structs.clone(),
     };
     validate(&program)?;
@@ -883,9 +1288,18 @@ pub fn build(program: &HirProgram) -> Result<MirProgram> {
     Ok(program)
 }
 
-fn build_function(function: &HirFunction) -> Result<MirFunction> {
-    let mut builder = Builder::new();
+fn build_function(
+    function: &HirFunction,
+    abortable: &std::collections::HashSet<String>,
+    effects: &[EffectInfo],
+) -> Result<MirFunction> {
+    let mut builder = Builder::new(abortable, effects);
     let entry = builder.block();
+    // Every function can be left by an unwinding handler abort; only calls to
+    // abortable callees and `perform` reach this epilogue.
+    let epilogue = builder.block();
+    builder.terminate(epilogue, Terminator::Propagate)?;
+    builder.propagate.push(epilogue);
     let mut env = HashMap::new();
     let mut params = Vec::new();
     for (name, ty) in &function.params {
@@ -1221,6 +1635,86 @@ fn validate(program: &MirProgram) -> Result<()> {
                         }
                         check_use(*index)?;
                     }
+                    MirInst::EffectFind { dst, effect } => {
+                        if value_type(*dst)? != Type::I64 || *effect >= program.effects.len() {
+                            return Err(Error::new("internal MIR invalid effect lookup"));
+                        }
+                    }
+                    MirInst::EffectPending { dst } | MirInst::EffectTake { dst } => {
+                        if value_type(*dst)? != Type::I64 {
+                            return Err(Error::new("internal MIR invalid effect state"));
+                        }
+                    }
+                    MirInst::EffectAbort { frame, value } => {
+                        check_use(*frame)?;
+                        check_use(*value)?;
+                        if value_type(*frame)? != Type::I64 || value_type(*value)? != Type::I64 {
+                            return Err(Error::new("internal MIR invalid effect abort"));
+                        }
+                    }
+                    MirInst::EffectDispatch {
+                        frame,
+                        dispatch,
+                        args,
+                    } => {
+                        check_use(*frame)?;
+                        if value_type(*frame)? != Type::I64 {
+                            return Err(Error::new("internal MIR invalid handler frame"));
+                        }
+                        let signature = signatures
+                            .get(dispatch.as_str())
+                            .ok_or_else(|| Error::new("internal MIR missing dispatch function"))?;
+                        if signature.params.len() != args.len() + 1
+                            || signature.params.iter().any(|ty| *ty != Type::I64)
+                        {
+                            return Err(Error::new("internal MIR dispatch arity mismatch"));
+                        }
+                        for arg in args {
+                            check_use(*arg)?;
+                            if value_type(*arg)? != Type::I64 {
+                                return Err(Error::new("internal MIR dispatch argument mismatch"));
+                            }
+                        }
+                    }
+                    MirInst::HandlerEnter {
+                        dst,
+                        effect,
+                        captures,
+                        unwind,
+                        ..
+                    } => {
+                        if value_type(*dst)? != Type::I64
+                            || *effect >= program.effects.len()
+                            || *unwind >= function.blocks.len()
+                        {
+                            return Err(Error::new("internal MIR invalid handler entry"));
+                        }
+                        for capture in captures {
+                            check_use(*capture)?;
+                            if value_type(*capture)? != Type::I64 {
+                                return Err(Error::new("internal MIR handler capture mismatch"));
+                            }
+                        }
+                    }
+                    MirInst::HandlerExit { frame } => {
+                        check_use(*frame)?;
+                        if value_type(*frame)? != Type::I64 {
+                            return Err(Error::new("internal MIR invalid handler exit"));
+                        }
+                    }
+                    MirInst::FrameLoad { dst, frame, .. } => {
+                        check_use(*frame)?;
+                        if value_type(*frame)? != Type::I64 || value_type(*dst)? != Type::I64 {
+                            return Err(Error::new("internal MIR frame load mismatch"));
+                        }
+                    }
+                    MirInst::FrameStore { frame, value, .. } => {
+                        check_use(*frame)?;
+                        check_use(*value)?;
+                        if value_type(*frame)? != Type::I64 || value_type(*value)? != Type::I64 {
+                            return Err(Error::new("internal MIR frame store mismatch"));
+                        }
+                    }
                 }
             }
         }
@@ -1278,7 +1772,7 @@ fn validate(program: &MirProgram) -> Result<()> {
                         return Err(Error::new("internal MIR return type mismatch"));
                     }
                 }
-                Terminator::RuntimeError { .. } => {}
+                Terminator::RuntimeError { .. } | Terminator::Propagate => {}
             }
         }
     }
