@@ -4,6 +4,7 @@ use super::error::{render, Error, Result};
 use super::hir::{self, HirProgram};
 use super::jit;
 use super::mir::{self, MirProgram};
+use super::modules::{self, Project};
 use super::syntax::{self, Parsed};
 use std::fs;
 use std::io::Write;
@@ -29,14 +30,9 @@ pub fn analyze(source: &str) -> Result<Analysis> {
     Ok(Analysis { parsed, hir, mir })
 }
 
-fn load(file: &str) -> std::result::Result<String, String> {
-    fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))
-}
-
-fn analyze_file(file: &str) -> std::result::Result<(String, Analysis), String> {
-    let source = load(file)?;
-    let analysis = analyze(&source).map_err(|e| render(&e, &source, file))?;
-    Ok((source, analysis))
+fn analyze_file(file: &str) -> std::result::Result<Project, String> {
+    let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    modules::load(file, source)
 }
 
 struct Temp(PathBuf);
@@ -74,8 +70,7 @@ fn same_file_identity(_left: &Path, _right: &Path) -> bool {
     false
 }
 
-fn output_overwrites_source(file: &str, output: &Path) -> bool {
-    let source = Path::new(file);
+fn output_overwrites_source(source: &Path, output: &Path) -> bool {
     if same_file_identity(source, output) {
         return true;
     }
@@ -139,13 +134,17 @@ fn unique_staging_dir(parent: &Path) -> std::result::Result<PathBuf, String> {
 }
 
 fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
-    let (_, analysis) = analyze_file(file)?;
+    let analysis = analyze_file(file)?;
     let requested_output = PathBuf::from(output);
     if requested_output.as_os_str().is_empty() {
         return Err("output path is empty".into());
     }
     let output = resolved_output(&requested_output)?;
-    if output_overwrites_source(file, &output) {
+    if analysis
+        .inputs
+        .iter()
+        .any(|source| output_overwrites_source(source, &output))
+    {
         return Err("output would overwrite source".into());
     }
     let parent = output
@@ -178,7 +177,7 @@ fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
 }
 
 fn run_file(file: &str, args: &[String]) -> std::result::Result<i32, String> {
-    let (_, analysis) = analyze_file(file)?;
+    let analysis = analyze_file(file)?;
     let value = jit::execute_with_args(&analysis.mir, args)
         .map_err(|e| format!("{file}: {}", e.message))?;
     if analysis.hir.writes_bytes {
@@ -198,7 +197,7 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
             run_file(file, program_args)
         }
         [command, file] if command == "check" => {
-            let (_, analysis) = analyze_file(file)?;
+            let analysis = analyze_file(file)?;
             jit::compile_check(&analysis.mir).map_err(|e| format!("{file}: {}", e.message))?;
             Ok(0)
         }
@@ -206,43 +205,40 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
             build(file, output)
         }
         [command, file] if command == "fmt" => {
-            let (_, analysis) = analyze_file(file)?;
+            let analysis = analyze_file(file)?;
             let formatted = super::format::format(&analysis.parsed);
             // Validate before printing, including limits on the expanded layout.
-            let checked = analyze(&formatted)
-                .map_err(|e| format!("{file}: invalid formatted output: {}", e.message))?;
-            if super::format::format(&checked.parsed) != formatted {
+            let checked = modules::load(file, formatted)
+                .map_err(|e| format!("invalid formatted output: {e}"))?;
+            if super::format::format(&checked.parsed) != checked.source {
                 return Err(format!("{file}: formatting would not be idempotent"));
             }
-            print!("{formatted}");
+            print!("{}", checked.source);
             Ok(0)
         }
         [command, file] if command == "inspect" => {
-            let (source, analysis) = analyze_file(file)?;
+            let analysis = analyze_file(file)?;
             print!(
                 "{}",
-                edit::inspect(&analysis.hir, &source, &analysis.parsed.cst)
+                edit::inspect(&analysis.hir, &analysis.source, &analysis.parsed.cst)
             );
             Ok(0)
         }
         [command, file, id, expected_revision, replacement] if command == "patch" => {
-            let (source, analysis) = analyze_file(file)?;
-            let candidate = edit::patch_preview(
-                &source,
+            let analysis = analyze_file(file)?;
+            let (candidate, expected) = edit::prepare_patch(
+                &analysis.source,
                 id,
                 expected_revision,
                 replacement,
                 &analysis.hir,
-                |candidate| {
-                    let analysis = analyze(candidate).map_err(|mut error| {
-                        error.span = None;
-                        error
-                    })?;
-                    jit::compile_check(&analysis.mir)
-                },
             )
-            .map_err(|e| render(&e, &source, file))?;
-            print!("{candidate}");
+            .map_err(|e| render(&e, &analysis.source, file))?;
+            let updated = modules::load(file, candidate)?;
+            jit::compile_check(&updated.mir).map_err(|e| format!("{file}: {}", e.message))?;
+            edit::verify_patch(id, &analysis.hir, &updated.hir, expected)
+                .map_err(|e| render(&e, &updated.source, file))?;
+            print!("{}", updated.source);
             Ok(0)
         }
         _ => Err(USAGE.into()),

@@ -160,6 +160,7 @@ pub fn format(parsed: &Parsed) -> String {
         if matches!(
             node.kind,
             NodeKind::Field
+                | NodeKind::Import
                 | NodeKind::VariantDef
                 | NodeKind::MatchArm
                 | NodeKind::Function

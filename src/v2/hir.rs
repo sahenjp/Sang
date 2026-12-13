@@ -158,19 +158,19 @@ impl Structs {
         }
     }
 
-    fn collect(program: &Program) -> Result<Self> {
+    fn collect(modules: &[&Program]) -> Result<Self> {
         enum Members<'a> {
             Fields(&'a [Param]),
             Variants(&'a [VariantDef]),
         }
-        let mut pending: Vec<_> = program
-            .structs
+        let mut pending: Vec<_> = modules
             .iter()
+            .flat_map(|module| &module.structs)
             .map(|d| (&d.name, &d.name_span, Members::Fields(&d.fields)))
             .chain(
-                program
-                    .enums
+                modules
                     .iter()
+                    .flat_map(|module| &module.enums)
                     .map(|d| (&d.name, &d.name_span, Members::Variants(&d.variants))),
             )
             .collect();
@@ -1270,10 +1270,21 @@ impl Lowering<'_> {
 }
 
 pub fn lower(program: &Program) -> Result<HirProgram> {
-    let structs = Structs::collect(program)?;
+    if let Some(import) = program.imports.first() {
+        return Err(Error::at(
+            "imports require a source file path",
+            import.span.clone(),
+        ));
+    }
+    lower_modules(&[program])
+}
+
+pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
+    let structs = Structs::collect(modules)?;
+    let declarations = || modules.iter().flat_map(|module| &module.functions);
     let mut signatures = HashMap::new();
     let mut externs = BTreeMap::new();
-    for function in &program.functions {
+    for function in declarations() {
         if BUILTINS.contains(&function.name.as_str()) {
             return Err(Error::at(
                 format!("function {} collides with a builtin", function.name),
@@ -1336,7 +1347,7 @@ pub fn lower(program: &Program) -> Result<HirProgram> {
         writes_bytes: std::cell::Cell::new(false),
     };
     let mut functions = Vec::new();
-    for function in &program.functions {
+    for function in declarations() {
         if let Some(definition) = lower_function(function, &lowering)? {
             functions.push(definition);
         }

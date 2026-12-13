@@ -1,0 +1,4 @@
+import "math.sg"
+fn main() i64 {
+    add(20, 22)
+}

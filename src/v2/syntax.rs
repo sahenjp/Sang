@@ -4,9 +4,16 @@ use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
+    pub imports: Vec<Import>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub functions: Vec<Function>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Import {
+    pub path: String,
+    pub span: Range<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,6 +213,7 @@ impl BinOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
     Root,
+    Import,
     StructDef,
     EnumDef,
     VariantDef,
@@ -288,10 +296,21 @@ pub struct Parsed {
 }
 
 pub fn parse(source: &str) -> Result<Parsed> {
+    parse_at(source, 0)
+}
+
+/// Give each file a disjoint range of byte offsets before constructing the AST.
+pub(super) fn parse_at(source: &str, base: usize) -> Result<Parsed> {
     if source.len() > 1024 * 1024 {
         return Err(Error::new("input exceeds 1 MiB limit"));
     }
-    let tokens = lex(source);
+    let mut tokens = lex(source);
+    if base != 0 {
+        for token in &mut tokens {
+            token.span = base + token.span.start..base + token.span.end;
+        }
+    }
+    let end = base + source.len();
     let meaningful_tokens = tokens
         .iter()
         .filter(|token| !token.kind.is_trivia())
@@ -300,7 +319,9 @@ pub fn parse(source: &str) -> Result<Parsed> {
         return Err(Error::new("input exceeds 1024 token limit"));
     }
     let mut parser = Parser::new(&tokens);
+    parser.last_significant_end = base;
     parser.start(NodeKind::Root);
+    let mut imports = Vec::new();
     let mut structs = Vec::new();
     let mut enums = Vec::new();
     let mut functions = Vec::new();
@@ -309,25 +330,33 @@ pub fn parse(source: &str) -> Result<Parsed> {
         if parser.is_eof() {
             break;
         }
-        if parser.at(TokenKind::Fn) || tokens[parser.pos].text == "extern" {
+        if tokens[parser.pos].text == "import" {
+            parser.start(NodeKind::Import);
+            parser.bump();
+            let path = parser.expect(TokenKind::Quoted, "quoted module path")?;
+            imports.push(Import {
+                path: path.text[1..path.text.len() - 1].to_owned(),
+                span: path.span.clone(),
+            });
+            parser.eat(TokenKind::Semicolon);
+            parser.complete();
+        } else if parser.at(TokenKind::Fn) || tokens[parser.pos].text == "extern" {
             functions.push(parser.function()?);
         } else if parser.at(TokenKind::Struct) {
             structs.push(parser.struct_def()?);
         } else if parser.at(TokenKind::Enum) {
             enums.push(parser.enum_def()?);
         } else {
-            let span = parser
-                .significant_span()
-                .unwrap_or(source.len()..source.len());
+            let span = parser.significant_span().unwrap_or(end..end);
             return Err(Error::at(
-                "expected fn, extern, struct or enum declaration",
+                "expected import, fn, extern, struct or enum declaration",
                 span,
             ));
         }
     }
     parser.complete();
-    if functions.is_empty() {
-        return Err(Error::new("expected at least one function"));
+    if imports.is_empty() && structs.is_empty() && enums.is_empty() && functions.is_empty() {
+        return Err(Error::new("expected at least one declaration"));
     }
     let separator_adjusted_tokens = functions.iter().fold(meaningful_tokens, |count, function| {
         count.saturating_add(
@@ -344,7 +373,7 @@ pub fn parse(source: &str) -> Result<Parsed> {
         let span = tokens
             .get(parser.pos)
             .map(|t| t.span.clone())
-            .unwrap_or(source.len()..source.len());
+            .unwrap_or(end..end);
         return Err(Error::at("unexpected trailing input", span));
     }
     let mut events = parser.events.iter();
@@ -358,6 +387,7 @@ pub fn parse(source: &str) -> Result<Parsed> {
     }
     Ok(Parsed {
         program: Program {
+            imports,
             structs,
             enums,
             functions,

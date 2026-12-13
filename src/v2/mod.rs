@@ -1,3 +1,8 @@
+//! `import "math.sg"` loads a file relative to the importing file. All declarations
+//! are public and shared across the program, including transitive imports. Each
+//! file is loaded once. Distinct declarations must have unique names within
+//! their namespace (types or functions, including externs).
+//!
 //! A declaration such as `extern "C" fn labs(x i64) i64` calls a native symbol
 //! with no Sang runtime arguments. Only run trusted programs. The declaration
 //! must match the native ABI and callers must meet the C function's preconditions.
@@ -15,5 +20,6 @@ pub mod format;
 pub mod hir;
 pub mod jit;
 pub mod mir;
+mod modules;
 pub mod syntax;
 pub mod token;

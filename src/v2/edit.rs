@@ -144,6 +144,9 @@ pub fn expressions(program: &HirProgram, source: &str) -> Vec<ExprInfo> {
 pub fn inspect(program: &HirProgram, source: &str, _cst: &Cst) -> String {
     let mut out = format!("revision: {}\n", revision(source));
     for expr in expressions(program, source) {
+        if expr.span.end > source.len() {
+            continue;
+        }
         out.push_str(&format!(
             "expr {} type={} kind={} span={}..{} text={}\n",
             expr.qualified_id,
@@ -325,6 +328,26 @@ pub fn patch_preview(
     program: &HirProgram,
     validate: impl FnOnce(&str) -> Result<()>,
 ) -> Result<String> {
+    let (candidate, expected) = prepare_patch(
+        source,
+        qualified_id,
+        expected_revision,
+        replacement,
+        program,
+    )?;
+    validate(&candidate)?;
+    let updated = super::hir::lower(&parse(&candidate)?.program)?;
+    verify_patch(qualified_id, program, &updated, expected)?;
+    Ok(candidate)
+}
+
+pub(super) fn prepare_patch(
+    source: &str,
+    qualified_id: &str,
+    expected_revision: &str,
+    replacement: &str,
+    program: &HirProgram,
+) -> Result<(String, std::ops::Range<usize>)> {
     let actual_revision = revision(source);
     if expected_revision != actual_revision {
         return Err(Error::new(format!(
@@ -332,6 +355,9 @@ pub fn patch_preview(
         )));
     }
     let target = find_expression(program, qualified_id)?;
+    if target.expr.span.end > source.len() {
+        return Err(Error::new("patch target belongs to an imported module"));
+    }
     let replacement = replacement.trim();
     if replacement.is_empty() {
         return Err(Error::new("replacement expression is empty"));
@@ -396,14 +422,20 @@ pub fn patch_preview(
         candidate.push(';');
     }
     candidate.push_str(after);
-    validate(&candidate)?;
+    Ok((candidate, expected))
+}
 
+pub(super) fn verify_patch(
+    qualified_id: &str,
+    program: &HirProgram,
+    updated: &HirProgram,
+    expected: std::ops::Range<usize>,
+) -> Result<()> {
     // Compilation alone can accept an edit that consumed a sibling. Require
     // the same path to cover exactly the replacement and retain the ordered
     // expression paths and kinds outside the edited subtree.
-    let parsed = parse(&candidate)?;
-    let updated = super::hir::lower(&parsed.program)?;
-    let actual = find_expression(&updated, qualified_id)?;
+    let target = find_expression(program, qualified_id)?;
+    let actual = find_expression(updated, qualified_id)?;
     let outside = |program: &HirProgram, span: std::ops::Range<usize>| {
         // Omit source text since ancestor text and byte offsets can change.
         expressions(program, "")
@@ -412,9 +444,9 @@ pub fn patch_preview(
             .map(|e| (e.qualified_id, e.kind))
     };
     if actual.expr.span != expected
-        || !outside(program, target.expr.span.clone()).eq(outside(&updated, expected))
+        || !outside(program, target.expr.span.clone()).eq(outside(updated, expected))
     {
         return Err(Error::new("patch changes surrounding expression structure"));
     }
-    Ok(candidate)
+    Ok(())
 }
