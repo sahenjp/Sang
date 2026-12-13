@@ -58,31 +58,103 @@ fn canonical_output(path: &Path) -> Option<PathBuf> {
     Some(parent.join(name))
 }
 
+#[cfg(unix)]
+fn same_file_identity(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    match (fs::metadata(left), fs::metadata(right)) {
+        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(_left: &Path, _right: &Path) -> bool {
+    false
+}
+
 fn output_overwrites_source(file: &str, output: &Path) -> bool {
-    let Ok(source) = fs::canonicalize(file) else {
+    let source = Path::new(file);
+    if same_file_identity(source, output) {
+        return true;
+    }
+    let Ok(source) = fs::canonicalize(source) else {
         return false;
     };
     canonical_output(output).is_some_and(|output| output == source)
 }
 
-fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
-    let (_, analysis) = analyze_file(file)?;
-    let output = PathBuf::from(output);
-    if output.as_os_str().is_empty() {
-        return Err("output path is empty".into());
+fn absolute_path(path: &Path) -> std::result::Result<PathBuf, String> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
     }
-    if output_overwrites_source(file, &output) {
-        return Err("output would overwrite source".into());
-    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .map_err(|e| format!("current directory: {e}"))
+}
+
+fn resolved_output(path: &Path) -> std::result::Result<PathBuf, String> {
+    let absolute = absolute_path(path)?;
+    let name = absolute
+        .file_name()
+        .ok_or_else(|| "output path must name a file".to_owned())?;
+    let parent = absolute
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| "output path must have a parent directory".to_owned())?;
+    let parent = fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    Ok(parent.join(name))
+}
+
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir(path)
+}
+
+fn unique_staging_dir(parent: &Path) -> std::result::Result<PathBuf, String> {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|time| time.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("sangc-v2-{}-{unique}", process::id()));
-    fs::create_dir(&dir).map_err(|e| e.to_string())?;
-    let temp = Temp(dir);
+    for attempt in 0..100u32 {
+        let dir = parent.join(format!(
+            ".sangc-v2-build-{}-{unique}-{attempt}",
+            process::id()
+        ));
+        match create_private_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("{}: {error}", dir.display())),
+        }
+    }
+    Err("could not create a unique build directory".into())
+}
+
+fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
+    let (_, analysis) = analyze_file(file)?;
+    let requested_output = PathBuf::from(output);
+    if requested_output.as_os_str().is_empty() {
+        return Err("output path is empty".into());
+    }
+    let output = resolved_output(&requested_output)?;
+    if output_overwrites_source(file, &output) {
+        return Err("output would overwrite source".into());
+    }
+    let parent = output
+        .parent()
+        .ok_or_else(|| "output path must have a parent directory".to_owned())?;
+    let temp = Temp(unique_staging_dir(parent)?);
     let c_file = temp.0.join("main.c");
-    fs::write(&c_file, aot::generate_c(&analysis.hir)).map_err(|e| e.to_string())?;
+    let staged_output = temp.0.join("output");
+    fs::write(&c_file, aot::generate_c(&analysis.hir))
+        .map_err(|e| format!("{}: {e}", c_file.display()))?;
     let status = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
         .args([
             "-std=c11",
@@ -94,12 +166,13 @@ fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
         ])
         .arg(&c_file)
         .arg("-o")
-        .arg(&output)
+        .arg(&staged_output)
         .status()
         .map_err(|e| format!("C compiler: {e}"))?;
     if !status.success() {
         return Err("C compilation failed".into());
     }
+    fs::rename(&staged_output, &output).map_err(|e| format!("{}: {e}", output.display()))?;
     Ok(0)
 }
 
