@@ -687,3 +687,48 @@ fn canonical_build_compiles_the_source_it_checked() {
     assert_success(&out);
     assert_eq!(out.stdout, b"42\n");
 }
+
+#[test]
+fn compound_patches_preserve_operators_and_distinguish_index_from_rhs() {
+    let source = "fn main() i64 { mut a = buffer(2, 10); mut x = 1; x += 2; a[0] *= x; a[1] }\n";
+    let src = Source::new(source);
+    let rev = src.revision();
+    let inspect = src.cli(&["inspect", "FILE"]);
+    assert_success(&inspect);
+    let listing = String::from_utf8(inspect.stdout).unwrap();
+    for id in ["assign0.r", "set0.idx", "set0"] {
+        assert!(listing.contains(&format!("expr main:{id} ")), "{listing}");
+    }
+    for id in ["set0.l", "set0.r", "set0.base"] {
+        let id = format!("main:{id}");
+        assert!(!listing.contains(&format!("expr {id} ")), "{listing}");
+        let out = src.cli(&["patch", "FILE", &id, &rev, "1"]);
+        assert!(assert_failure(&out).contains("unknown expression id"));
+        assert!(out.stdout.is_empty());
+    }
+
+    let out = src.cli(&["patch", "FILE", "main:set0", &rev, "x + 1"]);
+    assert_success(&out);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        source.replace("*= x", "*= x + 1")
+    );
+
+    let batch = format!(
+        r#"[
+        {{"id":"main:assign0.r","rev":"{rev}","expr":"3"}},
+        {{"id":"main:set0.idx","rev":"{rev}","expr":"1"}},
+        {{"id":"main:set0","rev":"{rev}","expr":"x + 1"}}
+    ]"#
+    );
+    let out = src.cli(&["patch", "FILE", "--batch", &batch]);
+    assert_success(&out);
+    let report = batch_json(&out);
+    let preview = field(&report, "source").as_str().unwrap();
+    assert_eq!(
+        preview,
+        source.replace("x += 2; a[0] *= x", "x += 3; a[1] *= x + 1")
+    );
+    assert_eq!(run_value(preview), "50\n");
+    assert_eq!(fs::read_to_string(&src.0).unwrap(), source);
+}

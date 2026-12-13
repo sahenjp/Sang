@@ -489,8 +489,12 @@ fn duplicate_stores_leave_the_other_allocation_unfilled() {
     // With only a passed, forwarding its last store would give the same sum.
     // Check the distinct-store gate independently of the missing value for b.
     let duplicate = source.replace("reduce(a, b)", "reduce(a, a)");
+    assert_unfused_reduce(&duplicate);
+}
+
+fn assert_unfused_reduce(source: &str) {
     use sangc::v2::{hir, mir, syntax};
-    let parsed = syntax::parse(&duplicate).unwrap();
+    let parsed = syntax::parse(source).unwrap();
     let program = mir::build(&hir::lower(&parsed.program).unwrap()).unwrap();
     let main = program.functions.iter().find(|f| f.name == "main").unwrap();
     let instructions = main.blocks.iter().flat_map(|block| &block.instructions);
@@ -519,7 +523,23 @@ fn fold_reads_both_aliased_parameters_from_the_same_buffer() {
 
     // The second parameter observes the final store even on the first iteration.
     let reads_last = source.replace("b[j]", "b[len(b) - 1]");
+    assert_unfused_reduce(&reads_last);
     assert_backends_print_per_arg(&dir, &reads_last, &input, &[30]);
+}
+
+#[test]
+fn mixed_plain_and_compound_stores_keep_the_fold_separate() {
+    let source = "fn reduce(a, b [i64]) i64 {
+        mut s = 0; for j in 0..len(a) { s = s + a[j] + b[j] } s
+    }
+    fn main() i64 {
+        let n = arg(0);
+        mut x = buffer(n, 10); mut y = buffer(n, 20);
+        for i in 0..n { x[i] = i; y[i] += i }
+        reduce(x, y)
+    }";
+    assert_unfused_reduce(source);
+    assert_backends_print_per_arg(&TempDir::new(), source, &[args(&["3"])], &[66]);
 }
 
 #[test]

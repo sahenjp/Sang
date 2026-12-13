@@ -389,3 +389,75 @@ fn successful_build_replaces_existing_output_and_cleans_staging() {
     assert_success(&run);
     assert_eq!(stdout(&run), "42\n");
 }
+
+#[test]
+fn indexed_stores_order_effects_and_bounds_checks() {
+    for (op, success, trapped) in [("=", "IRB", "IR"), ("+=", "IRC", "I")] {
+        let dir = TempDir::new();
+        dir.write(
+            "main.sg",
+            &format!(
+                r#"fn index() i64 {{ write_byte(73); arg(0) }}
+fn main() i64 {{
+    mut a = buffer(1, 1);
+    a[index()] {op} if true {{ write_byte(82); a[0] = 10; 66 }} else {{ 0 }};
+    write_byte(a[0])
+}}
+"#
+            ),
+        );
+        assert_success(&cli(&dir.0, &["build", "main.sg", "-o", "program"]));
+        for index in ["0", "-1", "1"] {
+            for out in [
+                cli(&dir.0, &["run", "main.sg", "--", index]),
+                Command::new(dir.join("program"))
+                    .arg(index)
+                    .output()
+                    .unwrap(),
+            ] {
+                if index == "0" {
+                    assert_success(&out);
+                    assert_eq!(stdout(&out), success, "{op}");
+                } else {
+                    assert_eq!(out.status.code(), Some(1));
+                    assert!(stderr(&out).contains("index out of bounds"), "{out:?}");
+                    assert_eq!(stdout(&out), trapped, "{op} at {index}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn canonical_build_flag_order_preserves_validation_and_output() {
+    let dir = TempDir::new();
+    for args in [
+        ["build", "--canonical", "main.sg", "-o", "program"],
+        ["build", "main.sg", "--canonical", "-o", "program"],
+        ["build", "main.sg", "-o", "program", "--canonical"],
+    ] {
+        dir.write("main.sg", "fn main() i64 { 42 }\n");
+        let rejected = cli(&dir.0, &args);
+        assert!(!rejected.status.success());
+        assert!(
+            stderr(&rejected).contains("source is not canonical"),
+            "{rejected:?}"
+        );
+        assert!(!dir.join("program").exists());
+
+        dir.write("main.sg", "fn main() i64 {\n    42\n}\n");
+        assert_success(&cli(&dir.0, &args));
+        let out = run_binary(&dir.join("program"));
+        assert_success(&out);
+        assert_eq!(stdout(&out), "42\n");
+        fs::remove_file(dir.join("program")).unwrap();
+    }
+    // The positional input must precede the -o OUTPUT pair.
+    let out = cli(
+        &dir.0,
+        &["build", "-o", "program", "main.sg", "--canonical"],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("usage:"), "{out:?}");
+    assert!(!dir.join("program").exists());
+}
