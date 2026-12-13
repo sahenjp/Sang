@@ -595,7 +595,7 @@ impl Builder<'_> {
                 let (_, end) = self.lower_expr(value, current, env)?;
                 Ok(end)
             }
-            HirStmt::FrameStore { offset, value } => {
+            HirStmt::FrameStore { offset, value, .. } => {
                 let (frame, current) = self.lower_var(FRAME_PARAM, current, env)?;
                 let (value, end) = self.lower_expr(value, current, env)?;
                 self.inst(
@@ -643,7 +643,6 @@ impl Builder<'_> {
     ) -> Result<BlockId> {
         let (buffer, current) = self.lower_var(&assign.name, current, env)?;
         let (index, current) = self.lower_expr(&assign.index, current, env)?;
-        let (value, current) = self.lower_expr(&assign.value, current, env)?;
         let (value, end) = match assign.op {
             Some(op) => {
                 let loaded = self.value(Type::I64);
@@ -655,6 +654,7 @@ impl Builder<'_> {
                         index,
                     },
                 );
+                let (value, current) = self.lower_expr(&assign.value, current, env)?;
                 if matches!(op, BinOp::Div | BinOp::Rem) {
                     self.checked_division(op, Type::I64, loaded, value, current)?
                 } else {
@@ -664,7 +664,7 @@ impl Builder<'_> {
                     )
                 }
             }
-            None => (value, current),
+            None => self.lower_expr(&assign.value, current, env)?,
         };
         self.inst(
             end,

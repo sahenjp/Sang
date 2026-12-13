@@ -53,11 +53,29 @@ fn kind(expr: &HirExpr) -> &'static str {
     }
 }
 
+/// Compound assignments lower to a binary expression with a synthetic target
+/// read. Only its right operand has an editable source expression.
+fn assignment_rhs(value: &HirExpr, compound: bool) -> &HirExpr {
+    if compound {
+        let HirExprKind::Binary(_, _, rhs) = &value.kind else {
+            unreachable!("compound assignments lower to a binary expression")
+        };
+        rhs
+    } else {
+        value
+    }
+}
+
 fn collect_block(function: &str, block: &HirBlock, source: &str, out: &mut Vec<ExprInfo>) {
     for statement in &block.statements {
         match statement {
             HirStmt::Let(binding) => collect_expr(function, &binding.value, source, out),
-            HirStmt::Assign(assign) => collect_expr(function, &assign.value, source, out),
+            HirStmt::Assign(assign) => collect_expr(
+                function,
+                assignment_rhs(&assign.value, assign.compound),
+                source,
+                out,
+            ),
             HirStmt::IndexAssign(assign) => {
                 collect_expr(function, &assign.index, source, out);
                 collect_expr(function, &assign.value, source, out);
@@ -72,7 +90,9 @@ fn collect_block(function: &str, block: &HirBlock, source: &str, out: &mut Vec<E
                 collect_block(function, &loop_stmt.body, source, out);
             }
             HirStmt::Eval(value) => collect_expr(function, value, source, out),
-            HirStmt::FrameStore { value, .. } => collect_expr(function, value, source, out),
+            HirStmt::FrameStore {
+                value, compound, ..
+            } => collect_expr(function, assignment_rhs(value, *compound), source, out),
         }
     }
     if let Some(tail) = &block.tail {
@@ -210,7 +230,11 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
         for statement in &block.statements {
             let found = match statement {
                 HirStmt::Let(binding) => find_in_expr(&binding.value, local, OperandContext::None),
-                HirStmt::Assign(assign) => find_in_expr(&assign.value, local, OperandContext::None),
+                HirStmt::Assign(assign) => find_in_expr(
+                    assignment_rhs(&assign.value, assign.compound),
+                    local,
+                    OperandContext::None,
+                ),
                 HirStmt::IndexAssign(assign) => {
                     find_in_expr(&assign.index, local, OperandContext::None)
                         .or_else(|| find_in_expr(&assign.value, local, OperandContext::None))
@@ -225,9 +249,13 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
                         .or_else(|| block_expr(&loop_stmt.body, local))
                 }
                 HirStmt::Eval(value) => find_in_expr(value, local, OperandContext::None),
-                HirStmt::FrameStore { value, .. } => {
-                    find_in_expr(value, local, OperandContext::None)
-                }
+                HirStmt::FrameStore {
+                    value, compound, ..
+                } => find_in_expr(
+                    assignment_rhs(value, *compound),
+                    local,
+                    OperandContext::None,
+                ),
             };
             if found.is_some() {
                 return found;
@@ -655,17 +683,15 @@ pub fn patch_batch(
         return fail(diagnostics);
     }
 
-    // Edits are disjoint, so applying them in source order against the evolving
-    // candidate keeps every later span shifted by the accumulated delta.
     let mut candidate = source.to_owned();
-    let mut delta = 0usize;
     let mut applied: Vec<(String, Range<usize>, Range<usize>)> = Vec::new();
     let mut applied_edits = Vec::new();
     for (request, target) in &resolved {
-        let span = (target.expr.span.start + delta)..(target.expr.span.end + delta);
+        // Earlier edits leave the suffix from this target to EOF unchanged.
+        let start = candidate.len() - (source.len() - target.expr.span.start);
+        let span = start..start + target.expr.span.len();
         match splice(&candidate, span, target.context, &request.expr) {
             Ok((next, expected)) => {
-                delta += next.len() - candidate.len();
                 applied.push((
                     request.id.clone(),
                     target.expr.span.clone(),

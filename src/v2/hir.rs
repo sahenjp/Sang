@@ -712,6 +712,7 @@ pub enum HirStmt {
     Eval(HirExpr),
     /// Write one word of the enclosing handler frame.
     FrameStore {
+        compound: bool,
         offset: usize,
         value: HirExpr,
     },
@@ -748,6 +749,7 @@ pub struct HirLet {
 
 #[derive(Clone, Debug)]
 pub struct HirAssign {
+    pub compound: bool,
     pub offsets: Vec<usize>,
     pub name: String,
     pub value: HirExpr,
@@ -1186,7 +1188,11 @@ impl Lowering<'_, '_> {
                 }),
                 None => value,
             };
-            return Ok(HirStmt::FrameStore { offset, value });
+            return Ok(HirStmt::FrameStore {
+                compound: assign.op.is_some(),
+                offset,
+                value,
+            });
         }
         if !target.mutable {
             return Err(Error::at(
@@ -1276,6 +1282,7 @@ impl Lowering<'_, '_> {
             None => value,
         };
         Ok(HirStmt::Assign(HirAssign {
+            compound: assign.op.is_some(),
             offsets,
             name: assign.name.clone(),
             value,

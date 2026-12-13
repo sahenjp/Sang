@@ -133,8 +133,11 @@ fn unique_staging_dir(parent: &Path) -> std::result::Result<PathBuf, String> {
     Err("could not create a unique build directory".into())
 }
 
-fn build(file: &str, output: &str) -> std::result::Result<i32, String> {
+fn build(file: &str, output: &str, canonical: bool) -> std::result::Result<i32, String> {
     let analysis = analyze_file(file)?;
+    if canonical {
+        require_canonical(file, &analysis)?;
+    }
     jit::check_imports(&analysis.mir.externs).map_err(|e| format!("{file}: {}", e.message))?;
     let requested_output = PathBuf::from(output);
     if requested_output.as_os_str().is_empty() {
@@ -282,8 +285,12 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
     }
     let mut canonical = false;
     let mut rest: Vec<String> = Vec::new();
+    let mut compiler_args = true;
     for arg in args {
-        if arg == "--canonical" {
+        if arg == "--" {
+            compiler_args = false;
+        }
+        if compiler_args && arg == "--canonical" {
             canonical = true;
         } else {
             rest.push(arg.clone());
@@ -304,11 +311,7 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
             Ok(0)
         }
         [command, file, output_flag, output] if command == "build" && output_flag == "-o" => {
-            if canonical {
-                let analysis = analyze_file(file)?;
-                require_canonical(file, &analysis)?;
-            }
-            build(file, output)
+            build(file, output, canonical)
         }
         [command, file] if command == "fmt" => {
             let analysis = analyze_file(file)?;

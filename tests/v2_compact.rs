@@ -163,6 +163,23 @@ fn compound_division_and_remainder_trap_on_zero_like_binary_operators() {
 }
 
 #[test]
+fn indexed_compound_division_and_remainder_preserve_trap_diagnostics() {
+    for op in ["/=", "%="] {
+        let src = Source::new(&format!(
+            "fn main() i64 {{ mut b = buffer(1, -9223372036854775808); b[0] {op} arg(0); b[0] }}"
+        ));
+        for (arg, diagnostic) in [
+            ("0", "division by zero"),
+            ("-1", "integer division overflow"),
+        ] {
+            let out = src.cli(&["run", "FILE", "--", arg]);
+            let message = assert_failure(&out);
+            assert!(message.contains(diagnostic), "{op} {arg}: {message}");
+        }
+    }
+}
+
+#[test]
 fn compound_assignment_updates_a_captured_handler_binding() {
     let value = run_value(
         "effect State {
@@ -553,4 +570,120 @@ fn patch_batch_result_is_revision_stable_and_reinspectable() {
     // The patched source is itself canonical, so --canonical accepts it.
     assert_success(&patched.cli(&["check", "FILE", "--canonical"]));
     assert_eq!(patched.run_stdout(), b"42\n");
+}
+
+#[test]
+fn shortening_batch_edit_preserves_later_spans() {
+    let src = Source::new("fn main() i64 { 12345 + 6 }\n");
+    let rev = src.revision();
+    let batch = format!(
+        r#"[{{"id":"main:tail.l","rev":"{rev}","expr":"2"}},{{"id":"main:tail.r","rev":"{rev}","expr":"40"}}]"#
+    );
+    let out = src.cli(&["patch", "FILE", "--batch", &batch]);
+    assert_success(&out);
+    assert_eq!(
+        field(&batch_json(&out), "source").as_str(),
+        Some("fn main() i64 { 2 + 40 }\n")
+    );
+}
+
+#[test]
+fn compound_target_is_hidden_and_batch_refusal_is_atomic() {
+    let source = "fn main() i64 { mut x = 0; mut y = 1; x += 12345; x }\n";
+    let src = Source::new(source);
+    let rev = src.revision();
+    let inspect = String::from_utf8(src.cli(&["inspect", "FILE"]).stdout).unwrap();
+    for id in ["main:assign0", "main:assign0.l"] {
+        assert!(!inspect.contains(&format!("expr {id} ")), "{inspect}");
+        let out = src.cli(&["patch", "FILE", id, &rev, "y"]);
+        assert!(assert_failure(&out).contains("unknown expression id"));
+        let batch = format!(
+            r#"[{{"id":"main:tail","rev":"{rev}","expr":"0"}},{{"id":"{id}","rev":"{rev}","expr":"y"}}]"#
+        );
+        let out = src.cli(&["patch", "FILE", "--batch", &batch]);
+        assert!(!out.status.success());
+        let report = batch_json(&out);
+        assert_eq!(field(&report, "ok"), &json::Json::Bool(false));
+        assert!(report.get("source").is_none());
+        assert_eq!(fs::read_to_string(&src.0).unwrap(), source);
+    }
+    let out = src.cli(&["patch", "FILE", "main:assign0.r", &rev, "y + 41"]);
+    assert_success(&out);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        source.replace("12345", "y + 41")
+    );
+}
+
+#[test]
+fn canonical_after_separator_is_a_program_argument() {
+    let src = Source::new("fn main() i64 { arg(0) }\n");
+    let out = src.cli(&["run", "FILE", "--", "--canonical", "42"]);
+    assert!(assert_failure(&out).contains("invalid integer argument 0"));
+}
+
+#[test]
+fn indexed_compound_checks_index_once_before_rhs_effects() {
+    let src = Source::new(
+        "fn index() i64 { write_byte(73); arg(0) }
+fn rhs() i64 { write_byte(82); 2 }
+fn main() i64 {
+    mut b = buffer(1, 40);
+    b[index()] += rhs();
+    write_byte(b[0])
+}
+",
+    );
+    let ok = src.cli(&["run", "FILE", "--", "0"]);
+    assert_success(&ok);
+    assert_eq!(ok.stdout, b"IR*");
+    let bad = src.cli(&["run", "FILE", "--", "3"]);
+    assert!(assert_failure(&bad).contains("index out of bounds"));
+    assert_eq!(bad.stdout, b"I");
+}
+
+#[test]
+fn seven_with_extreme_constant_divisors_matches_on_jit_and_aot() {
+    for (expr, want) in [
+        ("arg(0) / -1", -7),
+        ("arg(0) % -1", 0),
+        ("arg(0) / -9223372036854775808", 0),
+        ("arg(0) % -9223372036854775808", 7),
+    ] {
+        let src = Source::new(&format!("fn main() i64 {{ {expr} }}\n"));
+        let binary = Source(src.0.with_extension("bin"));
+        assert_success(&src.cli(&["build", "FILE", "-o", binary.0.to_str().unwrap()]));
+        for out in [
+            src.cli(&["run", "FILE", "--", "7"]),
+            Command::new(&binary.0).arg("7").output().unwrap(),
+        ] {
+            assert_success(&out);
+            assert_eq!(out.stdout, format!("{want}\n").as_bytes(), "{expr}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canonical_build_compiles_the_source_it_checked() {
+    use std::{io::Write, process::Stdio};
+    let binary = Source::new("");
+    // A second read of this pipe returns EOF.
+    let mut build = Command::new(env!("CARGO_BIN_EXE_sangc"))
+        .args(["v2", "build", "/dev/stdin", "--canonical", "-o"])
+        .arg(&binary.0)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    build
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"fn main() i64 {\n    42\n}\n")
+        .unwrap();
+    assert_success(&build.wait_with_output().unwrap());
+    let out = Command::new(&binary.0).output().unwrap();
+    assert_success(&out);
+    assert_eq!(out.stdout, b"42\n");
 }
