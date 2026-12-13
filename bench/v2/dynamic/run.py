@@ -176,7 +176,33 @@ def digest(path):
     return hasher.hexdigest()
 
 
-def tool_record(tool):
+def first_line(text):
+    """First non-empty line of a tool's output, or None."""
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()
+    return None
+
+
+def probe_version(binary):
+    """First line of what `binary --version` prints, or None if it prints none.
+
+    A probe that fails is not an error: every record also carries the SHA-256,
+    which identifies a build whose `--version` this suite cannot read. `stderr`
+    is read as well, because some compilers answer there.
+    """
+    try:
+        completed = subprocess.run(
+            [str(binary), "--version"], capture_output=True, text=True
+        )
+    except OSError:
+        return None
+    if completed.returncode != 0:
+        return None
+    return first_line(completed.stdout) or first_line(completed.stderr)
+
+
+def tool_record(tool, sysroot=False):
     """Resolved path, SHA-256 and version line of a tool found on PATH."""
     found = shutil.which(tool)
     if found is None:
@@ -184,34 +210,41 @@ def tool_record(tool):
     binary = Path(found).resolve()
     # `found` rather than `binary`: a rustup shim answers `rustc --version` with
     # the rustc version only when it is invoked under its own name. The hash is
-    # of the compiler the shim actually runs, which `--print sysroot` names.
-    version = None
-    completed = subprocess.run([found, "--version"], capture_output=True, text=True)
-    if completed.returncode == 0:
-        for line in completed.stdout.splitlines():
-            if line.strip():
-                version = line.strip()
-                break
-    sysroot = subprocess.run(
-        [found, "--print", "sysroot"], capture_output=True, text=True
-    )
-    if sysroot.returncode == 0 and sysroot.stdout.strip():
-        candidate = Path(sysroot.stdout.strip()) / "bin" / tool
-        if candidate.is_file():
-            binary = candidate.resolve()
+    # of the compiler the shim actually runs, which `--print sysroot` names; that
+    # flag is rustc-only, so it is probed only when `sysroot` asks for it.
+    version = probe_version(found)
+    if sysroot:
+        completed = subprocess.run(
+            [found, "--print", "sysroot"], capture_output=True, text=True
+        )
+        if completed.returncode == 0 and completed.stdout.strip():
+            candidate = Path(completed.stdout.strip()) / "bin" / tool
+            if candidate.is_file():
+                binary = candidate.resolve()
     return {"path": str(binary), "sha256": digest(binary), "version": version}
 
 
 def sang_record(path, role):
-    """Identity of one sangc build; its SHA-256 is what a reader can compare."""
+    """Identity of one sangc build: resolved path, SHA-256 and `--version` line.
+
+    `sangc --version` prints the crate version and takes the flag only as the
+    whole command line, which is how it is probed here. A build whose probe
+    prints nothing keeps its SHA-256 and gains a `version_note`, so a report
+    always names both the candidate and the baseline by hash.
+    """
     binary = Path(path).resolve()
-    return {
+    version = probe_version(binary)
+    record = {
         "role": role,
         "path": str(binary),
         "sha256": digest(binary),
-        "version": None,
-        "version_note": "sangc exposes no --version; the sha256 identifies the build",
+        "version": version,
     }
+    if version is None:
+        record["version_note"] = (
+            "sangc --version printed nothing; the sha256 identifies the build"
+        )
+    return record
 
 
 def case_sources(name):
@@ -466,7 +499,7 @@ def main():
                 "label": CPP_LABEL,
             },
             "rust": {
-                **tool_record("rustc"),
+                **tool_record("rustc", sysroot=True),
                 "flags": " ".join(RUST_FLAGS),
                 "label": RUST_LABEL,
             },
