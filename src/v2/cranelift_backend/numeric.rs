@@ -1,17 +1,9 @@
-//! Exact strength reduction for signed `div` and `rem` when the MIR divisor
-//! is a known positive constant.
+//! Lowering for signed division and remainder. The checked-division MIR
+//! routes both zero divisors and the overflow pair `(i64::MIN, -1)` to
+//! their runtime diagnostics before the arithmetic instruction.
 //!
-//! `sdiv`/`srem` trap on a zero divisor and on `i64::MIN / -1`, so the machine
-//! sequence is an `idiv` with those trap edges. A positive constant `c >= 1`
-//! can never trap on either condition, and the preceding checked-division
-//! blocks in the MIR already route the trapping operands away from the
-//! operation itself, so the division may instead be computed with plain
-//! non-trapping arithmetic without changing any observable behaviour:
-//! overflow still wraps and the runtime diagnostics are still produced by
-//! the checks that run before this instruction.
-//!
-//! The general case divides `|a|` (a value in `[0, 2^63]`) by `c` with an
-//! unsigned reciprocal: with `s` the smallest exponent such that `2^s >= c`
+//! For a positive divisor other than a power of two, divide `|a|` (in
+//! `[0, 2^63]`) by `c` using an unsigned reciprocal: with `s` the smallest exponent such that `2^s >= c`
 //! and `m = ceil(2^(63+s) / c)`, `m = (2^(63+s) + e) / c` for some
 //! `0 <= e < c <= 2^s`, so
 //!
@@ -44,20 +36,39 @@ pub(super) fn constant_values(function: &MirFunction) -> HashMap<ValueId, i64> {
     constants
 }
 
-/// Lowers `a op c` for a positive constant `c >= 1` without trapping
-/// instructions. The caller has already checked the divisor range; every
-/// arithmetic instruction below wraps instead of trapping, which matches the
-/// definition of the operation for a divisor that cannot be zero or minus
-/// one.
-pub(super) fn lower_positive_constant(
+/// Lowers a known nonzero divisor after the MIR checks.
+pub(super) fn lower_constant(
     builder: &mut FunctionBuilder<'_>,
     op: BinOp,
     a: ir::Value,
     c: i64,
 ) -> ir::Value {
-    debug_assert!((1..).contains(&c), "strength reduction needs c >= 1");
+    debug_assert_ne!(c, 0);
     let word =
         |builder: &mut FunctionBuilder<'_>, value: i64| builder.ins().iconst(types::I64, value);
+    if c == i64::MIN {
+        // Only MIN has magnitude large enough for a nonzero quotient.
+        let min = word(builder, c);
+        let equal = builder.ins().icmp(IntCC::Equal, a, min);
+        return match op {
+            BinOp::Div => builder.ins().uextend(types::I64, equal),
+            _ => {
+                let zero = word(builder, 0);
+                builder.ins().select(equal, zero, a)
+            }
+        };
+    }
+    if c == -1 {
+        return match op {
+            BinOp::Div => builder.ins().ineg(a),
+            _ => word(builder, 0),
+        };
+    }
+    if c < 0 {
+        // Cranelift's constant-divisor rules use a shift or signed reciprocal.
+        let divisor = word(builder, c);
+        return lower_signed(builder, op, a, divisor);
+    }
     if c == 1 {
         return match op {
             // `a / 1` is exact for every dividend including `i64::MIN`, and
@@ -122,15 +133,9 @@ pub(super) fn lower_positive_constant(
 
 /// Lowers signed `a op b` with a runtime divisor.
 ///
-/// The checked-division blocks in the MIR route a zero divisor and the
-/// `i64::MIN / -1` pair away before this instruction, so the divisor here
-/// is never zero and the overflow pair cannot occur. When both operands
-/// fit a non-negative `u32` — `(a | b) <= 0xFFFFFFFF` read unsigned — the
-/// signed quotient and remainder equal the 32-bit unsigned results, which
-/// the machine computes with `div r32` instead of the 64-bit `idiv`
-/// sequence with its divisor-minus-one guard branch. Wider operands keep
-/// the trapping 64-bit `sdiv`/`srem` fallback, so every remaining trap
-/// edge stays reachable and the slow path keeps its exact results.
+/// When both operands fit a non-negative `u32`, the signed result equals the
+/// zero-extended 32-bit unsigned result. All other pairs use signed i64
+/// arithmetic. Both paths follow the same checked-division MIR branches.
 pub(super) fn lower_dynamic(
     builder: &mut FunctionBuilder<'_>,
     op: BinOp,
@@ -159,13 +164,23 @@ pub(super) fn lower_dynamic(
     let wide = builder.ins().uextend(types::I64, narrow);
     builder.ins().jump(merge, &[wide.into()]);
     builder.switch_to_block(slow);
-    let full = match op {
-        BinOp::Div => builder.ins().sdiv(a, b),
-        _ => builder.ins().srem(a, b),
-    };
+    let full = lower_signed(builder, op, a, b);
     builder.ins().jump(merge, &[full.into()]);
     builder.switch_to_block(merge);
     result
+}
+
+/// Emits the full-width signed operation after the language-level checks.
+pub(super) fn lower_signed(
+    builder: &mut FunctionBuilder<'_>,
+    op: BinOp,
+    a: ir::Value,
+    b: ir::Value,
+) -> ir::Value {
+    match op {
+        BinOp::Div => builder.ins().sdiv(a, b),
+        _ => builder.ins().srem(a, b),
+    }
 }
 
 /// Returns `(m, shift)` with `umulhi(n, m) >> shift == n / d` for every
@@ -337,10 +352,8 @@ mod tests {
         }
     }
 
-    /// Divisors that can trap keep the trapping `sdiv`/`srem` instructions,
-    /// so the checked-division blocks still decide every runtime diagnostic.
     #[test]
-    fn negative_and_zero_constant_divisors_are_not_reduced() {
+    fn let_bound_negative_divisor_truncates_toward_zero() {
         let parsed =
             syntax::parse("fn main() i64 { let x = arg(0); let d = -3; x / d + x % d }").unwrap();
         let hir = hir::lower(&parsed.program).unwrap();

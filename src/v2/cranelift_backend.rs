@@ -376,35 +376,19 @@ pub fn compile_function<M: Backend>(
                             BinOp::Add => builder.ins().iadd(a, b),
                             BinOp::Sub => builder.ins().isub(a, b),
                             BinOp::Mul => builder.ins().imul(a, b),
-                            // A positive constant divisor cannot trap, so the
-                            // exact strength reduction preserves overflow,
-                            // negative results and every runtime diagnostic.
-                            BinOp::Div
-                                if constants.get(right).is_some_and(|&c| (1..).contains(&c)) =>
-                            {
-                                numeric::lower_positive_constant(
-                                    &mut builder,
-                                    BinOp::Div,
-                                    a,
-                                    constants[right],
-                                )
-                            }
-                            BinOp::Rem
-                                if constants.get(right).is_some_and(|&c| (1..).contains(&c)) =>
-                            {
-                                numeric::lower_positive_constant(
-                                    &mut builder,
-                                    BinOp::Rem,
-                                    a,
-                                    constants[right],
-                                )
-                            }
-                            // A runtime divisor keeps the trapping 64-bit
-                            // `sdiv`/`srem`, but operands that fit a
-                            // non-negative `u32` divide exactly with the
-                            // shorter 32-bit unsigned sequence first.
-                            BinOp::Div => numeric::lower_dynamic(&mut builder, BinOp::Div, a, b),
-                            BinOp::Rem => numeric::lower_dynamic(&mut builder, BinOp::Rem, a, b),
+                            BinOp::Div | BinOp::Rem => match constants.get(right) {
+                                Some(&c) if c != 0 => {
+                                    numeric::lower_constant(&mut builder, *op, a, c)
+                                }
+                                // A known negative or wide dividend always misses the u32 path.
+                                _ if constants
+                                    .get(left)
+                                    .is_some_and(|&n| u32::try_from(n).is_err()) =>
+                                {
+                                    numeric::lower_signed(&mut builder, *op, a, b)
+                                }
+                                _ => numeric::lower_dynamic(&mut builder, *op, a, b),
+                            },
                             BinOp::Eq => builder.ins().icmp(IntCC::Equal, a, b),
                             BinOp::Ne => builder.ins().icmp(IntCC::NotEqual, a, b),
                             BinOp::Lt => builder.ins().icmp(IntCC::SignedLessThan, a, b),

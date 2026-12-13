@@ -174,6 +174,10 @@ fn runtime_divisor_edges_match_host_arithmetic() {
         (5, -3),
         (-1, 0xFFFF_FFFF),
         (0xFFFF_FFFF, -0xFFFF_FFFF),
+        (i64::MIN, i64::MIN),
+        (i64::MIN + 1, i64::MIN),
+        (i64::MIN + 1, -1),
+        (i64::MAX, i64::MIN),
         (i64::MIN, i64::MIN / 7),
         (i64::MAX, -i64::MAX / 13),
     ];
@@ -189,6 +193,40 @@ fn runtime_divisor_edges_match_host_arithmetic() {
             expected.push(want);
         }
         assert_backends_print_per_arg(&dir, template, &arg_lists, &expected);
+    }
+}
+
+#[test]
+fn constant_dividends_outside_u32_match_host_arithmetic() {
+    let dir = TempDir::new();
+    let divisors = [i64::MIN, -17, -1, 1, 17, i64::from(u32::MAX), 1 << 32];
+    for a in [i64::MIN, -1, 1 << 32, i64::MAX] {
+        for op in ["/", "%"] {
+            let source = format!("fn main() i64 {{ {a} {op} arg(0) }}");
+            let mut arg_lists = Vec::new();
+            let mut expected = Vec::new();
+            for b in divisors {
+                let result = if op == "/" {
+                    a.checked_div(b)
+                } else {
+                    a.checked_rem(b)
+                };
+                if let Some(value) = result {
+                    arg_lists.push(vec![b.to_string()]);
+                    expected.push(value);
+                }
+            }
+            assert_backends_print_per_arg(&dir, &source, &arg_lists, &expected);
+            if a == i64::MIN {
+                assert_backends_error_per_arg(&dir, &source, &[args(&["0"])], "division by zero");
+                assert_backends_error_per_arg(
+                    &dir,
+                    &source,
+                    &[args(&["-1"])],
+                    "integer division overflow",
+                );
+            }
+        }
     }
 }
 

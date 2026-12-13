@@ -147,14 +147,26 @@ fn args(values: &[&str]) -> Args {
     values.iter().map(|value| value.to_string()).collect()
 }
 
-/// Every divisor covers one power of two, one reciprocal case, the `c == 1`
-/// fold and the extremes of the 64-bit range, on negative and non-negative
-/// dividends. The expected values come from the host's truncating
-/// arithmetic, which is the semantics of the generated code.
+/// Cover powers of two, reciprocal cases, unit divisors, and the signed
+/// extremes. The host's checked arithmetic supplies the expected results.
 #[test]
 fn constant_divisors_match_host_arithmetic_on_edges() {
     let dir = TempDir::new();
-    for c in [1i64, 2, 3, 17, 4096, 65537, i64::MAX] {
+    for c in [
+        1i64,
+        2,
+        3,
+        17,
+        4096,
+        65537,
+        i64::MAX,
+        -1,
+        -2,
+        -17,
+        -65537,
+        -i64::MAX,
+        i64::MIN,
+    ] {
         for (template, op) in [
             ("fn main() i64 { arg(0) / C }", "div"),
             ("fn main() i64 { arg(0) % C }", "rem"),
@@ -162,9 +174,27 @@ fn constant_divisors_match_host_arithmetic_on_edges() {
             let source = template.replace('C', &c.to_string());
             let mut arg_lists = Vec::new();
             let mut expected = Vec::new();
-            for a in [i64::MIN, -c, -1, 0, 1, c - 1, c, 123456789, i64::MAX] {
+            for a in [
+                i64::MIN,
+                i64::MIN + 1,
+                c.wrapping_neg(),
+                -1,
+                0,
+                1,
+                c.wrapping_sub(1),
+                c,
+                c.wrapping_add(1),
+                123456789,
+                i64::MAX,
+            ] {
+                let Some(want) = (if op == "div" {
+                    a.checked_div(c)
+                } else {
+                    a.checked_rem(c)
+                }) else {
+                    continue; // The overflow diagnostic has its own test below.
+                };
                 arg_lists.push(vec![a.to_string()]);
-                let want = if op == "div" { a / c } else { a % c };
                 expected.push(want);
             }
             assert_backends_print_per_arg(&dir, &source, &arg_lists, &expected);
