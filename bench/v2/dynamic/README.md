@@ -193,9 +193,11 @@ host            system, kernel release, machine, python, cpu count, pinned cpu
 parameters      trials, warmups, scale, rust_native, max_ratio
 toolchain       per compiler: resolved path, sha256 of the binary, version line,
                 the exact flags and the column label. `sangc` and
-                `baseline_sangc` carry a null version with a note, because sangc
-                has no --version and the sha256 is what identifies a build; the
-                linker driver (`cc`, or `$CC`) and both Rust variants are here too
+                `baseline_sangc` carry the line `sangc --version` prints
+                (`sangc 1.0.0`), or a null version plus a `version_note` when the
+                probe prints nothing, because the sha256 is what identifies a
+                build either way; the linker driver (`cc`, or `$CC`) and both
+                Rust variants are here too
 cases[]         case, arguments {n, seed}, expected (decimal string),
                 sources {CASE.sg/CASE.cpp/CASE.rs sha256},
                 implementations[label] {wall_*, cpu_*}, ratios[label]
@@ -207,7 +209,11 @@ verdict         "pass" or "fail"
 The compiler hashes and the per-case source hashes are what make a report
 attributable later: two runs can be compared field by field only if they were
 built by the same binaries from the same sources, and a report that omits that
-cannot tell a compiler change from a host change.
+cannot tell a compiler change from a host change. The `version` line of each
+compiler is probed by running it with `--version` and taking its first output
+line, so a candidate and a `--baseline` build are named by the version they
+report as well as by their SHA-256: two sangc builds that print the same
+`sangc 1.0.0` are still told apart by the hash.
 
 
 ## One host's numbers, for scale
@@ -289,4 +295,3 @@ itself refuses to start without `g++` and `rustc`. The test needs no
 `python3` — the oracle values are constants — so it runs in a Rust-only CI job,
 while the full suite needs the C++ and Rust toolchains described under
 [Requirements](#requirements).
-
