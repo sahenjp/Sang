@@ -17,6 +17,10 @@ static std::int64_t wrap_mul(std::int64_t a, std::int64_t b) {
                                      static_cast<std::uint64_t>(b));
 }
 
+// The driver never passes a negative argument and the suite depends on that:
+// `arg(n)` in Sang accepts a sign while Python's `%` is not the C-family
+// remainder, so a negative value has no single meaning across the three
+// implementations. Reject one here instead of diverging silently.
 static std::int64_t parse_argument(const char *text) {
     errno = 0;
     char *end = nullptr;
