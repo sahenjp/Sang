@@ -507,11 +507,10 @@ impl<'a> Parser<'a> {
     }
 
     fn expr(&mut self, min_precedence: u8) -> Result<Expr> {
-        self.depth += 1;
         if self.depth > 256 {
-            self.depth -= 1;
             return Err(Error::new("expression nesting exceeds 256 levels"));
         }
+        self.depth += 1;
         let result = (|| {
             let checkpoint = self.checkpoint();
             let mut left = self.unary()?;
@@ -558,28 +557,25 @@ impl<'a> Parser<'a> {
     }
 
     fn unary(&mut self) -> Result<Expr> {
-        self.depth += 1;
-        if self.depth > 256 {
-            self.depth -= 1;
-            return Err(Error::new("expression nesting exceeds 256 levels"));
-        }
-        let result = (|| {
-            self.eat_trivia();
-            if self.at(TokenKind::Minus) {
-                self.start(NodeKind::UnaryExpr);
-                let token = self.expect(TokenKind::Minus, "-")?.clone();
-                let value = self.unary()?;
-                let span = token.span.start..value.span.end;
-                self.complete();
-                return Ok(Expr {
-                    kind: ExprKind::Unary(UnaryOp::Neg, Box::new(value)),
-                    span,
-                });
+        self.eat_trivia();
+        if self.at(TokenKind::Minus) {
+            if self.depth > 256 {
+                return Err(Error::new("expression nesting exceeds 256 levels"));
             }
-            self.primary()
-        })();
-        self.depth -= 1;
-        result
+            self.start(NodeKind::UnaryExpr);
+            let token = self.expect(TokenKind::Minus, "-")?.clone();
+            self.depth += 1;
+            let value = self.unary();
+            self.depth -= 1;
+            let value = value?;
+            let span = token.span.start..value.span.end;
+            self.complete();
+            return Ok(Expr {
+                kind: ExprKind::Unary(UnaryOp::Neg, Box::new(value)),
+                span,
+            });
+        }
+        self.primary()
     }
 
     fn primary(&mut self) -> Result<Expr> {
@@ -685,6 +681,15 @@ pub fn parse_expression(source: &str) -> Result<Expr> {
         return Err(Error::new("replacement expression exceeds 64 KiB limit"));
     }
     let tokens = lex(source);
+    let meaningful_tokens = tokens
+        .iter()
+        .filter(|token| !token.kind.is_trivia())
+        .count();
+    if meaningful_tokens > 1024 {
+        return Err(Error::new(
+            "replacement expression exceeds 1024 token limit",
+        ));
+    }
     let mut parser = Parser::new(&tokens);
     parser.start(NodeKind::Root);
     let expr = parser.expr(0)?;
