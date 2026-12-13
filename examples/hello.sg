@@ -1,0 +1,6 @@
+fn greet(name str) !io:
+    print("Hello, ")
+    println(name)
+
+fn main():
+    "Sang!" |> greet
