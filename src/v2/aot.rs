@@ -1,0 +1,508 @@
+use super::hir::{HirBlock, HirExpr, HirExprKind, HirFunction, HirProgram, HirStmt, Type};
+use super::syntax::{BinOp, UnaryOp};
+use std::fmt::Write;
+
+const CALL_STACK_BUDGET_BYTES: i64 = 2 * 1024 * 1024;
+
+const RUNTIME: &str = r#"#include <errno.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define SANG_CALL_STACK_BUDGET_BYTES (2 * 1024 * 1024)
+
+typedef struct {
+    int64_t len;
+    int64_t data[];
+} sang_buffer;
+
+static int sang_argc;
+static char **sang_argv;
+
+static void sang_simple_error(const char *message) {
+    fprintf(stderr, "sang runtime error: %s\n", message);
+    exit(1);
+}
+
+static void sang_runtime_error(int64_t code) {
+    if (code == 1) {
+        sang_simple_error("division by zero");
+    } else if (code == 2) {
+        sang_simple_error("integer division overflow");
+    } else {
+        sang_simple_error("maximum call depth exceeded");
+    }
+}
+
+static inline int64_t sang_add(int64_t a, int64_t b) {
+    return (int64_t)((uint64_t)a + (uint64_t)b);
+}
+
+static inline int64_t sang_sub(int64_t a, int64_t b) {
+    return (int64_t)((uint64_t)a - (uint64_t)b);
+}
+
+static inline int64_t sang_mul(int64_t a, int64_t b) {
+    return (int64_t)((uint64_t)a * (uint64_t)b);
+}
+
+static inline int64_t sang_neg(int64_t a) {
+    return (int64_t)(0u - (uint64_t)a);
+}
+
+static inline int64_t sang_div(int64_t a, int64_t b) {
+    if (b == 0) sang_runtime_error(1);
+    if (a == INT64_MIN && b == -1) sang_runtime_error(2);
+    return a / b;
+}
+
+static inline int64_t sang_rem(int64_t a, int64_t b) {
+    if (b == 0) sang_runtime_error(1);
+    if (a == INT64_MIN && b == -1) sang_runtime_error(2);
+    return a % b;
+}
+
+static inline sang_buffer *sang_buffer_alloc(int64_t len, int64_t fill) {
+    if (len < 0 || (uint64_t)len > (SIZE_MAX - sizeof(sang_buffer)) / sizeof(int64_t)) {
+        sang_simple_error("invalid buffer size");
+    }
+    size_t size = sizeof(sang_buffer) + (size_t)len * sizeof(int64_t);
+    sang_buffer *buffer = (sang_buffer *)calloc(1, size);
+    if (!buffer) {
+        sang_simple_error("buffer allocation failed");
+    }
+    buffer->len = len;
+    if (fill != 0) {
+        for (int64_t i = 0; i < len; ++i) {
+            buffer->data[i] = fill;
+        }
+    }
+    return buffer;
+}
+
+static inline int64_t sang_buffer_len(const sang_buffer *buffer) {
+    return buffer->len;
+}
+
+static inline void sang_check_index(const sang_buffer *buffer, int64_t index) {
+    if (index < 0 || index >= buffer->len) {
+        sang_simple_error("index out of bounds");
+    }
+}
+
+static inline int64_t sang_buffer_load(const sang_buffer *buffer, int64_t index) {
+    sang_check_index(buffer, index);
+    return buffer->data[index];
+}
+
+static inline void sang_buffer_store(sang_buffer *buffer, int64_t index, int64_t value) {
+    sang_check_index(buffer, index);
+    buffer->data[index] = value;
+}
+
+static inline void sang_buffer_free(sang_buffer *buffer) {
+    free(buffer);
+}
+
+static void sang_missing_integer_argument(int64_t index) {
+    fprintf(stderr, "sang runtime error: missing integer argument %" PRId64 "\n", index);
+    exit(1);
+}
+
+static void sang_invalid_integer_argument(int64_t index) {
+    fprintf(stderr, "sang runtime error: invalid integer argument %" PRId64 "\n", index);
+    exit(1);
+}
+
+static int64_t sang_parse_integer(const char *text, int64_t index) {
+    const unsigned char *p = (const unsigned char *)text;
+    if (*p == '+' || *p == '-') ++p;
+    if (!*p) sang_invalid_integer_argument(index);
+    for (const unsigned char *digit = p; *digit; ++digit) {
+        if (*digit < '0' || *digit > '9') {
+            sang_invalid_integer_argument(index);
+        }
+    }
+    errno = 0;
+    char *end = NULL;
+    intmax_t value = strtoimax(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0' || value > INT64_MAX || value < INT64_MIN) {
+        sang_invalid_integer_argument(index);
+    }
+    return (int64_t)value;
+}
+
+static int64_t sang_arg(int64_t index) {
+    if (index < 0) {
+        sang_simple_error("invalid argument index");
+    }
+    if (index >= sang_argc - 1) {
+        sang_missing_integer_argument(index);
+    }
+    return sang_parse_integer(sang_argv[index + 1], index);
+}
+
+"#;
+
+fn c_type(ty: Type) -> &'static str {
+    match ty {
+        Type::I64 | Type::Bool | Type::Unit => "int64_t",
+        Type::Buffer => "sang_buffer *",
+        Type::Slice => "const sang_buffer *",
+    }
+}
+
+fn literal(value: i64) -> String {
+    if value == i64::MIN {
+        "INT64_MIN".to_owned()
+    } else if value < 0 {
+        format!("-INT64_C({})", value.unsigned_abs())
+    } else {
+        format!("INT64_C({value})")
+    }
+}
+
+fn indent(out: &mut String, depth: usize) {
+    for _ in 0..depth {
+        out.push_str("    ");
+    }
+}
+
+fn line(out: &mut String, depth: usize, text: impl AsRef<str>) {
+    indent(out, depth);
+    out.push_str(text.as_ref());
+    out.push('\n');
+}
+
+struct Emitter {
+    temp: usize,
+}
+
+impl Emitter {
+    fn fresh(&mut self, prefix: &str) -> String {
+        let id = self.temp;
+        self.temp += 1;
+        format!("{prefix}{id}")
+    }
+
+    fn emit_expr(&mut self, expr: &HirExpr, out: &mut String, depth: usize) -> String {
+        match &expr.kind {
+            HirExprKind::Int(value) => literal(*value),
+            HirExprKind::Var(name) => format!("v_{name}"),
+            HirExprKind::Unary(op, value) => {
+                let value = self.emit_expr(value, out, depth);
+                let dst = self.fresh("sang_t");
+                let operation = match op {
+                    UnaryOp::Neg => format!("sang_neg({value})"),
+                };
+                line(out, depth, format!("int64_t {dst} = {operation};"));
+                dst
+            }
+            HirExprKind::Binary(op, left, right) => {
+                let left = self.emit_expr(left, out, depth);
+                let right = self.emit_expr(right, out, depth);
+                let operation = match op {
+                    BinOp::Add => format!("sang_add({left}, {right})"),
+                    BinOp::Sub => format!("sang_sub({left}, {right})"),
+                    BinOp::Mul => format!("sang_mul({left}, {right})"),
+                    BinOp::Div => format!("sang_div({left}, {right})"),
+                    BinOp::Rem => format!("sang_rem({left}, {right})"),
+                    BinOp::Eq => format!("({left} == {right})"),
+                    BinOp::Ne => format!("({left} != {right})"),
+                    BinOp::Lt => format!("({left} < {right})"),
+                    BinOp::Le => format!("({left} <= {right})"),
+                    BinOp::Gt => format!("({left} > {right})"),
+                    BinOp::Ge => format!("({left} >= {right})"),
+                };
+                let dst = self.fresh("sang_t");
+                line(out, depth, format!("int64_t {dst} = {operation};"));
+                dst
+            }
+            HirExprKind::Call(function, args) => {
+                let mut values = Vec::new();
+                for arg in args {
+                    values.push(self.emit_expr(arg, out, depth));
+                }
+                values.push("sang_fuel".to_owned());
+                let dst = self.fresh("sang_t");
+                line(
+                    out,
+                    depth,
+                    format!("int64_t {dst} = sang_fn_{function}({});", values.join(", ")),
+                );
+                dst
+            }
+            HirExprKind::If(condition, then_block, else_block) => {
+                let condition = self.emit_expr(condition, out, depth);
+                if expr.ty == Type::Unit {
+                    line(out, depth, format!("if ({condition})"));
+                    self.emit_block(then_block, out, depth, None);
+                    line(out, depth, "else");
+                    self.emit_block(else_block, out, depth, None);
+                    return literal(0);
+                }
+                let dst = self.fresh("sang_t");
+                line(out, depth, format!("int64_t {dst};"));
+                line(out, depth, format!("if ({condition})"));
+                self.emit_block(then_block, out, depth, Some(&dst));
+                line(out, depth, "else");
+                self.emit_block(else_block, out, depth, Some(&dst));
+                dst
+            }
+            HirExprKind::Index(base, index) => {
+                let base = self.emit_expr(base, out, depth);
+                let index = self.emit_expr(index, out, depth);
+                let dst = self.fresh("sang_t");
+                line(
+                    out,
+                    depth,
+                    format!("int64_t {dst} = sang_buffer_load({base}, {index});"),
+                );
+                dst
+            }
+            HirExprKind::Len(base) => {
+                let base = self.emit_expr(base, out, depth);
+                let dst = self.fresh("sang_t");
+                line(
+                    out,
+                    depth,
+                    format!("int64_t {dst} = sang_buffer_len({base});"),
+                );
+                dst
+            }
+            HirExprKind::Buffer(len, fill) => {
+                let len = self.emit_expr(len, out, depth);
+                let fill = self.emit_expr(fill, out, depth);
+                let dst = self.fresh("sang_t");
+                line(
+                    out,
+                    depth,
+                    format!("sang_buffer *{dst} = sang_buffer_alloc({len}, {fill});"),
+                );
+                dst
+            }
+            HirExprKind::Arg(index) => {
+                let index = self.emit_expr(index, out, depth);
+                let dst = self.fresh("sang_t");
+                line(out, depth, format!("int64_t {dst} = sang_arg({index});"));
+                dst
+            }
+        }
+    }
+
+    fn emit_block(
+        &mut self,
+        block: &HirBlock,
+        out: &mut String,
+        depth: usize,
+        capture: Option<&str>,
+    ) {
+        line(out, depth, "{");
+        for statement in &block.statements {
+            self.emit_stmt(statement, out, depth + 1);
+        }
+        if let Some(tail) = &block.tail {
+            let value = self.emit_expr(tail, out, depth + 1);
+            if let Some(capture) = capture {
+                line(out, depth + 1, format!("{capture} = {value};"));
+            }
+        }
+        for statement in block.statements.iter().rev() {
+            if let HirStmt::Let(binding) = statement {
+                if binding.value.ty == Type::Buffer {
+                    line(
+                        out,
+                        depth + 1,
+                        format!("sang_buffer_free(v_{});", binding.name),
+                    );
+                }
+            }
+        }
+        line(out, depth, "}");
+    }
+
+    fn emit_stmt(&mut self, statement: &HirStmt, out: &mut String, depth: usize) {
+        match statement {
+            HirStmt::Let(binding) => {
+                let value = self.emit_expr(&binding.value, out, depth);
+                line(
+                    out,
+                    depth,
+                    format!("{} v_{} = {value};", c_type(binding.value.ty), binding.name),
+                );
+            }
+            HirStmt::Assign(assign) => {
+                let value = self.emit_expr(&assign.value, out, depth);
+                line(out, depth, format!("v_{} = {value};", assign.name));
+            }
+            HirStmt::IndexAssign(assign) => {
+                let index = self.emit_expr(&assign.index, out, depth);
+                let value = self.emit_expr(&assign.value, out, depth);
+                line(
+                    out,
+                    depth,
+                    format!("sang_buffer_store(v_{}, {index}, {value});", assign.name),
+                );
+            }
+            HirStmt::Eval(value) => {
+                self.emit_expr(value, out, depth);
+            }
+            HirStmt::For(loop_stmt) => {
+                let start = self.emit_expr(&loop_stmt.start, out, depth);
+                let end = self.emit_expr(&loop_stmt.end, out, depth);
+                let end_value = self.fresh("sang_end");
+                line(out, depth, format!("int64_t {end_value} = {end};"));
+                line(
+                    out,
+                    depth,
+                    format!(
+                        "for (int64_t v_{} = {start}; v_{} < {end_value}; ++v_{})",
+                        loop_stmt.name, loop_stmt.name, loop_stmt.name
+                    ),
+                );
+                self.emit_block(&loop_stmt.body, out, depth, None);
+            }
+        }
+    }
+}
+
+fn expr_cost(expr: &HirExpr) -> usize {
+    1 + match &expr.kind {
+        HirExprKind::Int(_) | HirExprKind::Var(_) => 0,
+        HirExprKind::Unary(_, value) | HirExprKind::Len(value) | HirExprKind::Arg(value) => {
+            expr_cost(value)
+        }
+        HirExprKind::Binary(_, left, right)
+        | HirExprKind::Index(left, right)
+        | HirExprKind::Buffer(left, right) => expr_cost(left) + expr_cost(right),
+        HirExprKind::Call(_, args) => args.iter().map(expr_cost).sum(),
+        HirExprKind::If(condition, then_block, else_block) => {
+            expr_cost(condition) + block_cost(then_block) + block_cost(else_block)
+        }
+    }
+}
+
+fn block_cost(block: &HirBlock) -> usize {
+    block
+        .statements
+        .iter()
+        .map(|statement| match statement {
+            HirStmt::Let(binding) => expr_cost(&binding.value),
+            HirStmt::Assign(assign) => expr_cost(&assign.value),
+            HirStmt::IndexAssign(assign) => expr_cost(&assign.index) + expr_cost(&assign.value),
+            HirStmt::For(loop_stmt) => {
+                expr_cost(&loop_stmt.start)
+                    + expr_cost(&loop_stmt.end)
+                    + block_cost(&loop_stmt.body)
+            }
+            HirStmt::Eval(value) => expr_cost(value),
+        })
+        .sum::<usize>()
+        + block.tail.as_ref().map(expr_cost).unwrap_or(0)
+}
+
+fn max_call_args(expr: &HirExpr) -> usize {
+    let nested = match &expr.kind {
+        HirExprKind::Int(_) | HirExprKind::Var(_) => 0,
+        HirExprKind::Unary(_, value) | HirExprKind::Len(value) | HirExprKind::Arg(value) => {
+            max_call_args(value)
+        }
+        HirExprKind::Binary(_, left, right)
+        | HirExprKind::Index(left, right)
+        | HirExprKind::Buffer(left, right) => max_call_args(left).max(max_call_args(right)),
+        HirExprKind::Call(_, args) => args
+            .iter()
+            .map(max_call_args)
+            .max()
+            .unwrap_or(0)
+            .max(args.len() + 1),
+        HirExprKind::If(condition, then_block, else_block) => max_call_args(condition)
+            .max(block_max_call_args(then_block))
+            .max(block_max_call_args(else_block)),
+    };
+    nested
+}
+
+fn block_max_call_args(block: &HirBlock) -> usize {
+    block
+        .statements
+        .iter()
+        .map(|statement| match statement {
+            HirStmt::Let(binding) => max_call_args(&binding.value),
+            HirStmt::Assign(assign) => max_call_args(&assign.value),
+            HirStmt::IndexAssign(assign) => {
+                max_call_args(&assign.index).max(max_call_args(&assign.value))
+            }
+            HirStmt::For(loop_stmt) => max_call_args(&loop_stmt.start)
+                .max(max_call_args(&loop_stmt.end))
+                .max(block_max_call_args(&loop_stmt.body)),
+            HirStmt::Eval(value) => max_call_args(value),
+        })
+        .max()
+        .unwrap_or(0)
+        .max(block.tail.as_ref().map(max_call_args).unwrap_or(0))
+}
+
+fn frame_cost(function: &HirFunction) -> i64 {
+    let slots = block_cost(&function.body)
+        .saturating_add(block_max_call_args(&function.body))
+        .saturating_add(1);
+    256i64.saturating_add(
+        i64::try_from(slots)
+            .unwrap_or(i64::MAX / 8)
+            .saturating_mul(8),
+    )
+}
+
+fn prototype(function: &HirFunction) -> String {
+    let mut params = function
+        .params
+        .iter()
+        .map(|(name, ty)| format!("{} v_{name}", c_type(*ty)))
+        .collect::<Vec<_>>();
+    params.push("int64_t sang_fuel".to_owned());
+    format!(
+        "static inline int64_t sang_fn_{}({})",
+        function.name,
+        params.join(", ")
+    )
+}
+
+/// Generate a complete optimized-C translation unit from typed HIR. The C
+/// compiler is invoked by the CLI; this function itself has no process or
+/// shell interaction.
+pub fn generate_c(program: &HirProgram) -> String {
+    let mut out = RUNTIME.to_owned();
+    for function in &program.functions {
+        writeln!(out, "{};", prototype(function)).unwrap();
+    }
+    out.push('\n');
+    for function in &program.functions {
+        writeln!(out, "{} {{", prototype(function)).unwrap();
+        let cost = frame_cost(function);
+        writeln!(
+            out,
+            "    if (sang_fuel < INT64_C({cost})) sang_runtime_error(3);"
+        )
+        .unwrap();
+        writeln!(out, "    sang_fuel = sang_sub(sang_fuel, INT64_C({cost}));").unwrap();
+        writeln!(out, "    int64_t sang_result;").unwrap();
+        let mut emitter = Emitter { temp: 0 };
+        emitter.emit_block(&function.body, &mut out, 0, Some("sang_result"));
+        writeln!(out, "    return sang_result;").unwrap();
+        writeln!(out, "}}\n").unwrap();
+    }
+    out.push_str(
+        r#"int main(int argc, char **argv) {
+    sang_argc = argc;
+    sang_argv = argv;
+    int64_t result = sang_fn_main(SANG_CALL_STACK_BUDGET_BYTES);
+    printf("%" PRId64 "\n", result);
+    return 0;
+}
+"#,
+    );
+    let _ = CALL_STACK_BUDGET_BYTES;
+    out
+}

@@ -8,6 +8,9 @@ pub enum TokenKind {
     Int,
     Fn,
     Let,
+    Mut,
+    For,
+    In,
     If,
     Else,
     I64Ty,
@@ -15,8 +18,11 @@ pub enum TokenKind {
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Comma,
     Semicolon,
+    DotDot,
     Eq,
     Plus,
     Minus,
@@ -49,6 +55,9 @@ fn keyword(text: &str) -> TokenKind {
     match text {
         "fn" => TokenKind::Fn,
         "let" => TokenKind::Let,
+        "mut" => TokenKind::Mut,
+        "for" => TokenKind::For,
+        "in" => TokenKind::In,
         "if" => TokenKind::If,
         "else" => TokenKind::Else,
         "i64" => TokenKind::I64Ty,
@@ -121,8 +130,18 @@ pub fn lex(source: &str) -> Vec<Token> {
                 ')' => TokenKind::RParen,
                 '{' => TokenKind::LBrace,
                 '}' => TokenKind::RBrace,
+                '[' => TokenKind::LBracket,
+                ']' => TokenKind::RBracket,
                 ',' => TokenKind::Comma,
                 ';' => TokenKind::Semicolon,
+                '.' => {
+                    if rest.starts_with("..") {
+                        end = offset + 2;
+                        TokenKind::DotDot
+                    } else {
+                        TokenKind::Unknown
+                    }
+                }
                 '+' => TokenKind::Plus,
                 '-' => TokenKind::Minus,
                 '*' => TokenKind::Star,
@@ -179,7 +198,7 @@ mod tests {
 
     #[test]
     fn tokenization_is_lossless() {
-        let src = "// x\nfn main() i64 { 1 + 2 } # tail\n";
+        let src = "// x\nfn main() i64 { mut a = buffer(2, 0); a[0] = 1; for i in 0..2 { a[i] = i; } a[1] } # tail\n";
         let tokens = lex(src);
         assert_eq!(
             tokens.iter().map(|t| t.text.as_str()).collect::<String>(),

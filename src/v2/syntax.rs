@@ -17,25 +17,87 @@ pub struct Function {
     pub span: Range<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamType {
+    I64,
+    SliceI64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
     pub name: String,
     pub span: Range<usize>,
+    pub ty: ParamType,
     pub ty_span: Range<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
-    pub lets: Vec<Let>,
-    pub tail: Expr,
+    pub statements: Vec<Stmt>,
+    pub tail: Option<Expr>,
     pub span: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stmt {
+    Let(Let),
+    Assign(Assign),
+    IndexAssign(IndexAssign),
+    For(For),
+    Eval(Eval),
+}
+
+impl Stmt {
+    pub fn span(&self) -> Range<usize> {
+        match self {
+            Stmt::Let(stmt) => stmt.span.clone(),
+            Stmt::Assign(stmt) => stmt.span.clone(),
+            Stmt::IndexAssign(stmt) => stmt.span.clone(),
+            Stmt::For(stmt) => stmt.span.clone(),
+            Stmt::Eval(stmt) => stmt.span.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Let {
     pub name: String,
     pub name_span: Range<usize>,
+    pub mutable: bool,
     pub value: Expr,
+    pub span: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Assign {
+    pub name: String,
+    pub name_span: Range<usize>,
+    pub value: Expr,
+    pub span: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexAssign {
+    pub name: String,
+    pub name_span: Range<usize>,
+    pub index: Expr,
+    pub value: Expr,
+    pub span: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Eval {
+    pub value: Expr,
+    pub span: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct For {
+    pub name: String,
+    pub name_span: Range<usize>,
+    pub start: Expr,
+    pub end: Expr,
+    pub body: Block,
     pub span: Range<usize>,
 }
 
@@ -53,6 +115,7 @@ pub enum ExprKind {
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
     If(Box<Expr>, Box<Block>, Box<Block>),
+    Index(Box<Expr>, Box<Expr>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,12 +157,17 @@ pub enum NodeKind {
     Param,
     Block,
     LetStmt,
+    AssignStmt,
+    IndexAssignStmt,
+    ForStmt,
+    EvalStmt,
     Literal,
     Variable,
     UnaryExpr,
     BinaryExpr,
     CallExpr,
     IfExpr,
+    IndexExpr,
     ParenExpr,
     Error,
 }
@@ -218,14 +286,30 @@ pub fn parse(source: &str) -> Result<Parsed> {
 
 fn missing_semicolons_in_block(block: &Block) -> usize {
     block
-        .lets
+        .statements
         .iter()
-        .map(|binding| {
-            usize::from(binding.value.span.end == binding.span.end)
-                .saturating_add(missing_semicolons_in_expr(&binding.value))
+        .map(|stmt| match stmt {
+            Stmt::Let(binding) => usize::from(binding.value.span.end == binding.span.end)
+                .saturating_add(missing_semicolons_in_expr(&binding.value)),
+            Stmt::Assign(assign) => usize::from(assign.value.span.end == assign.span.end)
+                .saturating_add(missing_semicolons_in_expr(&assign.value)),
+            Stmt::IndexAssign(assign) => usize::from(assign.value.span.end == assign.span.end)
+                .saturating_add(missing_semicolons_in_expr(&assign.index))
+                .saturating_add(missing_semicolons_in_expr(&assign.value)),
+            Stmt::For(loop_stmt) => missing_semicolons_in_expr(&loop_stmt.start)
+                .saturating_add(missing_semicolons_in_expr(&loop_stmt.end))
+                .saturating_add(missing_semicolons_in_block(&loop_stmt.body)),
+            Stmt::Eval(eval) => usize::from(eval.value.span.end == eval.span.end)
+                .saturating_add(missing_semicolons_in_expr(&eval.value)),
         })
         .sum::<usize>()
-        .saturating_add(missing_semicolons_in_expr(&block.tail))
+        .saturating_add(
+            block
+                .tail
+                .as_ref()
+                .map(missing_semicolons_in_expr)
+                .unwrap_or(0),
+        )
 }
 
 fn missing_semicolons_in_expr(expr: &Expr) -> usize {
@@ -238,6 +322,9 @@ fn missing_semicolons_in_expr(expr: &Expr) -> usize {
         ExprKind::If(condition, then_block, else_block) => missing_semicolons_in_expr(condition)
             .saturating_add(missing_semicolons_in_block(then_block))
             .saturating_add(missing_semicolons_in_block(else_block)),
+        ExprKind::Index(base, index) => {
+            missing_semicolons_in_expr(base).saturating_add(missing_semicolons_in_expr(index))
+        }
         ExprKind::Int(_) | ExprKind::Var(_) => 0,
     }
 }
@@ -349,6 +436,17 @@ impl<'a> Parser<'a> {
         None
     }
 
+    fn significant_after(&self, mut index: usize) -> Option<usize> {
+        index += 1;
+        while index < self.tokens.len() {
+            if !self.tokens[index].kind.is_trivia() {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
     fn significant_kind(&self, nth: usize) -> Option<TokenKind> {
         self.significant_index(nth)
             .and_then(|i| self.tokens.get(i))
@@ -406,6 +504,23 @@ impl<'a> Parser<'a> {
         Ok((token.text.clone(), token.span.clone()))
     }
 
+    fn param_type(&mut self) -> Result<(ParamType, Range<usize>)> {
+        if self.at(TokenKind::I64Ty) {
+            let token = self.expect(TokenKind::I64Ty, "parameter type")?.clone();
+            return Ok((ParamType::I64, token.span));
+        }
+        if self.at(TokenKind::LBracket) {
+            let open = self.expect(TokenKind::LBracket, "[")?.clone();
+            self.expect(TokenKind::I64Ty, "i64 slice element type")?;
+            let close = self.expect(TokenKind::RBracket, "]")?.clone();
+            return Ok((ParamType::SliceI64, open.span.start..close.span.end));
+        }
+        let span = self
+            .significant_span()
+            .unwrap_or(self.last_significant_end..self.last_significant_end);
+        Err(Error::at("expected i64 or [i64] parameter type", span))
+    }
+
     fn function(&mut self) -> Result<Function> {
         self.start(NodeKind::Function);
         let fn_token = self.expect(TokenKind::Fn, "fn")?.clone();
@@ -413,6 +528,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LParen, "(")?;
         self.start(NodeKind::ParamList);
         let mut params = Vec::new();
+        let mut last_type_span = None;
         if !self.at(TokenKind::RParen) {
             loop {
                 self.start(NodeKind::Param);
@@ -422,12 +538,14 @@ impl<'a> Parser<'a> {
                     self.eat(TokenKind::Comma);
                     names.push(self.expect_ident()?);
                 }
-                let type_token = self.expect(TokenKind::I64Ty, "i64 parameter type")?.clone();
+                let (ty, type_span) = self.param_type()?;
+                last_type_span = Some(type_span.clone());
                 for (param_name, param_span) in names {
                     params.push(Param {
                         name: param_name,
                         span: param_span,
-                        ty_span: type_token.span.clone(),
+                        ty,
+                        ty_span: type_span.clone(),
                     });
                 }
                 self.complete();
@@ -435,7 +553,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 if self.at(TokenKind::RParen) {
-                    let span = self.significant_span().unwrap_or(type_token.span.clone());
+                    let span = self.significant_span().unwrap_or_else(|| type_span.clone());
                     return Err(Error::at("trailing comma in parameter list", span));
                 }
             }
@@ -446,6 +564,7 @@ impl<'a> Parser<'a> {
         let body = self.block()?;
         let end = body.span.end;
         self.complete();
+        let _ = last_type_span;
         Ok(Function {
             name,
             name_span,
@@ -456,53 +575,203 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn finish_statement(&mut self, value_end: usize, label: &str) -> Result<usize> {
+        let newline = self.eat_trivia();
+        let had_semicolon = self.eat(TokenKind::Semicolon);
+        if !had_semicolon && !newline && !self.at(TokenKind::RBrace) {
+            let span = self.significant_span().unwrap_or(value_end..value_end);
+            return Err(Error::at(
+                format!("expected semicolon or newline after {label}"),
+                span,
+            ));
+        }
+        Ok(self.last_significant_end)
+    }
+
+    fn index_assignment_ahead(&self) -> bool {
+        if self.significant_kind(0) != Some(TokenKind::Ident)
+            || self.significant_kind(1) != Some(TokenKind::LBracket)
+        {
+            return false;
+        }
+        let Some(mut index) = self.significant_index(1) else {
+            return false;
+        };
+        let mut bracket_depth = 0usize;
+        let mut paren_depth = 0usize;
+        let mut brace_depth = 0usize;
+        while index < self.tokens.len() {
+            let token = &self.tokens[index];
+            if !token.kind.is_trivia() {
+                match token.kind {
+                    TokenKind::LBracket => bracket_depth += 1,
+                    TokenKind::RBracket => {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        if bracket_depth == 0 && paren_depth == 0 && brace_depth == 0 {
+                            return self
+                                .significant_after(index)
+                                .and_then(|next| self.tokens.get(next))
+                                .is_some_and(|next| next.kind == TokenKind::Eq);
+                        }
+                    }
+                    TokenKind::LParen => paren_depth += 1,
+                    TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                    TokenKind::LBrace => brace_depth += 1,
+                    TokenKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+                    TokenKind::Semicolon
+                        if bracket_depth == 0 && paren_depth == 0 && brace_depth == 0 =>
+                    {
+                        return false
+                    }
+                    _ => {}
+                }
+            }
+            index += 1;
+        }
+        false
+    }
+
+    fn let_stmt(&mut self, mutable: bool) -> Result<Let> {
+        self.start(NodeKind::LetStmt);
+        let keyword = if mutable {
+            self.expect(TokenKind::Mut, "mut")?.clone()
+        } else {
+            self.expect(TokenKind::Let, "let")?.clone()
+        };
+        let (name, name_span) = self.expect_ident()?;
+        self.expect(TokenKind::Eq, "=")?;
+        let value = self.expr(0)?;
+        let end = self.finish_statement(value.span.end, "binding")?;
+        self.complete();
+        Ok(Let {
+            name,
+            name_span,
+            mutable,
+            value,
+            span: keyword.span.start..end,
+        })
+    }
+
+    fn assign_stmt(&mut self) -> Result<Assign> {
+        self.start(NodeKind::AssignStmt);
+        let (name, name_span) = self.expect_ident()?;
+        self.expect(TokenKind::Eq, "=")?;
+        let value = self.expr(0)?;
+        let end = self.finish_statement(value.span.end, "assignment")?;
+        self.complete();
+        Ok(Assign {
+            name,
+            name_span: name_span.clone(),
+            value,
+            span: name_span.start..end,
+        })
+    }
+
+    fn index_assign_stmt(&mut self) -> Result<IndexAssign> {
+        self.start(NodeKind::IndexAssignStmt);
+        let (name, name_span) = self.expect_ident()?;
+        self.expect(TokenKind::LBracket, "[")?;
+        let index = self.expr(0)?;
+        self.expect(TokenKind::RBracket, "]")?;
+        self.expect(TokenKind::Eq, "=")?;
+        let value = self.expr(0)?;
+        let end = self.finish_statement(value.span.end, "indexed assignment")?;
+        self.complete();
+        Ok(IndexAssign {
+            name,
+            name_span: name_span.clone(),
+            index,
+            value,
+            span: name_span.start..end,
+        })
+    }
+
+    fn for_stmt(&mut self) -> Result<For> {
+        self.start(NodeKind::ForStmt);
+        let token = self.expect(TokenKind::For, "for")?.clone();
+        let (name, name_span) = self.expect_ident()?;
+        self.expect(TokenKind::In, "in")?;
+        let start = self.expr(0)?;
+        self.expect(TokenKind::DotDot, "..")?;
+        let end = self.expr(0)?;
+        let body = self.block()?;
+        let mut span_end = body.span.end;
+        self.eat_trivia();
+        if self.eat(TokenKind::Semicolon) {
+            span_end = self.last_significant_end;
+        }
+        self.complete();
+        Ok(For {
+            name,
+            name_span,
+            start,
+            end,
+            body,
+            span: token.span.start..span_end,
+        })
+    }
+
     fn block(&mut self) -> Result<Block> {
         self.start(NodeKind::Block);
         let open = self.expect(TokenKind::LBrace, "{")?.clone();
-        let mut lets = Vec::new();
+        let mut statements = Vec::new();
         loop {
             self.eat_trivia();
             if self.at(TokenKind::RBrace) {
-                let span = self
-                    .significant_span()
-                    .unwrap_or(open.span.end..open.span.end);
-                return Err(Error::at("expected an expression in block", span));
+                let close = self.expect(TokenKind::RBrace, "}")?.clone();
+                self.complete();
+                return Ok(Block {
+                    statements,
+                    tail: None,
+                    span: open.span.start..close.span.end,
+                });
             }
             if self.at(TokenKind::Let) {
-                self.start(NodeKind::LetStmt);
-                let let_token = self.expect(TokenKind::Let, "let")?.clone();
-                let (name, name_span) = self.expect_ident()?;
-                self.expect(TokenKind::Eq, "=")?;
-                let value = self.expr(0)?;
-                let newline = self.eat_trivia();
-                let had_semicolon = self.eat(TokenKind::Semicolon);
-                if !had_semicolon && !newline && !self.at(TokenKind::RBrace) {
-                    let span = self
-                        .significant_span()
-                        .unwrap_or(value.span.end..value.span.end);
-                    return Err(Error::at("expected semicolon or newline after let", span));
-                }
-                let end = self.last_significant_end;
-                self.complete();
-                lets.push(Let {
-                    name,
-                    name_span,
-                    value,
-                    span: let_token.span.start..end,
-                });
+                statements.push(Stmt::Let(self.let_stmt(false)?));
                 continue;
             }
-            let tail = self.expr(0)?;
-            self.eat_trivia();
-            self.eat(TokenKind::Semicolon);
-            self.eat_trivia();
-            let close = self.expect(TokenKind::RBrace, "}")?.clone();
+            if self.at(TokenKind::Mut) {
+                statements.push(Stmt::Let(self.let_stmt(true)?));
+                continue;
+            }
+            if self.at(TokenKind::For) {
+                statements.push(Stmt::For(self.for_stmt()?));
+                continue;
+            }
+            if self.at(TokenKind::Ident) && self.significant_kind(1) == Some(TokenKind::Eq) {
+                statements.push(Stmt::Assign(self.assign_stmt()?));
+                continue;
+            }
+            if self.index_assignment_ahead() {
+                statements.push(Stmt::IndexAssign(self.index_assign_stmt()?));
+                continue;
+            }
+            let checkpoint = self.checkpoint();
+            let expression = self.expr(0)?;
+            let newline_before_semicolon = self.eat_trivia();
+            let had_semicolon = self.eat(TokenKind::Semicolon);
+            let newline_after_semicolon = self.eat_trivia();
+            if self.at(TokenKind::RBrace) {
+                let close = self.expect(TokenKind::RBrace, "}")?.clone();
+                self.complete();
+                return Ok(Block {
+                    statements,
+                    tail: Some(expression),
+                    span: open.span.start..close.span.end,
+                });
+            }
+            if !(had_semicolon || newline_before_semicolon || newline_after_semicolon) {
+                let span = self
+                    .significant_span()
+                    .unwrap_or(expression.span.end..expression.span.end);
+                return Err(Error::at("expected semicolon, newline, or }", span));
+            }
+            self.start_at(checkpoint, NodeKind::EvalStmt);
             self.complete();
-            return Ok(Block {
-                lets,
-                tail,
-                span: open.span.start..close.span.end,
-            });
+            statements.push(Stmt::Eval(Eval {
+                span: expression.span.start..self.last_significant_end,
+                value: expression,
+            }));
         }
     }
 
@@ -514,10 +783,7 @@ impl<'a> Parser<'a> {
         let result = (|| {
             let checkpoint = self.checkpoint();
             let mut left = self.unary()?;
-            loop {
-                let Some((op, precedence)) = self.peek_binary() else {
-                    break;
-                };
+            while let Some((op, precedence)) = self.peek_binary() {
                 if precedence < min_precedence {
                     break;
                 }
@@ -579,6 +845,27 @@ impl<'a> Parser<'a> {
     }
 
     fn primary(&mut self) -> Result<Expr> {
+        let base_checkpoint = self.checkpoint();
+        let mut expr = self.atom()?;
+        loop {
+            if !self.at(TokenKind::LBracket) {
+                break;
+            }
+            self.start_at(base_checkpoint, NodeKind::IndexExpr);
+            self.expect(TokenKind::LBracket, "[")?;
+            let index = self.expr(0)?;
+            let close = self.expect(TokenKind::RBracket, "]")?.clone();
+            let span = expr.span.start..close.span.end;
+            expr = Expr {
+                kind: ExprKind::Index(Box::new(expr), Box::new(index)),
+                span,
+            };
+            self.complete();
+        }
+        Ok(expr)
+    }
+
+    fn atom(&mut self) -> Result<Expr> {
         self.eat_trivia();
         match self.significant_kind(0) {
             Some(TokenKind::Int) => {

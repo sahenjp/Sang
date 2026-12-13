@@ -1,4 +1,4 @@
-use super::syntax::{Block, Expr, ExprKind, Parsed};
+use super::syntax::{Block, Expr, ExprKind, Parsed, Stmt};
 use super::token::{Token, TokenKind};
 
 fn newline(out: &mut String) {
@@ -25,6 +25,9 @@ fn is_word(kind: TokenKind) -> bool {
             | TokenKind::Int
             | TokenKind::Fn
             | TokenKind::Let
+            | TokenKind::Mut
+            | TokenKind::For
+            | TokenKind::In
             | TokenKind::If
             | TokenKind::Else
             | TokenKind::I64Ty
@@ -67,11 +70,35 @@ fn trailing_comment_follows(tokens: &[Token], index: usize) -> bool {
 }
 
 fn collect_block_semicolons(block: &Block, insert: &mut Vec<usize>) {
-    for binding in &block.lets {
-        collect_expr_semicolons(&binding.value, insert);
-        insert.push(binding.value.span.end);
+    for statement in &block.statements {
+        match statement {
+            Stmt::Let(binding) => {
+                collect_expr_semicolons(&binding.value, insert);
+                insert.push(binding.value.span.end);
+            }
+            Stmt::Assign(assign) => {
+                collect_expr_semicolons(&assign.value, insert);
+                insert.push(assign.value.span.end);
+            }
+            Stmt::IndexAssign(assign) => {
+                collect_expr_semicolons(&assign.index, insert);
+                collect_expr_semicolons(&assign.value, insert);
+                insert.push(assign.value.span.end);
+            }
+            Stmt::For(loop_stmt) => {
+                collect_expr_semicolons(&loop_stmt.start, insert);
+                collect_expr_semicolons(&loop_stmt.end, insert);
+                collect_block_semicolons(&loop_stmt.body, insert);
+            }
+            Stmt::Eval(eval) => {
+                collect_expr_semicolons(&eval.value, insert);
+                insert.push(eval.value.span.end);
+            }
+        }
     }
-    collect_expr_semicolons(&block.tail, insert);
+    if let Some(tail) = &block.tail {
+        collect_expr_semicolons(tail, insert);
+    }
 }
 
 fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
@@ -91,14 +118,18 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
             collect_block_semicolons(then_block, insert);
             collect_block_semicolons(else_block, insert);
         }
+        ExprKind::Index(base, index) => {
+            collect_expr_semicolons(base, insert);
+            collect_expr_semicolons(index, insert);
+        }
         ExprKind::Int(_) | ExprKind::Var(_) => {}
     }
 }
 
 /// Print a canonical token-level layout. Trivia is not copied wholesale, but
 /// every comment token is retained exactly once and in source order. Optional
-/// semicolons are normalized: `let` statements always end with one and block
-/// tail expressions never do.
+/// semicolons are normalized: `let`, `mut`, and assignment statements always
+/// end with one and block tail expressions never do.
 pub fn format(parsed: &Parsed) -> String {
     let cst = &parsed.cst;
     let mut inserted_semicolons = Vec::new();
@@ -160,9 +191,24 @@ pub fn format(parsed: &Parsed) -> String {
                 out.push(',');
                 out.push(' ');
             }
-            TokenKind::LParen | TokenKind::RParen => {
+            TokenKind::LParen | TokenKind::RParen | TokenKind::RBracket => {
                 indent(&mut out, depth);
                 out.push_str(&token.text);
+            }
+            TokenKind::LBracket => {
+                indent(&mut out, depth);
+                if next_significant == Some(TokenKind::I64Ty)
+                    && !out.ends_with(' ')
+                    && !out.ends_with('\n')
+                    && !out.is_empty()
+                {
+                    out.push(' ');
+                }
+                out.push('[');
+            }
+            TokenKind::DotDot => {
+                indent(&mut out, depth);
+                out.push_str("..");
             }
             kind if is_operator(kind) => {
                 indent(&mut out, depth);
@@ -172,6 +218,7 @@ pub fn format(parsed: &Parsed) -> String {
                         None | Some(
                             TokenKind::LParen
                                 | TokenKind::LBrace
+                                | TokenKind::LBracket
                                 | TokenKind::Comma
                                 | TokenKind::Semicolon
                                 | TokenKind::Eq
@@ -205,10 +252,14 @@ pub fn format(parsed: &Parsed) -> String {
                             | TokenKind::Int
                             | TokenKind::Fn
                             | TokenKind::Let
+                            | TokenKind::Mut
+                            | TokenKind::For
+                            | TokenKind::In
                             | TokenKind::If
                             | TokenKind::Else
                             | TokenKind::I64Ty
                             | TokenKind::RParen
+                            | TokenKind::RBracket
                     )
                 );
                 if separated && !out.ends_with(' ') && !out.ends_with('\n') {
@@ -234,8 +285,9 @@ pub fn format(parsed: &Parsed) -> String {
         }
         if token.kind != TokenKind::Comment {
             // A closing brace followed by a token that cannot continue an
-            // expression starts a new line. Operators, commas and parentheses
-            // intentionally stay adjacent so expression grammar remains compact.
+            // expression starts a new line. Operators, commas, brackets and
+            // parentheses intentionally stay adjacent so expression grammar
+            // remains compact.
             if token.kind == TokenKind::RBrace
                 && depth > 0
                 && !matches!(
@@ -243,6 +295,7 @@ pub fn format(parsed: &Parsed) -> String {
                     Some(TokenKind::Else)
                         | Some(TokenKind::Comma)
                         | Some(TokenKind::RParen)
+                        | Some(TokenKind::RBracket)
                         | Some(TokenKind::Semicolon)
                         | Some(TokenKind::Plus)
                         | Some(TokenKind::Minus)

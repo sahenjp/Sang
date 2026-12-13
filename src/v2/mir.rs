@@ -1,10 +1,14 @@
 use super::error::{Error, Result};
-use super::hir::{HirBlock, HirExpr, HirExprKind, HirFunction, HirProgram, Type};
+use super::hir::{
+    HirBlock, HirExpr, HirExprKind, HirFor, HirFunction, HirIndexAssign, HirLet, HirProgram,
+    HirStmt, Type,
+};
 use super::syntax::{BinOp, UnaryOp};
 use std::collections::HashMap;
 
 pub type BlockId = usize;
 pub type ValueId = usize;
+pub type LocalId = usize;
 
 #[derive(Clone, Debug)]
 pub struct MirProgram {
@@ -17,6 +21,7 @@ pub struct MirFunction {
     pub params: Vec<Type>,
     pub return_type: Type,
     pub values: Vec<Type>,
+    pub locals: Vec<Type>,
     pub blocks: Vec<MirBlock>,
 }
 
@@ -49,6 +54,40 @@ pub enum MirInst {
         function: String,
         args: Vec<ValueId>,
     },
+    LocalGet {
+        dst: ValueId,
+        local: LocalId,
+    },
+    LocalSet {
+        local: LocalId,
+        value: ValueId,
+    },
+    BufferAlloc {
+        dst: ValueId,
+        len: ValueId,
+        fill: ValueId,
+    },
+    BufferLen {
+        dst: ValueId,
+        buffer: ValueId,
+    },
+    BufferLoad {
+        dst: ValueId,
+        buffer: ValueId,
+        index: ValueId,
+    },
+    BufferStore {
+        buffer: ValueId,
+        index: ValueId,
+        value: ValueId,
+    },
+    BufferFree {
+        buffer: ValueId,
+    },
+    Arg {
+        dst: ValueId,
+        index: ValueId,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -72,8 +111,15 @@ pub enum Terminator {
     },
 }
 
+#[derive(Clone, Copy)]
+enum VarLoc {
+    Ssa(ValueId),
+    Local(LocalId),
+}
+
 struct Builder {
     values: Vec<Type>,
+    locals: Vec<Type>,
     blocks: Vec<MirBlock>,
 }
 
@@ -81,6 +127,7 @@ impl Builder {
     fn new() -> Self {
         Self {
             values: Vec::new(),
+            locals: Vec::new(),
             blocks: Vec::new(),
         }
     }
@@ -88,6 +135,11 @@ impl Builder {
     fn value(&mut self, ty: Type) -> ValueId {
         self.values.push(ty);
         self.values.len() - 1
+    }
+
+    fn local(&mut self, ty: Type) -> LocalId {
+        self.locals.push(ty);
+        self.locals.len() - 1
     }
 
     fn block(&mut self) -> BlockId {
@@ -118,7 +170,11 @@ impl Builder {
     }
 
     fn const_int(&mut self, block: BlockId, value: i64) -> ValueId {
-        let dst = self.value(Type::I64);
+        self.const_typed(block, Type::I64, value)
+    }
+
+    fn const_typed(&mut self, block: BlockId, ty: Type, value: i64) -> ValueId {
+        let dst = self.value(ty);
         self.inst(block, MirInst::Const { dst, value });
         dst
     }
@@ -141,6 +197,12 @@ impl Builder {
                 right,
             },
         );
+        dst
+    }
+
+    fn local_get(&mut self, block: BlockId, local: LocalId, ty: Type) -> ValueId {
+        let dst = self.value(ty);
+        self.inst(block, MirInst::LocalGet { dst, local });
         dst
     }
 
@@ -223,29 +285,213 @@ impl Builder {
         &mut self,
         block: &HirBlock,
         mut current: BlockId,
-        env: &mut HashMap<String, ValueId>,
-    ) -> Result<(ValueId, BlockId)> {
-        for binding in &block.lets {
-            let (value, end) = self.lower_expr(&binding.value, current, env)?;
-            env.insert(binding.name.clone(), value);
-            current = end;
+        env: &mut HashMap<String, VarLoc>,
+    ) -> Result<(Option<ValueId>, BlockId)> {
+        let mut introduced = Vec::new();
+        let mut owned_buffers = Vec::new();
+        for statement in &block.statements {
+            current =
+                self.lower_stmt(statement, current, env, &mut introduced, &mut owned_buffers)?;
         }
-        self.lower_expr(&block.tail, current, env)
+        let (tail, mut end) = match &block.tail {
+            Some(tail) => {
+                let (value, end) = self.lower_expr(tail, current, env)?;
+                (Some(value), end)
+            }
+            None => (None, current),
+        };
+        for buffer in owned_buffers.iter().rev() {
+            self.inst(end, MirInst::BufferFree { buffer: *buffer });
+        }
+        for name in introduced {
+            env.remove(&name);
+        }
+        end = self.ensure_open(end)?;
+        Ok((tail, end))
+    }
+
+    fn ensure_open(&self, block: BlockId) -> Result<BlockId> {
+        if self
+            .blocks
+            .get(block)
+            .ok_or_else(|| Error::new("internal invalid MIR block"))?
+            .terminator
+            .is_some()
+        {
+            Err(Error::new("internal MIR continuation is terminated"))
+        } else {
+            Ok(block)
+        }
+    }
+
+    fn lower_stmt(
+        &mut self,
+        statement: &HirStmt,
+        current: BlockId,
+        env: &mut HashMap<String, VarLoc>,
+        introduced: &mut Vec<String>,
+        owned_buffers: &mut Vec<ValueId>,
+    ) -> Result<BlockId> {
+        match statement {
+            HirStmt::Let(binding) => {
+                self.lower_let(binding, current, env, introduced, owned_buffers)
+            }
+            HirStmt::Assign(assign) => {
+                let (value, end) = self.lower_expr(&assign.value, current, env)?;
+                let Some(VarLoc::Local(local)) = env.get(&assign.name).copied() else {
+                    return Err(Error::new(format!(
+                        "internal assignment target {} is not mutable",
+                        assign.name
+                    )));
+                };
+                self.inst(end, MirInst::LocalSet { local, value });
+                Ok(end)
+            }
+            HirStmt::IndexAssign(assign) => self.lower_index_assign(assign, current, env),
+            HirStmt::For(loop_stmt) => self.lower_for(loop_stmt, current, env),
+            HirStmt::Eval(value) => {
+                let (_, end) = self.lower_expr(value, current, env)?;
+                Ok(end)
+            }
+        }
+    }
+
+    fn lower_let(
+        &mut self,
+        binding: &HirLet,
+        current: BlockId,
+        env: &mut HashMap<String, VarLoc>,
+        introduced: &mut Vec<String>,
+        owned_buffers: &mut Vec<ValueId>,
+    ) -> Result<BlockId> {
+        let (value, end) = self.lower_expr(&binding.value, current, env)?;
+        let location = if binding.mutable {
+            let local = self.local(binding.value.ty);
+            self.inst(end, MirInst::LocalSet { local, value });
+            VarLoc::Local(local)
+        } else {
+            VarLoc::Ssa(value)
+        };
+        if binding.value.ty == Type::Buffer {
+            owned_buffers.push(value);
+        }
+        env.insert(binding.name.clone(), location);
+        introduced.push(binding.name.clone());
+        Ok(end)
+    }
+
+    fn lower_index_assign(
+        &mut self,
+        assign: &HirIndexAssign,
+        current: BlockId,
+        env: &mut HashMap<String, VarLoc>,
+    ) -> Result<BlockId> {
+        let (buffer, current) = self.lower_var(&assign.name, current, env)?;
+        let (index, current) = self.lower_expr(&assign.index, current, env)?;
+        let (value, end) = self.lower_expr(&assign.value, current, env)?;
+        self.inst(
+            end,
+            MirInst::BufferStore {
+                buffer,
+                index,
+                value,
+            },
+        );
+        Ok(end)
+    }
+
+    fn lower_for(
+        &mut self,
+        loop_stmt: &HirFor,
+        current: BlockId,
+        env: &mut HashMap<String, VarLoc>,
+    ) -> Result<BlockId> {
+        let (start, current) = self.lower_expr(&loop_stmt.start, current, env)?;
+        let (end_value, current) = self.lower_expr(&loop_stmt.end, current, env)?;
+        let loop_local = self.local(Type::I64);
+        self.inst(
+            current,
+            MirInst::LocalSet {
+                local: loop_local,
+                value: start,
+            },
+        );
+        let header = self.block();
+        let body_block = self.block();
+        let exit = self.block();
+        self.terminate(
+            current,
+            Terminator::Jump {
+                target: header,
+                args: Vec::new(),
+            },
+        )?;
+
+        let index_value = self.local_get(header, loop_local, Type::I64);
+        let condition = self.binary_inst(header, Type::Bool, BinOp::Lt, index_value, end_value);
+        self.terminate(
+            header,
+            Terminator::Branch {
+                condition,
+                then_target: body_block,
+                then_args: Vec::new(),
+                else_target: exit,
+                else_args: Vec::new(),
+            },
+        )?;
+
+        let mut body_env = env.clone();
+        body_env.insert(loop_stmt.name.clone(), VarLoc::Local(loop_local));
+        let (_, body_end) = self.lower_block(&loop_stmt.body, body_block, &mut body_env)?;
+        let current_index = self.local_get(body_end, loop_local, Type::I64);
+        let one = self.const_int(body_end, 1);
+        let next_index = self.binary_inst(body_end, Type::I64, BinOp::Add, current_index, one);
+        self.inst(
+            body_end,
+            MirInst::LocalSet {
+                local: loop_local,
+                value: next_index,
+            },
+        );
+        self.terminate(
+            body_end,
+            Terminator::Jump {
+                target: header,
+                args: Vec::new(),
+            },
+        )?;
+        Ok(exit)
+    }
+
+    fn lower_var(
+        &mut self,
+        name: &str,
+        current: BlockId,
+        env: &mut HashMap<String, VarLoc>,
+    ) -> Result<(ValueId, BlockId)> {
+        match env.get(name).copied() {
+            Some(VarLoc::Ssa(value)) => Ok((value, current)),
+            Some(VarLoc::Local(local)) => {
+                let ty = self
+                    .locals
+                    .get(local)
+                    .copied()
+                    .ok_or_else(|| Error::new("internal invalid MIR local"))?;
+                Ok((self.local_get(current, local, ty), current))
+            }
+            None => Err(Error::new(format!("internal missing variable {name}"))),
+        }
     }
 
     fn lower_expr(
         &mut self,
         expr: &HirExpr,
         current: BlockId,
-        env: &mut HashMap<String, ValueId>,
+        env: &mut HashMap<String, VarLoc>,
     ) -> Result<(ValueId, BlockId)> {
         match &expr.kind {
             HirExprKind::Int(value) => Ok((self.const_int(current, *value), current)),
-            HirExprKind::Var(name) => env
-                .get(name)
-                .copied()
-                .map(|value| (value, current))
-                .ok_or_else(|| Error::new(format!("internal missing variable {name}"))),
+            HirExprKind::Var(name) => self.lower_var(name, current, env),
             HirExprKind::Unary(op, input) => {
                 let (input, end) = self.lower_expr(input, current, env)?;
                 let dst = self.value(expr.ty);
@@ -288,7 +534,34 @@ impl Builder {
                 );
                 Ok((dst, end))
             }
+            HirExprKind::Index(base, index) => {
+                let (buffer, current) = self.lower_expr(base, current, env)?;
+                let (index, end) = self.lower_expr(index, current, env)?;
+                let dst = self.value(Type::I64);
+                self.inst(end, MirInst::BufferLoad { dst, buffer, index });
+                Ok((dst, end))
+            }
+            HirExprKind::Len(base) => {
+                let (buffer, end) = self.lower_expr(base, current, env)?;
+                let dst = self.value(Type::I64);
+                self.inst(end, MirInst::BufferLen { dst, buffer });
+                Ok((dst, end))
+            }
+            HirExprKind::Buffer(len, fill) => {
+                let (len, current) = self.lower_expr(len, current, env)?;
+                let (fill, end) = self.lower_expr(fill, current, env)?;
+                let dst = self.value(Type::Buffer);
+                self.inst(end, MirInst::BufferAlloc { dst, len, fill });
+                Ok((dst, end))
+            }
+            HirExprKind::Arg(index) => {
+                let (index, end) = self.lower_expr(index, current, env)?;
+                let dst = self.value(Type::I64);
+                self.inst(end, MirInst::Arg { dst, index });
+                Ok((dst, end))
+            }
             HirExprKind::If(condition, then_block, else_block) => {
+                let unit = expr.ty == Type::Unit;
                 let (condition, branch_block) = self.lower_expr(condition, current, env)?;
                 let then_target = self.block();
                 let else_target = self.block();
@@ -307,25 +580,38 @@ impl Builder {
                 let mut then_env = env.clone();
                 let (then_value, then_end) =
                     self.lower_block(then_block, then_target, &mut then_env)?;
+                let then_args = if unit {
+                    Vec::new()
+                } else {
+                    then_value.into_iter().collect::<Vec<_>>()
+                };
                 self.terminate(
                     then_end,
                     Terminator::Jump {
                         target: merge,
-                        args: vec![then_value],
+                        args: then_args,
                     },
                 )?;
 
                 let mut else_env = env.clone();
                 let (else_value, else_end) =
                     self.lower_block(else_block, else_target, &mut else_env)?;
+                let else_args = if unit {
+                    Vec::new()
+                } else {
+                    else_value.into_iter().collect::<Vec<_>>()
+                };
                 self.terminate(
                     else_end,
                     Terminator::Jump {
                         target: merge,
-                        args: vec![else_value],
+                        args: else_args,
                     },
                 )?;
 
+                if unit {
+                    return Ok((self.const_typed(merge, Type::Unit, 0), merge));
+                }
                 let dst = self.value(expr.ty);
                 if let Some(block) = self.blocks.get_mut(merge) {
                     block.params.push(dst);
@@ -356,25 +642,32 @@ fn build_function(function: &HirFunction) -> Result<MirFunction> {
         if let Some(block) = builder.blocks.get_mut(entry) {
             block.params.push(value);
         }
-        env.insert(name.clone(), value);
+        env.insert(name.clone(), VarLoc::Ssa(value));
         params.push(*ty);
     }
     let (result, end) = builder.lower_block(&function.body, entry, &mut env)?;
+    let result = result.ok_or_else(|| Error::new("internal function body without result"))?;
     builder.terminate(end, Terminator::Return { value: result })?;
     Ok(MirFunction {
         name: function.name.clone(),
         params,
         return_type: function.return_type,
         values: builder.values,
+        locals: builder.locals,
         blocks: builder.blocks,
     })
 }
 
 fn validate(program: &MirProgram) -> Result<()> {
+    let signatures: HashMap<&str, &MirFunction> = program
+        .functions
+        .iter()
+        .map(|function| (function.name.as_str(), function))
+        .collect();
     for function in &program.functions {
-        // Cranelift consumes SSA values. Before emission, prove the MIR shape is
-        // single-assignment: every value is defined exactly once as either a
-        // block parameter or an instruction destination, and every use refers
+        // Expression values remain SSA even though mutable user variables are
+        // explicit locals. Prove every SSA value is defined exactly once as a
+        // block parameter or instruction destination, and every SSA use refers
         // to one of those definitions.
         let mut definitions = HashMap::<ValueId, usize>::new();
         for block in &function.blocks {
@@ -386,9 +679,19 @@ fn validate(program: &MirProgram) -> Result<()> {
                     MirInst::Const { dst, .. }
                     | MirInst::Unary { dst, .. }
                     | MirInst::Binary { dst, .. }
-                    | MirInst::Call { dst, .. } => *dst,
+                    | MirInst::Call { dst, .. }
+                    | MirInst::LocalGet { dst, .. }
+                    | MirInst::BufferAlloc { dst, .. }
+                    | MirInst::BufferLen { dst, .. }
+                    | MirInst::BufferLoad { dst, .. }
+                    | MirInst::Arg { dst, .. } => Some(*dst),
+                    MirInst::LocalSet { .. }
+                    | MirInst::BufferStore { .. }
+                    | MirInst::BufferFree { .. } => None,
                 };
-                *definitions.entry(dst).or_insert(0) += 1;
+                if let Some(dst) = dst {
+                    *definitions.entry(dst).or_insert(0) += 1;
+                }
             }
         }
         for value in 0..function.values.len() {
@@ -396,9 +699,22 @@ fn validate(program: &MirProgram) -> Result<()> {
                 return Err(Error::new("internal MIR SSA definition count mismatch"));
             }
         }
+        let value_type = |value: ValueId| -> Result<Type> {
+            function
+                .values
+                .get(value)
+                .copied()
+                .ok_or_else(|| Error::new("internal MIR use without SSA definition"))
+        };
         let check_use = |value: ValueId| -> Result<()> {
             if !definitions.contains_key(&value) {
                 return Err(Error::new("internal MIR use without SSA definition"));
+            }
+            value_type(value).map(|_| ())
+        };
+        let check_local = |local: LocalId, ty: Type| -> Result<()> {
+            if function.locals.get(local).copied() != Some(ty) {
+                return Err(Error::new("internal MIR local type mismatch"));
             }
             Ok(())
         };
@@ -411,10 +727,89 @@ fn validate(program: &MirProgram) -> Result<()> {
                         check_use(*left)?;
                         check_use(*right)?;
                     }
-                    MirInst::Call { args, .. } => {
-                        for arg in args {
-                            check_use(*arg)?;
+                    MirInst::Call {
+                        function: callee,
+                        args,
+                        ..
+                    } => {
+                        let signature = signatures
+                            .get(callee.as_str())
+                            .ok_or_else(|| Error::new("internal MIR call to missing function"))?;
+                        if signature.params.len() != args.len() {
+                            return Err(Error::new("internal MIR call argument count mismatch"));
                         }
+                        for (arg, expected) in args.iter().zip(&signature.params) {
+                            check_use(*arg)?;
+                            let actual = value_type(*arg)?;
+                            let compatible = actual == *expected
+                                || (*expected == Type::Slice && actual == Type::Buffer);
+                            if !compatible {
+                                return Err(Error::new("internal MIR call argument type mismatch"));
+                            }
+                        }
+                    }
+                    MirInst::LocalGet { dst, local } => {
+                        let ty = value_type(*dst)?;
+                        check_local(*local, ty)?;
+                    }
+                    MirInst::LocalSet { local, value } => {
+                        check_use(*value)?;
+                        check_local(*local, value_type(*value)?)?;
+                    }
+                    MirInst::BufferAlloc { dst, len, fill } => {
+                        if value_type(*dst)? != Type::Buffer
+                            || value_type(*len)? != Type::I64
+                            || value_type(*fill)? != Type::I64
+                        {
+                            return Err(Error::new("internal MIR buffer allocation type mismatch"));
+                        }
+                        check_use(*len)?;
+                        check_use(*fill)?;
+                    }
+                    MirInst::BufferLen { dst, buffer } => {
+                        if value_type(*dst)? != Type::I64
+                            || !matches!(value_type(*buffer)?, Type::Buffer | Type::Slice)
+                        {
+                            return Err(Error::new("internal MIR len type mismatch"));
+                        }
+                        check_use(*buffer)?;
+                    }
+                    MirInst::BufferLoad { dst, buffer, index } => {
+                        if value_type(*dst)? != Type::I64
+                            || !matches!(value_type(*buffer)?, Type::Buffer | Type::Slice)
+                            || value_type(*index)? != Type::I64
+                        {
+                            return Err(Error::new("internal MIR load type mismatch"));
+                        }
+                        check_use(*buffer)?;
+                        check_use(*index)?;
+                    }
+                    MirInst::BufferStore {
+                        buffer,
+                        index,
+                        value,
+                    } => {
+                        if value_type(*buffer)? != Type::Buffer
+                            || value_type(*index)? != Type::I64
+                            || value_type(*value)? != Type::I64
+                        {
+                            return Err(Error::new("internal MIR store type mismatch"));
+                        }
+                        check_use(*buffer)?;
+                        check_use(*index)?;
+                        check_use(*value)?;
+                    }
+                    MirInst::BufferFree { buffer } => {
+                        if value_type(*buffer)? != Type::Buffer {
+                            return Err(Error::new("internal MIR free type mismatch"));
+                        }
+                        check_use(*buffer)?;
+                    }
+                    MirInst::Arg { dst, index } => {
+                        if value_type(*dst)? != Type::I64 || value_type(*index)? != Type::I64 {
+                            return Err(Error::new("internal MIR arg type mismatch"));
+                        }
+                        check_use(*index)?;
                     }
                 }
             }
