@@ -1,0 +1,38 @@
+// Generics are monomorphized: every concrete type argument list becomes its own
+// function body, struct layout and enum layout before codegen, so the JIT and
+// the native build run exactly the same code.
+
+fn id<T>(x T) T { x }
+
+fn pair_first<A, B>(a A, b B) A { a }
+
+fn countdown<T>(x T, n i64) T {
+    if n == 0 { x } else { countdown(x, n - 1) }
+}
+
+struct Box<T> { val T }
+
+struct Pair<A, B> { first A, second B }
+
+enum Maybe<T> { Some(T), None }
+
+fn unwrap_or<T>(m Maybe<T>, fallback T) T {
+    match m {
+        Maybe::Some(value) => value
+        Maybe::None => fallback
+    }
+}
+
+fn main() i64 {
+    let base = id(20)
+    let boxed = Box<i64> { val: id(22) }
+    let inner = Box<Box<i64>> { val: boxed }
+    let pair = Pair<bool, i64> {
+        first: base < inner.val.val,
+        second: countdown(inner.val.val, 3)
+    }
+    let present = Maybe::Some(pair.second)
+    let missing = Maybe<i64>::None
+    let sum = unwrap_or(present, 0) * 10 + unwrap_or(missing, base)
+    if pair_first(pair.first, sum) { sum } else { 0 }
+}

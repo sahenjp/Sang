@@ -117,7 +117,7 @@ fn collect_block_semicolons(block: &Block, insert: &mut Vec<usize>) {
 
 fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
     match &expr.kind {
-        ExprKind::Struct(_, fields) => {
+        ExprKind::Struct(_, _, fields) => {
             for field in fields {
                 collect_expr_semicolons(&field.value, insert);
             }
@@ -129,7 +129,7 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
             collect_expr_semicolons(left, insert);
             collect_expr_semicolons(right, insert);
         }
-        ExprKind::Call(_, args) | ExprKind::Variant(_, _, args) => {
+        ExprKind::Call(_, _, args) | ExprKind::Variant(_, _, _, args) => {
             for arg in args {
                 collect_expr_semicolons(arg, insert);
             }
@@ -151,6 +151,71 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
         }
         ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::CStr(_) | ExprKind::Var(_) => {}
     }
+}
+
+/// `<`/`>` pairs that delimit a generic argument list, so declarations keep
+/// `fn id<T>(x T) T` and types keep `Box<i64>` instead of reading as
+/// comparisons. A pair counts only when the name before `<` is an identifier
+/// and the token after the matching `>` continues a type or a call.
+fn generic_angles(tokens: &[Token]) -> std::collections::HashSet<usize> {
+    use std::collections::HashSet;
+
+    let mut tight = HashSet::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if token.kind != TokenKind::Lt {
+            continue;
+        }
+        let previous = tokens[..index]
+            .iter()
+            .rev()
+            .find(|token| !token.kind.is_trivia())
+            .map(|token| token.kind);
+        if previous != Some(TokenKind::Ident) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut close = None;
+        for (offset, inner) in tokens[index..].iter().enumerate() {
+            match inner.kind {
+                TokenKind::Lt => depth += 1,
+                TokenKind::Gt => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(index + offset);
+                        break;
+                    }
+                }
+                TokenKind::Ident | TokenKind::I64Ty | TokenKind::Comma => {}
+                kind if kind.is_trivia() => {}
+                _ => break,
+            }
+        }
+        let Some(close) = close else {
+            continue;
+        };
+        let next = tokens[close + 1..]
+            .iter()
+            .find(|token| !token.kind.is_trivia())
+            .map(|token| token.kind);
+        if matches!(
+            next,
+            Some(
+                TokenKind::LParen
+                    | TokenKind::LBrace
+                    | TokenKind::ColonColon
+                    | TokenKind::Comma
+                    | TokenKind::RParen
+                    | TokenKind::Gt
+                    | TokenKind::RBrace
+                    | TokenKind::LBracket
+                    | TokenKind::Semicolon
+            )
+        ) {
+            tight.insert(index);
+            tight.insert(close);
+        }
+    }
+    tight
 }
 
 /// Print a canonical token-level layout. Trivia is not copied wholesale, but
@@ -186,6 +251,7 @@ pub fn format(parsed: &Parsed) -> String {
             collect_block_semicolons(body, &mut inserted_semicolons);
         }
     }
+    let tight_angles = generic_angles(&cst.tokens);
     let mut out = String::new();
     let mut depth = 0usize;
     let mut previous: Option<TokenKind> = None;
@@ -268,6 +334,14 @@ pub fn format(parsed: &Parsed) -> String {
             }
             TokenKind::DotDot | TokenKind::Dot | TokenKind::ColonColon => {
                 indent(&mut out, depth);
+                out.push_str(&token.text);
+            }
+            kind if is_operator(kind) && tight_angles.contains(&index) => {
+                if kind == TokenKind::Gt {
+                    while out.ends_with(' ') {
+                        out.pop();
+                    }
+                }
                 out.push_str(&token.text);
             }
             kind if is_operator(kind) => {
