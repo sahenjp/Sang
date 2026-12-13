@@ -15,7 +15,11 @@
 //!    and the site comparison,
 //! 3. arms that can only `resume` lose their abort checks, and small ones are
 //!    inlined outright so the resumed value never round-trips through the
-//!    handler frame.
+//!    handler frame,
+//! 4. a handler frame whose only remaining uses are its capture slots leaves
+//!    the runtime handler stack entirely: the captures move into locals or SSA
+//!    values, and a pending abort that belongs to a frame further out skips
+//!    straight to the function's propagate path.
 //!
 //! Every rewrite matches the full generated pattern first; anything
 //! unrecognised, and every `perform` that can reach a caller's frame, keeps
@@ -24,11 +28,11 @@
 use super::super::{BlockId, MirFunction, MirInst, MirProgram, Terminator, ValueId};
 use super::{
     for_each_local, for_each_target, for_each_terminator_value, for_each_use, for_each_value,
-    inline_call, instruction_count, is_effect_inst, is_scalar, terminator_targets, INLINE_BUDGET,
-    INLINE_INSTRUCTION_LIMIT, INLINE_ROUNDS,
+    inline_call, instruction_count, is_effect_inst, is_scalar, terminator_targets,
+    EFFECTFUL_INLINE_INSTRUCTION_LIMIT, INLINE_BUDGET, INLINE_ROUNDS,
 };
 use crate::v2::cranelift_backend::RUNTIME_ERROR_UNHANDLED_EFFECT;
-use crate::v2::hir::{Type, FRAME_SITE_WORD, FRAME_TAG_WORD, FRAME_VALUE_WORD};
+use crate::v2::hir::{Type, FRAME_CAPTURE_BASE, FRAME_SITE_WORD, FRAME_TAG_WORD, FRAME_VALUE_WORD};
 use crate::v2::syntax::BinOp;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -115,7 +119,9 @@ pub(super) fn effectful_inline_candidates(
         {
             continue;
         }
-        if function.blocks.is_empty() || instruction_count(function) > INLINE_INSTRUCTION_LIMIT {
+        if function.blocks.is_empty()
+            || instruction_count(function) > EFFECTFUL_INLINE_INSTRUCTION_LIMIT
+        {
             continue;
         }
         if !function
@@ -953,6 +959,13 @@ fn apply(function: &mut MirFunction, site: &PerformSite, ctx: &HandlerCtx, budge
                 }
                 copies_blocks.push(copy);
             }
+            // The copy keeps no parameter for the frame: its uses point at
+            // the resolved frame directly, so every remaining read of the
+            // frame is visible to later passes without a block parameter
+            // hiding it. An arm's other blocks never pass the frame through
+            // block arguments, because it is defined at the arm's entry.
+            let frame_value = copies_blocks[0].params[0];
+            copies_blocks[0].params.remove(0);
             // Blocks after the splice point move, including the unwind targets
             // that handler entries record outside their terminators.
             for block in &mut function.blocks {
@@ -975,14 +988,380 @@ fn apply(function: &mut MirFunction, site: &PerformSite, ctx: &HandlerCtx, budge
             dispatch.instructions.clear();
             dispatch.terminator = Some(Terminator::Jump {
                 target: entry,
-                args: arm_args(),
+                args: site.args.clone(),
             });
             function.blocks.splice(entry..entry, copies_blocks);
+            retarget(function, frame_value, site.resolved);
             let value = &mut function.blocks[value_block];
             value.instructions.remove(0);
             value.params.push(site.resumed_value);
             *budget -= instruction_count(arm);
         }
+    }
+}
+
+/// Effects each function can still dispatch dynamically: the effects of its
+/// own unresolved `perform` sites plus everything its callees can reach.
+/// A handler frame may only leave the runtime handler stack while no dispatch
+/// of its effect can run, so an unresolved `perform` anywhere in a function's
+/// call closure keeps every frame of that effect alive in that function.
+pub(super) fn dynamic_effect_sets(
+    program: &MirProgram,
+    ctx: &HandlerCtx,
+) -> HashMap<String, HashSet<usize>> {
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut direct: HashMap<&str, HashSet<usize>> = HashMap::new();
+    for function in &program.functions {
+        let mut callees = Vec::new();
+        let mut effects = HashSet::new();
+        for block in &function.blocks {
+            for inst in &block.instructions {
+                match inst {
+                    MirInst::Call {
+                        function: callee, ..
+                    } => callees.push(callee.as_str()),
+                    MirInst::EffectDispatch { dispatch, .. } => {
+                        if let Some(effect) = ctx.effect_of.get(dispatch) {
+                            effects.insert(*effect);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        edges.insert(function.name.as_str(), callees);
+        direct.insert(function.name.as_str(), effects);
+    }
+    let mut closed = HashMap::new();
+    for name in edges.keys() {
+        let mut effects = direct[name].clone();
+        let mut seen = HashSet::new();
+        let mut stack: Vec<&str> = edges[name].clone();
+        while let Some(callee) = stack.pop() {
+            if !seen.insert(callee) {
+                continue;
+            }
+            if let Some(more) = direct.get(callee) {
+                effects.extend(more.iter().copied());
+            }
+            if let Some(next) = edges.get(callee) {
+                stack.extend(next.iter().copied());
+            }
+        }
+        closed.insert((*name).to_owned(), effects);
+    }
+    closed
+}
+
+/// One handler frame whose whole lifetime is statically known.
+struct ElidableFrame {
+    /// Block and instruction index of the `HandlerEnter`.
+    block: BlockId,
+    index: usize,
+    frame: ValueId,
+    /// Capture operands of the `HandlerEnter`, in slot order.
+    captures: Vec<ValueId>,
+    unwind: BlockId,
+    /// Where the unwind block hands an abort of a frame further out to the
+    /// enclosing unwind path.
+    propagate: BlockId,
+    /// Capture slots the frame's own function writes.
+    stored: HashSet<usize>,
+}
+
+/// Whether `value` appears anywhere in the instruction's operands.
+fn mentions_value(inst: &MirInst, value: ValueId) -> bool {
+    let mut found = false;
+    for_each_use(&mut inst.clone(), &mut |used| {
+        if *used == value {
+            found = true;
+        }
+    });
+    found
+}
+
+/// The generated shape of one handle's unwind block: the capture write-back
+/// pairs, the frame detach, and the `pending == frame` test that decides
+/// between claiming the payload and handing the abort outward. Returns the
+/// outward target.
+fn unwind_shape(function: &MirFunction, frame: ValueId, unwind: BlockId) -> Option<BlockId> {
+    let block = function.blocks.get(unwind)?;
+    let count = block.instructions.len();
+    if count < 3 {
+        return None;
+    }
+    let mut index = 0;
+    while index + 3 < count {
+        let (
+            MirInst::FrameLoad {
+                dst,
+                frame: loaded,
+                offset,
+            },
+            MirInst::LocalSet { value, .. },
+        ) = (&block.instructions[index], &block.instructions[index + 1])
+        else {
+            return None;
+        };
+        if loaded != &frame || *offset < FRAME_CAPTURE_BASE || value != dst {
+            return None;
+        }
+        index += 2;
+    }
+    let (MirInst::HandlerExit { frame: exited }, MirInst::EffectPending { dst: pending }) = (
+        &block.instructions[count - 3],
+        &block.instructions[count - 2],
+    ) else {
+        return None;
+    };
+    if exited != &frame {
+        return None;
+    }
+    let MirInst::Binary {
+        dst: compared,
+        op: BinOp::Eq,
+        left,
+        right,
+    } = &block.instructions[count - 1]
+    else {
+        return None;
+    };
+    if (left != pending || right != &frame) && (left != &frame || right != pending) {
+        return None;
+    }
+    let Terminator::Branch {
+        condition,
+        then_target: _,
+        then_args,
+        else_target: propagate,
+        else_args,
+    } = block.terminator.as_ref()?
+    else {
+        return None;
+    };
+    if condition != compared || !then_args.is_empty() || !else_args.is_empty() {
+        return None;
+    }
+    Some(*propagate)
+}
+
+/// Finds the first handler frame this function can drop from the runtime
+/// handler stack. A frame qualifies when its effect can no longer be
+/// dispatched dynamically from here, nothing but capture slots and the frame
+/// detach ever reads it, and its unwind block has the generated shape, so a
+/// pending abort can only belong to a frame further out.
+fn elidable_frame(
+    function: &MirFunction,
+    dynamic: &HashMap<String, HashSet<usize>>,
+) -> Option<ElidableFrame> {
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (index, inst) in block.instructions.iter().enumerate() {
+            let MirInst::HandlerEnter {
+                dst: frame,
+                effect,
+                captures,
+                unwind,
+                ..
+            } = inst
+            else {
+                continue;
+            };
+            // A dispatch of this effect that is still dynamic could find this
+            // frame at run time, and an abort it records must still unwind
+            // here, so the frame stays linked.
+            if !dynamic
+                .get(&function.name)
+                .is_some_and(|effects| !effects.contains(effect))
+            {
+                continue;
+            }
+            let Some(propagate) = unwind_shape(function, *frame, *unwind) else {
+                continue;
+            };
+            let slots = FRAME_CAPTURE_BASE + captures.len();
+            let mut stored = HashSet::new();
+            let mut eligible = true;
+            'scan: for (other_index, other) in function.blocks.iter().enumerate() {
+                for other_inst in &other.instructions {
+                    let use_ok = match other_inst {
+                        MirInst::FrameLoad {
+                            frame: loaded,
+                            offset,
+                            ..
+                        } if loaded == frame => *offset >= FRAME_CAPTURE_BASE && *offset < slots,
+                        MirInst::FrameStore {
+                            frame: loaded,
+                            offset,
+                            ..
+                        } if loaded == frame => {
+                            if *offset >= FRAME_CAPTURE_BASE && *offset < slots {
+                                stored.insert(*offset);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        MirInst::HandlerExit { frame: exited } if exited == frame => true,
+                        // The unwind block's pending comparison; validated by
+                        // `unwind_shape`.
+                        MirInst::Binary { .. } if other_index == *unwind => true,
+                        other if mentions_value(other, *frame) => false,
+                        _ => true,
+                    };
+                    if !use_ok {
+                        eligible = false;
+                        break 'scan;
+                    }
+                }
+                if let Some(terminator) = &other.terminator {
+                    let mut used = false;
+                    for_each_terminator_value(&mut { terminator.clone() }, &mut |value| {
+                        if *value == *frame {
+                            used = true;
+                        }
+                    });
+                    if used {
+                        eligible = false;
+                        break;
+                    }
+                }
+            }
+            if !eligible {
+                continue;
+            }
+            return Some(ElidableFrame {
+                block: block_index,
+                index,
+                frame: *frame,
+                captures: captures.clone(),
+                unwind: *unwind,
+                propagate,
+                stored,
+            });
+        }
+    }
+    None
+}
+
+/// What happens to one instruction that mentions the frame being unlinked.
+enum Unlink {
+    Keep,
+    Drop,
+    /// Destination and the local a capture load becomes.
+    LocalGet(ValueId, usize),
+    /// The local a capture store writes and the value it stores.
+    LocalSet(usize, ValueId),
+    /// A load of a never-stored slot forwards the captured value instead.
+    Forward(ValueId, ValueId),
+}
+
+/// Replaces one handler frame with plain local state. The `HandlerEnter`
+/// becomes one local write per mutable capture slot; every capture load and
+/// store reads and writes that local instead of the frame; the frame detach
+/// disappears; and the unwind block, which can only see an abort of a frame
+/// further out, hands it straight to the enclosing propagate path.
+fn unlink_frame(function: &mut MirFunction, site: &ElidableFrame) {
+    let mut cells: HashMap<usize, usize> = HashMap::new();
+    let mut inits = Vec::new();
+    for (position, capture) in site.captures.iter().enumerate() {
+        let slot = FRAME_CAPTURE_BASE + position;
+        if !site.stored.contains(&slot) {
+            continue;
+        }
+        let ty = function.values.get(*capture).copied().unwrap_or(Type::I64);
+        function.locals.push(ty);
+        let local = function.locals.len() - 1;
+        cells.insert(slot, local);
+        inits.push(MirInst::LocalSet {
+            local,
+            value: *capture,
+        });
+    }
+    let enter = &mut function.blocks[site.block];
+    enter.instructions.remove(site.index);
+    let position = enter.instructions.len().min(site.index);
+    enter.instructions.splice(position..position, inits);
+    let mut forwards: Vec<(ValueId, ValueId)> = Vec::new();
+    for block in &mut function.blocks {
+        let mut kept = Vec::with_capacity(block.instructions.len());
+        for inst in std::mem::take(&mut block.instructions) {
+            match unlink_inst(&inst, site.frame, &cells, &site.captures) {
+                Unlink::Keep => kept.push(inst),
+                Unlink::Drop => {}
+                Unlink::LocalGet(dst, local) => {
+                    kept.push(MirInst::LocalGet { dst, local });
+                }
+                Unlink::LocalSet(local, value) => {
+                    kept.push(MirInst::LocalSet { local, value });
+                }
+                Unlink::Forward(dst, capture) => forwards.push((dst, capture)),
+            }
+        }
+        block.instructions = kept;
+    }
+    let unwind = &mut function.blocks[site.unwind];
+    unwind.instructions.clear();
+    unwind.terminator = Some(Terminator::Jump {
+        target: site.propagate,
+        args: Vec::new(),
+    });
+    for (from, to) in forwards {
+        retarget(function, from, to);
+    }
+}
+
+/// Classifies one instruction against the frame being unlinked.
+fn unlink_inst(
+    inst: &MirInst,
+    frame: ValueId,
+    cells: &HashMap<usize, usize>,
+    captures: &[ValueId],
+) -> Unlink {
+    match inst {
+        MirInst::FrameLoad {
+            dst,
+            frame: loaded,
+            offset,
+        } if loaded == &frame => match cells.get(offset) {
+            Some(local) => Unlink::LocalGet(*dst, *local),
+            None => match captures.get(*offset - FRAME_CAPTURE_BASE) {
+                Some(capture) => Unlink::Forward(*dst, *capture),
+                None => Unlink::Keep,
+            },
+        },
+        MirInst::FrameStore {
+            frame: loaded,
+            offset,
+            value,
+        } if loaded == &frame => match cells.get(offset) {
+            Some(local) => Unlink::LocalSet(*local, *value),
+            None => Unlink::Keep,
+        },
+        MirInst::HandlerExit { frame: exited } if exited == &frame => Unlink::Drop,
+        _ => Unlink::Keep,
+    }
+}
+
+/// Drops every handler frame this function no longer needs on the runtime
+/// handler stack. Each application removes exactly one `HandlerEnter`, so the
+/// scan converges; frames it cannot prove inert stay fully dynamic.
+pub(super) fn elide_frames(function: &mut MirFunction, dynamic: &HashMap<String, HashSet<usize>>) {
+    let enters = function
+        .blocks
+        .iter()
+        .map(|block| {
+            block
+                .instructions
+                .iter()
+                .filter(|inst| matches!(inst, MirInst::HandlerEnter { .. }))
+                .count()
+        })
+        .sum::<usize>();
+    for _ in 0..enters {
+        let Some(site) = elidable_frame(function, dynamic) else {
+            return;
+        };
+        unlink_frame(function, &site);
     }
 }
 
@@ -1140,12 +1519,13 @@ mod tests {
 
     #[test]
     fn keeps_the_general_path_when_no_handler_is_in_scope() {
-        // The helper is too large to inline, so its perform cannot see the
-        // caller's frame statically and must keep the dynamic path.
+        // The helper is too large to inline even for the effectful budget, so
+        // its perform cannot see the caller's frame statically and must keep
+        // the dynamic path.
         let mut source = String::from(
             "effect Ask {\n    op ask(n i64) i64\n}\nfn big(n i64) i64 !Ask {\n    mut a = n;\n",
         );
-        for _ in 0..14 {
+        for _ in 0..30 {
             source.push_str("    a = a + 1;\n");
         }
         source.push_str(
@@ -1166,7 +1546,7 @@ mod tests {
             )),
             1
         );
-        differential(&source, &[], 32);
+        differential(&source, &[], 64);
     }
 
     #[test]
@@ -1276,6 +1656,230 @@ mod tests {
             }
         "#;
         differential(source, &[], 4242);
+    }
+
+    /// The bench shape: a small helper reaches two operations of a stateful
+    /// handler under checked arithmetic, inside a loop whose trip count and
+    /// seed are runtime inputs.
+    const STATEFUL_LOOP: &str = r#"
+        effect State {
+            op get() i64
+            op set(value i64) i64
+        }
+        fn step(n, k i64) i64 !State {
+            let current = perform State::get();
+            perform State::set((current + n) % k)
+        }
+        fn main() i64 {
+            let n = arg(0);
+            let seed = arg(1);
+            let k = seed % 50 + 50;
+            mut total = seed;
+            mut i = 0;
+            while i < n {
+                handle {
+                    step(i + 1, k)
+                    perform State::get()
+                } with {
+                    State::get() => resume(total),
+                    State::set(value) => { total = value; resume(0) }
+                }
+                i = i + 1
+            }
+            total
+        }
+    "#;
+
+    /// The value the stateful loop prints for `(n, seed)`, computed the way
+    /// the independent bench oracle does.
+    fn stateful_loop_oracle(n: i64, seed: i64) -> i64 {
+        let k = seed % 50 + 50;
+        let mut total = seed;
+        for i in 0..n {
+            total = total.wrapping_add(i + 1) % k;
+        }
+        total
+    }
+
+    #[test]
+    fn elides_stateful_handler_frames_entirely() {
+        let program = optimized(STATEFUL_LOOP);
+        // The helper is inlined, every perform resolves, and the handler
+        // frame leaves the runtime stack: no enter, exit, lookup, dispatch,
+        // capture round-trip or pending check survives in the caller.
+        for wanted in [
+            |inst: &MirInst| matches!(inst, MirInst::HandlerEnter { .. }),
+            |inst: &MirInst| matches!(inst, MirInst::HandlerExit { .. }),
+            |inst: &MirInst| matches!(inst, MirInst::EffectFind { .. }),
+            |inst: &MirInst| matches!(inst, MirInst::EffectDispatch { .. }),
+            |inst: &MirInst| matches!(inst, MirInst::EffectPending { .. }),
+            |inst: &MirInst| matches!(inst, MirInst::FrameLoad { .. }),
+            |inst: &MirInst| matches!(inst, MirInst::FrameStore { .. }),
+            |inst: &MirInst| matches!(inst, MirInst::Call { .. }),
+        ] {
+            assert_eq!(count(&program, "main", wanted), 0);
+        }
+        for (n, seed) in [(0, 7), (1, 7), (5, 12345), (100, 999), (1000, 12345)] {
+            differential(
+                STATEFUL_LOOP,
+                &[&n.to_string(), &seed.to_string()],
+                stateful_loop_oracle(n, seed),
+            );
+        }
+    }
+
+    #[test]
+    fn aborting_arms_keep_their_frames() {
+        let source = r#"
+            effect State {
+                op get() i64
+                op set(value i64) i64
+            }
+            fn main() i64 {
+                mut total = 0;
+                let r = handle {
+                    perform State::set(arg(0));
+                    perform State::get()
+                } with {
+                    State::get() => resume(total),
+                    State::set(value) => { total = value; value }
+                };
+                r * 10 + total
+            }
+        "#;
+        let program = optimized(source);
+        // The set arm updates the captured state and then aborts, so it is
+        // called with the frame and the frame must stay linked for the abort
+        // to unwind to.
+        assert_eq!(
+            count(&program, "main", |inst| matches!(
+                inst,
+                MirInst::HandlerEnter { .. }
+            )),
+            1
+        );
+        assert_eq!(
+            count(&program, "main", |inst| matches!(
+                inst,
+                MirInst::EffectAbort { .. }
+            )),
+            1
+        );
+        // The abort payload is the handler's value and the write-back still
+        // publishes the stored capture.
+        differential(source, &["5"], 55);
+        differential(source, &["-3"], -33);
+    }
+
+    #[test]
+    fn dynamic_callees_keep_their_frames() {
+        // The helper is too large to inline, so its perform stays dynamic and
+        // could find this frame at run time.
+        let mut source = String::from(
+            "effect State {\n    op get() i64\n    op set(value i64) i64\n}\n\
+             fn big(n i64) i64 !State {\n    mut a = n;\n",
+        );
+        for _ in 0..30 {
+            source.push_str("    a = a + 1;\n");
+        }
+        source.push_str(
+            "    perform State::get() + a\n}\n\
+             fn main() i64 {\n    mut total = arg(0);\n    \
+             handle { big(1) } with {\n        \
+             State::get() => resume(total),\n        \
+             State::set(value) => { total = value; resume(0) }\n    }\n}\n",
+        );
+        let program = optimized(&source);
+        assert_eq!(
+            count(&program, "main", |inst| matches!(
+                inst,
+                MirInst::HandlerEnter { .. }
+            )),
+            1
+        );
+        assert_eq!(
+            count(&program, "big", |inst| matches!(
+                inst,
+                MirInst::EffectFind { .. }
+            )),
+            1
+        );
+        // `big` returns its own count plus the resumed state.
+        differential(&source, &["9"], 40);
+    }
+
+    #[test]
+    fn nested_stateful_handles_elide_independently() {
+        // Two handles of the same effect capture different mutable bindings.
+        // Captures snapshot at entry and write back at exit, so the outer
+        // body reads the locals while the arms own the slots.
+        let source = r#"
+            effect State {
+                op get() i64
+                op set(value i64) i64
+            }
+            fn main() i64 {
+                mut a = arg(0);
+                mut b = 100;
+                let r = handle {
+                    perform State::set(a + 1);
+                    let inner = handle {
+                        perform State::set(b + 1)
+                    } with {
+                        State::get() => resume(a),
+                        State::set(value) => { a = value; resume(0) }
+                    };
+                    inner
+                } with {
+                    State::get() => resume(b),
+                    State::set(value) => { b = value; resume(0) }
+                };
+                r * 1000 + a * 10 + b
+            }
+        "#;
+        let program = optimized(source);
+        assert_eq!(
+            count(&program, "main", |inst| matches!(
+                inst,
+                MirInst::HandlerEnter { .. }
+            )),
+            0
+        );
+        // The outer body sees the locals, so the inner set stores 101 and
+        // the outer exit writes back 6.
+        differential(source, &["5"], 1016);
+        differential(source, &["41"], 1052);
+    }
+
+    #[test]
+    fn reentrant_stateful_recursion_elides_per_activation() {
+        let source = r#"
+            effect Acc {
+                op add(n i64) i64
+            }
+            fn walk(n i64) i64 {
+                mut total = 0;
+                handle {
+                    if n == 0 { perform Acc::add(arg(0)) } else { walk(n - 1); perform Acc::add(1) }
+                } with {
+                    Acc::add(k) => { total = total + k; resume(total) }
+                }
+            }
+            fn main() i64 {
+                walk(arg(1))
+            }
+        "#;
+        let program = optimized(source);
+        assert_eq!(
+            count(&program, "walk", |inst| matches!(
+                inst,
+                MirInst::HandlerEnter { .. }
+            )),
+            0
+        );
+        differential(source, &["42", "0"], 42);
+        differential(source, &["42", "1"], 1);
+        differential(source, &["42", "5"], 1);
     }
 
     #[test]
