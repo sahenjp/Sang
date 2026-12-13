@@ -146,9 +146,11 @@ pub fn format(parsed: &Parsed) -> String {
             newline_before |= token.text.contains('\n') || token.text.contains('\r');
             continue;
         }
+        // Layout follows the normalized separators, including after a loop
+        // whose optional semicolon will disappear.
         let next_significant = tokens[index + 1..]
             .iter()
-            .find(|next| next.kind != TokenKind::Whitespace)
+            .find(|next| !matches!(next.kind, TokenKind::Whitespace | TokenKind::Semicolon))
             .map(|next| next.kind);
         match token.kind {
             TokenKind::Comment => {
@@ -183,7 +185,7 @@ pub fn format(parsed: &Parsed) -> String {
                     out.push(' ');
                 }
             }
-            TokenKind::Semicolon => {}
+            TokenKind::Semicolon => continue,
             TokenKind::Comma => {
                 while out.ends_with(' ') {
                     out.pop();
@@ -274,7 +276,8 @@ pub fn format(parsed: &Parsed) -> String {
             TokenKind::Whitespace => unreachable!(),
             _ => {}
         }
-        if inserted_semicolons.contains(&token.span.end) {
+        let statement_end = inserted_semicolons.contains(&token.span.end);
+        if statement_end {
             while out.ends_with(' ') {
                 out.pop();
             }
@@ -289,6 +292,7 @@ pub fn format(parsed: &Parsed) -> String {
             // parentheses intentionally stay adjacent so expression grammar
             // remains compact.
             if token.kind == TokenKind::RBrace
+                && !statement_end
                 && depth > 0
                 && !matches!(
                     next_significant,
@@ -296,7 +300,6 @@ pub fn format(parsed: &Parsed) -> String {
                         | Some(TokenKind::Comma)
                         | Some(TokenKind::RParen)
                         | Some(TokenKind::RBracket)
-                        | Some(TokenKind::Semicolon)
                         | Some(TokenKind::Plus)
                         | Some(TokenKind::Minus)
                         | Some(TokenKind::Star)
@@ -313,7 +316,11 @@ pub fn format(parsed: &Parsed) -> String {
                 newline(&mut out);
             }
         }
-        previous = Some(token.kind);
+        previous = Some(if statement_end {
+            TokenKind::Semicolon
+        } else {
+            token.kind
+        });
         newline_before = false;
     }
     newline(&mut out);

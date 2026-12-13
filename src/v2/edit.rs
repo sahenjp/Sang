@@ -1,6 +1,6 @@
 use super::error::{Error, Result};
 use super::hir::{HirBlock, HirExpr, HirExprKind, HirProgram, HirStmt, Type};
-use super::syntax::{parse_expression, BinOp, Cst, Expr, ExprKind};
+use super::syntax::{parse, parse_expression, BinOp, Cst, Expr, ExprKind};
 use super::token::{lex, TokenKind};
 
 pub fn revision(source: &str) -> String {
@@ -295,10 +295,8 @@ pub fn patch_preview(
         error.span = None;
         error
     })?;
-    if lex(replacement)
-        .iter()
-        .any(|token| token.kind == TokenKind::Comment)
-    {
+    let tokens = lex(replacement);
+    if tokens.iter().any(|token| token.kind == TokenKind::Comment) {
         return Err(Error::new(
             "replacement expression must not contain comments",
         ));
@@ -318,10 +316,60 @@ pub fn patch_preview(
         }
     }
 
-    let mut candidate = String::with_capacity(source.len() + insertion.len());
-    candidate.push_str(&source[..target.expr.span.start]);
+    let before = &source[..target.expr.span.start];
+    let after = &source[target.expr.span.end..];
+    // The parser looks across newlines for binary minus and calls. Seal only
+    // ambiguous boundaries, placing separators before any trailing comment.
+    let mut candidate = before.to_owned();
+    let inserted = insertion.trim();
+    if inserted.starts_with(['-', '(']) {
+        if let Some(prev) = lex(before).into_iter().rev().find(|t| !t.kind.is_trivia()) {
+            let joins = prev.kind == TokenKind::Ident
+                || (inserted.starts_with('-')
+                    && matches!(
+                        prev.kind,
+                        TokenKind::Int
+                            | TokenKind::RParen
+                            | TokenKind::RBracket
+                            | TokenKind::RBrace
+                    ));
+            if joins && before[prev.span.end..].contains(['\n', '\r']) {
+                candidate.insert(prev.span.end, ';');
+            }
+        }
+    }
+    let start = candidate.len() + insertion.len() - insertion.trim_start().len();
+    let expected = start..start + inserted.len();
     candidate.push_str(&insertion);
-    candidate.push_str(&source[target.expr.span.end..]);
+    if !inserted.ends_with(')')
+        && tokens.last().is_some_and(|t| t.kind == TokenKind::Ident)
+        && lex(after)
+            .iter()
+            .find(|t| !t.kind.is_trivia())
+            .is_some_and(|t| t.kind == TokenKind::LParen)
+    {
+        candidate.push(';');
+    }
+    candidate.push_str(after);
     validate(&candidate)?;
+
+    // Compilation alone can accept an edit that consumed a sibling. Require
+    // the same path to cover exactly the replacement and retain the ordered
+    // expression paths and kinds outside the edited subtree.
+    let parsed = parse(&candidate)?;
+    let updated = super::hir::lower(&parsed.program)?;
+    let actual = find_expression(&updated, qualified_id)?;
+    let outside = |program: &HirProgram, span: std::ops::Range<usize>| {
+        // Omit source text since ancestor text and byte offsets can change.
+        expressions(program, "")
+            .into_iter()
+            .filter(move |e| e.span.start < span.start || e.span.end > span.end)
+            .map(|e| (e.qualified_id, e.kind))
+    };
+    if actual.expr.span != expected
+        || !outside(program, target.expr.span.clone()).eq(outside(&updated, expected))
+    {
+        return Err(Error::new("patch changes surrounding expression structure"));
+    }
     Ok(candidate)
 }

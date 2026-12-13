@@ -129,7 +129,14 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
         }
         [command, file] if command == "fmt" => {
             let (_, analysis) = analyze_file(file)?;
-            print!("{}", super::format::format(&analysis.parsed));
+            let formatted = super::format::format(&analysis.parsed);
+            // Validate before printing, including limits on the expanded layout.
+            let checked = analyze(&formatted)
+                .map_err(|e| format!("{file}: invalid formatted output: {}", e.message))?;
+            if super::format::format(&checked.parsed) != formatted {
+                return Err(format!("{file}: formatting would not be idempotent"));
+            }
+            print!("{formatted}");
             Ok(0)
         }
         [command, file] if command == "inspect" => {
