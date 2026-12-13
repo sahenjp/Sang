@@ -153,6 +153,25 @@ cleanup form a tree. Generated code emits one free at the end of the owning
 lexical scope on normal execution. Runtime errors terminate the process, so
 cleanup after a fatal error is intentionally left to the operating system.
 
+Before the Cranelift backend compiles a function, MIR validation checks the
+ownership discipline across the control-flow graph. The verified properties are
+that every owning SSA definition dominates its uses and every dynamic use is
+reached only after the corresponding allocation. Reads, writes, length queries,
+and call borrows require a live owner; a free requires a live owner rather than
+a borrowed slice or an already freed or moved owner; and all allocations have
+been freed or transferred exactly once on every normal return path. Joins and
+loop backedges must merge compatible ownership states. Runtime-error exits are
+exempt from cleanup because they
+terminate the process, but operations before such an exit are still checked.
+Slices are non-owning views; the analysis does not prove index bounds,
+allocation success, or integer-runtime behavior, which remain dynamic checks.
+
+The verifier analyzes MIR consumed by `v2 run` and `v2 check`. `v2 build` still
+emits C directly from typed HIR rather than translating MIR. Source analysis
+constructs and validates MIR before either backend is invoked, so malformed MIR
+is rejected for native builds too, but the exact instruction-level ownership
+proof applies to the JIT's MIR rather than to the separately generated C.
+
 Indexes are signed. Negative indexes and indexes greater than or equal to the
 buffer length are runtime `index out of bounds` diagnostics. `len` works for
 owners and read-only slices. There is currently no sub-slice operation and no

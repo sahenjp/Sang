@@ -6,6 +6,8 @@ use super::hir::{
 use super::syntax::{BinOp, UnaryOp};
 use std::collections::HashMap;
 
+mod ownership;
+
 pub type BlockId = usize;
 pub type ValueId = usize;
 pub type LocalId = usize;
@@ -800,7 +802,11 @@ fn validate(program: &MirProgram) -> Result<()> {
                         check_use(*value)?;
                     }
                     MirInst::BufferFree { buffer } => {
-                        if value_type(*buffer)? != Type::Buffer {
+                        let buffer_type = value_type(*buffer)?;
+                        if buffer_type == Type::Slice {
+                            return Err(Error::new("internal MIR free of a borrowed slice"));
+                        }
+                        if buffer_type != Type::Buffer {
                             return Err(Error::new("internal MIR free type mismatch"));
                         }
                         check_use(*buffer)?;
@@ -872,5 +878,6 @@ fn validate(program: &MirProgram) -> Result<()> {
             }
         }
     }
+    ownership::verify_program(program)?;
     Ok(())
 }
