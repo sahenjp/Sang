@@ -196,7 +196,7 @@ parameters      trials, warmups, scale, rust_native, max_ratio
 toolchain       per compiler: resolved path, sha256 of the binary, version line,
                 the exact flags and the column label. `sangc` and
                 `baseline_sangc` carry the line `sangc --version` prints
-                (`sangc 1.0.0`), or a null version plus a `version_note` when the
+                (`sangc 2.0.0`), or a null version plus a `version_note` when the
                 probe prints nothing, because the sha256 is what identifies a
                 build either way. `sang_build` describes the Sang build command
                 and its embedded runtime
@@ -215,7 +215,7 @@ cannot tell a compiler change from a host change. The `version` line of each
 compiler is probed by running it with `--version` and taking its first output
 line, so a candidate and a `--baseline` build are named by the version they
 report as well as by their SHA-256: two sangc builds that print the same
-`sangc 1.0.0` are still told apart by the hash.
+`sangc 2.0.0` are still told apart by the hash.
 
 
 ## One host's historical numbers

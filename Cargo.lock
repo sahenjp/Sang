@@ -410,7 +410,7 @@ checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
 
 [[package]]
 name = "sangc"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",

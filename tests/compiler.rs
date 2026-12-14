@@ -146,7 +146,7 @@ fn version() {
         .arg("--version")
         .output()
         .unwrap();
-    assert_eq!(out.stdout, b"sangc 1.0.0\n")
+    assert_eq!(out.stdout, b"sangc 2.0.0\n")
 }
 
 #[test]
