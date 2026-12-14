@@ -13,6 +13,7 @@ pub enum Type {
     Struct(usize),
     Enum(usize),
     I64,
+    F64,
     CStr,
     Bool,
     Buffer,
@@ -21,6 +22,25 @@ pub enum Type {
 }
 
 impl Type {
+    pub(super) fn unary_result(self, op: UnaryOp) -> Option<Type> {
+        match (self, op) {
+            (Type::I64 | Type::F64, UnaryOp::Neg) => Some(self),
+            (Type::I64, UnaryOp::ToF64) => Some(Type::F64),
+            (Type::F64, UnaryOp::ToI64) => Some(Type::I64),
+            _ => None,
+        }
+    }
+
+    pub(super) fn binary_result(self, op: BinOp) -> Option<Type> {
+        match op {
+            BinOp::Eq | BinOp::Ne if self == Type::Bool => Some(Type::Bool),
+            _ if !matches!(self, Type::I64 | Type::F64) => None,
+            BinOp::Rem if self == Type::F64 => None,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Some(self),
+            _ => Some(Type::Bool),
+        }
+    }
+
     pub fn is_aggregate(self) -> bool {
         matches!(self, Type::Struct(_) | Type::Enum(_))
     }
@@ -32,6 +52,7 @@ impl fmt::Display for Type {
             Type::Enum(id) => write!(f, "enum #{id}"),
             Type::Struct(id) => write!(f, "struct #{id}"),
             Type::I64 => f.write_str("i64"),
+            Type::F64 => f.write_str("f64"),
             Type::CStr => f.write_str("cstr"),
             Type::Bool => f.write_str("bool"),
             Type::Buffer => f.write_str("i64 buffer"),
@@ -233,6 +254,7 @@ impl Structs {
     ) -> Result<Type> {
         match ty {
             ParamType::I64 => Ok(Type::I64),
+            ParamType::F64 => Ok(Type::F64),
             ParamType::SliceI64 => Ok(Type::Slice),
             ParamType::Named(name) if name == "str" => Ok(Type::CStr),
             ParamType::Named(name) if name == "bool" => Ok(Type::Bool),
@@ -560,7 +582,7 @@ impl Structs {
             ParamType::Apply(_, args) => {
                 args.iter().any(|arg| self.mentions_unresolved(arg, names))
             }
-            ParamType::I64 | ParamType::SliceI64 => false,
+            ParamType::I64 | ParamType::F64 | ParamType::SliceI64 => false,
         }
     }
 
@@ -823,6 +845,7 @@ pub enum HirExprKind {
     Struct(Vec<(usize, HirExpr)>),
     Field(Box<HirExpr>, usize),
     Int(i64),
+    Float(f64),
     Bool(bool),
     CStr(CString),
     Var(String),
@@ -978,6 +1001,7 @@ impl Mono<'_> {
 fn type_tag(ty: Type) -> String {
     match ty {
         Type::I64 => "i64".to_owned(),
+        Type::F64 => "f64".to_owned(),
         Type::Bool => "bool".to_owned(),
         Type::CStr => "cstr".to_owned(),
         Type::Buffer => "buffer".to_owned(),
@@ -999,7 +1023,7 @@ fn mentions_generic(ty: &ParamType, generics: &[String]) -> bool {
     match ty {
         ParamType::Named(name) => generics.iter().any(|generic| generic == name),
         ParamType::Apply(_, args) => args.iter().any(|arg| mentions_generic(arg, generics)),
-        ParamType::I64 | ParamType::SliceI64 => false,
+        ParamType::I64 | ParamType::F64 | ParamType::SliceI64 => false,
     }
 }
 
@@ -1151,6 +1175,23 @@ impl Lowering<'_, '_> {
         id: String,
     ) -> Result<HirStmt> {
         let value = self.lower_expr(&binding.value, scopes, id, true)?;
+        if let Some((annotation, span)) = &binding.annotation {
+            let expected = self
+                .mono
+                .structs
+                .resolve(annotation, &self.subst, span.clone())?;
+            if value.ty != expected {
+                return Err(Error::at(
+                    format!(
+                        "binding {} expects {}, got {}",
+                        binding.name,
+                        self.type_name(expected),
+                        self.type_name(value.ty)
+                    ),
+                    value.span.clone(),
+                ));
+            }
+        }
         if value.ty == Type::Unit {
             return Err(Error::at(
                 format!("cannot bind unit expression to {}", binding.name),
@@ -1254,7 +1295,10 @@ impl Lowering<'_, '_> {
                 assign.name_span.clone(),
             ));
         }
-        if assign.op.is_some() && expected != Type::I64 {
+        if assign
+            .op
+            .is_some_and(|op| expected.binary_result(op).is_none())
+        {
             let mut path = assign.name.clone();
             for (name, _) in &assign.fields {
                 path.push('.');
@@ -1278,12 +1322,7 @@ impl Lowering<'_, '_> {
             },
             false,
         )?;
-        let expected_value = if assign.op.is_some() {
-            Type::I64
-        } else {
-            expected
-        };
-        if value.ty != expected_value {
+        if value.ty != expected {
             let mut path = assign.name.clone();
             for (name, _) in &assign.fields {
                 path.push('.');
@@ -1292,7 +1331,7 @@ impl Lowering<'_, '_> {
             return Err(Error::at(
                 format!(
                     "assignment to {path} expects {}, got {}",
-                    self.type_name(expected_value),
+                    self.type_name(expected),
                     self.type_name(value.ty)
                 ),
                 assign.value.span.clone(),
@@ -1475,6 +1514,14 @@ impl Lowering<'_, '_> {
                     .map_err(|_| Error::at("integer literal out of range", span.clone()))?;
                 (Type::I64, HirExprKind::Int(value))
             }
+            ExprKind::Float(text) => {
+                let value = text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| Error::at("float literal out of range", span.clone()))?;
+                (Type::F64, HirExprKind::Float(value))
+            }
             ExprKind::Bool(value) => (Type::Bool, HirExprKind::Bool(*value)),
             ExprKind::Var(name) => {
                 let binding = self.lookup(scopes, name, span.clone())?;
@@ -1519,17 +1566,18 @@ impl Lowering<'_, '_> {
                     }
                 }
                 let value = self.lower_expr(value, scopes, format!("{id}.x"), false)?;
-                match (op, value.ty) {
-                    (UnaryOp::Neg, Type::I64) => {
-                        (Type::I64, HirExprKind::Unary(*op, Box::new(value)))
-                    }
-                    (UnaryOp::Neg, got) => {
-                        return Err(Error::at(
-                            format!("unary - expects i64, got {}", self.type_name(got)),
-                            span,
-                        ))
-                    }
-                }
+                let ty = value.ty.unary_result(*op).ok_or_else(|| {
+                    let expected = match op {
+                        UnaryOp::Neg => "unary - expects i64 or f64",
+                        UnaryOp::ToF64 => "as f64 expects i64",
+                        UnaryOp::ToI64 => "as i64 expects f64",
+                    };
+                    Error::at(
+                        format!("{expected}, got {}", self.type_name(value.ty)),
+                        span.clone(),
+                    )
+                })?;
+                (ty, HirExprKind::Unary(*op, Box::new(value)))
             }
             ExprKind::Binary(op, left, right) => {
                 let left = self.lower_expr(left, scopes, format!("{id}.l"), false)?;
@@ -1544,38 +1592,22 @@ impl Lowering<'_, '_> {
                         span,
                     ));
                 }
-                if matches!(
-                    left.ty,
-                    Type::Buffer
-                        | Type::Slice
-                        | Type::Unit
-                        | Type::CStr
-                        | Type::Struct(_)
-                        | Type::Enum(_)
-                ) {
-                    return Err(Error::at(
-                        format!(
+                let ty = left.ty.binary_result(*op).ok_or_else(|| {
+                    let message = match (left.ty, op) {
+                        (Type::Bool, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) => {
+                            "ordered comparison expects i64 or f64 operands".to_owned()
+                        }
+                        (Type::Bool, _) => {
+                            "arithmetic expects i64 operands or f64 operands".to_owned()
+                        }
+                        (Type::F64, BinOp::Rem) => "remainder expects i64 operands".to_owned(),
+                        _ => format!(
                             "operator does not accept {} operands",
                             self.type_name(left.ty)
                         ),
-                        span,
-                    ));
-                }
-                let ty = match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                        if left.ty != Type::I64 {
-                            return Err(Error::at("arithmetic expects i64 operands", span));
-                        }
-                        Type::I64
-                    }
-                    BinOp::Eq | BinOp::Ne => Type::Bool,
-                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        if left.ty != Type::I64 {
-                            return Err(Error::at("ordered comparison expects i64 operands", span));
-                        }
-                        Type::Bool
-                    }
-                };
+                    };
+                    Error::at(message, span.clone())
+                })?;
                 (
                     ty,
                     HirExprKind::Binary(*op, Box::new(left), Box::new(right)),
@@ -1887,7 +1919,7 @@ impl Lowering<'_, '_> {
                 }
                 Ok(())
             }
-            ParamType::I64 | ParamType::SliceI64 => Ok(()),
+            ParamType::I64 | ParamType::F64 | ParamType::SliceI64 => Ok(()),
         }
     }
 
@@ -2841,7 +2873,7 @@ fn free_expr(
         // A nested `handle` lowers its own arms against its own site, so only
         // its body can capture from this arm.
         ExprKind::Handle(body, _) => free_block(body, bound, names, span, false)?,
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::CStr(_) => {}
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::CStr(_) => {}
     }
     Ok(())
 }
@@ -2963,7 +2995,11 @@ fn scan_expr<'a>(expr: &'a Expr, scan: &mut SyntaxScan<'a>) {
             scan_block(then_block, scan);
             scan_block(else_block, scan);
         }
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::CStr(_) | ExprKind::Var(_) => {}
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::CStr(_)
+        | ExprKind::Var(_) => {}
     }
 }
 
@@ -3497,6 +3533,7 @@ fn expr_effects(expr: &HirExpr, effects: &mut Effects) {
         }
         HirExprKind::Resume { value, .. } => expr_effects(value, effects),
         HirExprKind::Int(_)
+        | HirExprKind::Float(_)
         | HirExprKind::Bool(_)
         | HirExprKind::CStr(_)
         | HirExprKind::Var(_)

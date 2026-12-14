@@ -97,6 +97,7 @@ pub struct Function {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParamType {
     I64,
+    F64,
     SliceI64,
     /// A plain name: a declared type, or a generic parameter in scope.
     Named(String),
@@ -151,6 +152,7 @@ pub struct Let {
     pub name: String,
     pub name_span: Range<usize>,
     pub mutable: bool,
+    pub annotation: Option<(ParamType, Range<usize>)>,
     pub value: Expr,
     pub span: Range<usize>,
 }
@@ -215,6 +217,7 @@ pub enum ExprKind {
     Struct(String, Vec<ParamType>, Vec<FieldInit>),
     Field(Box<Expr>, String, Range<usize>),
     Int(String),
+    Float(String),
     Bool(bool),
     CStr(String),
     Var(String),
@@ -235,6 +238,8 @@ pub enum ExprKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
+    ToF64,
+    ToI64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -541,7 +546,11 @@ fn missing_semicolons_in_expr(expr: &Expr) -> usize {
                 .sum::<usize>(),
         ),
         ExprKind::Resume(value) => missing_semicolons_in_expr(value),
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::CStr(_) | ExprKind::Var(_) => 0,
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::CStr(_)
+        | ExprKind::Var(_) => 0,
     }
 }
 
@@ -732,6 +741,10 @@ impl<'a> Parser<'a> {
                 return Ok((ParamType::Apply(name, args), span.start..end));
             }
             return Ok((ParamType::Named(name), span));
+        }
+        if self.at(TokenKind::F64Ty) {
+            let token = self.expect(TokenKind::F64Ty, "parameter type")?;
+            return Ok((ParamType::F64, token.span.clone()));
         }
         if self.at(TokenKind::I64Ty) {
             let token = self.expect(TokenKind::I64Ty, "parameter type")?.clone();
@@ -1162,6 +1175,12 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::Let, "let")?.clone()
         };
         let (name, name_span) = self.expect_ident()?;
+        let annotation = if self.at(TokenKind::Eq) {
+            None
+        } else {
+            self.eat(TokenKind::Colon);
+            Some(self.param_type()?)
+        };
         self.expect(TokenKind::Eq, "=")?;
         let value = self.expr(0, false)?;
         let end = self.finish_statement(value.span.end, "binding")?;
@@ -1170,6 +1189,7 @@ impl<'a> Parser<'a> {
             name,
             name_span,
             mutable,
+            annotation,
             value,
             span: keyword.span.start..end,
         })
@@ -1366,6 +1386,31 @@ impl<'a> Parser<'a> {
         let result = (|| {
             let checkpoint = self.checkpoint();
             let mut left = self.unary(before_block)?;
+            // Casts bind more tightly than multiplication, less tightly than negation.
+            // Keep "as" available as an identifier outside a cast.
+            let mut cast_depth = self.depth;
+            while self
+                .significant_index(0)
+                .is_some_and(|i| self.tokens[i].text == "as")
+            {
+                let op = match self.significant_kind(1) {
+                    Some(TokenKind::F64Ty) => UnaryOp::ToF64,
+                    Some(TokenKind::I64Ty) => UnaryOp::ToI64,
+                    _ => break,
+                };
+                if cast_depth > 256 {
+                    return Err(Error::new("expression nesting exceeds 256 levels"));
+                }
+                cast_depth += 1;
+                self.start_at(checkpoint, NodeKind::UnaryExpr);
+                self.expect_ident()?;
+                self.param_type()?;
+                left = Expr {
+                    span: left.span.start..self.last_significant_end,
+                    kind: ExprKind::Unary(op, Box::new(left)),
+                };
+                self.complete();
+            }
             while let Some((op, precedence)) = self.peek_binary() {
                 if precedence < min_precedence {
                     break;
@@ -1495,7 +1540,7 @@ impl<'a> Parser<'a> {
                                 });
                         }
                     }
-                    TokenKind::Ident | TokenKind::I64Ty | TokenKind::Comma => {}
+                    TokenKind::Ident | TokenKind::I64Ty | TokenKind::F64Ty | TokenKind::Comma => {}
                     _ => return false,
                 }
             }
@@ -1608,12 +1653,16 @@ impl<'a> Parser<'a> {
                     span: token.span.clone(),
                 })
             }
-            Some(TokenKind::Int) => {
+            Some(kind @ (TokenKind::Int | TokenKind::Float)) => {
                 self.start(NodeKind::Literal);
-                let token = self.expect(TokenKind::Int, "integer")?.clone();
+                let token = self.expect(kind, "number")?.clone();
                 self.complete();
                 Ok(Expr {
-                    kind: ExprKind::Int(token.text),
+                    kind: if kind == TokenKind::Float {
+                        ExprKind::Float(token.text)
+                    } else {
+                        ExprKind::Int(token.text)
+                    },
                     span: token.span,
                 })
             }

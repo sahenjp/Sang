@@ -6,6 +6,7 @@ pub enum TokenKind {
     Comment,
     Ident,
     Int,
+    Float,
     Quoted,
     Fn,
     Struct,
@@ -27,6 +28,7 @@ pub enum TokenKind {
     True,
     False,
     I64Ty,
+    F64Ty,
     LParen,
     RParen,
     LBrace,
@@ -96,6 +98,7 @@ fn keyword(text: &str) -> TokenKind {
         "true" => TokenKind::True,
         "false" => TokenKind::False,
         "i64" => TokenKind::I64Ty,
+        "f64" => TokenKind::F64Ty,
         _ => TokenKind::Ident,
     }
 }
@@ -162,16 +165,35 @@ pub fn lex(source: &str) -> Vec<Token> {
             }
             keyword(&source[start..end])
         } else if first.is_ascii_digit() {
-            while end < source.len() {
-                let Some(ch) = source[end..].chars().next() else {
-                    break;
-                };
-                if !ch.is_ascii_digit() {
-                    break;
-                }
-                end += ch.len_utf8();
+            let bytes = source.as_bytes();
+            while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
             }
-            TokenKind::Int
+            let mut kind = TokenKind::Int;
+            // A dot starts a fraction only when followed by a digit.
+            if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+                kind = TokenKind::Float;
+                end += 1;
+                while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                    end += 1;
+                }
+            }
+            if matches!(bytes.get(end), Some(b'e' | b'E')) {
+                end += 1;
+                if matches!(bytes.get(end), Some(b'+' | b'-')) {
+                    end += 1;
+                }
+                let exponent = end;
+                while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                    end += 1;
+                }
+                kind = if exponent == end {
+                    TokenKind::Unknown
+                } else {
+                    TokenKind::Float
+                };
+            }
+            kind
         } else {
             match first {
                 '(' => TokenKind::LParen,

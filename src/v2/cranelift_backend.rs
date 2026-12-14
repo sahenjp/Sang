@@ -6,7 +6,7 @@ use super::hir::{
 use super::mir::{MirFunction, MirInst, MirProgram, Terminator, ValueId};
 use super::syntax::{BinOp, UnaryOp};
 use cranelift_codegen::ir;
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, UserFuncName};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId, Linkage, Module};
@@ -63,6 +63,7 @@ pub fn cl_type(ty: Type) -> ir::Type {
         | Type::Unit
         | Type::CStr => types::I64,
         Type::Bool => types::I8,
+        Type::F64 => types::F64,
     }
 }
 
@@ -162,6 +163,27 @@ fn store_value<M: Module>(
             value
         };
         builder.ins().store(flags, word, dest, 0);
+    }
+}
+
+fn float_binary(
+    builder: &mut FunctionBuilder<'_>,
+    op: BinOp,
+    a: ir::Value,
+    b: ir::Value,
+) -> ir::Value {
+    match op {
+        BinOp::Add => builder.ins().fadd(a, b),
+        BinOp::Sub => builder.ins().fsub(a, b),
+        BinOp::Mul => builder.ins().fmul(a, b),
+        BinOp::Div => builder.ins().fdiv(a, b),
+        BinOp::Eq => builder.ins().fcmp(FloatCC::Equal, a, b),
+        BinOp::Ne => builder.ins().fcmp(FloatCC::NotEqual, a, b),
+        BinOp::Lt => builder.ins().fcmp(FloatCC::LessThan, a, b),
+        BinOp::Le => builder.ins().fcmp(FloatCC::LessThanOrEqual, a, b),
+        BinOp::Gt => builder.ins().fcmp(FloatCC::GreaterThan, a, b),
+        BinOp::Ge => builder.ins().fcmp(FloatCC::GreaterThanOrEqual, a, b),
+        BinOp::Rem => unreachable!("validated MIR has no floating-point remainder"),
     }
 }
 
@@ -322,6 +344,10 @@ pub fn compile_function<M: Backend>(
                         let ty = function.values[*dst];
                         let value = if ty.is_aggregate() {
                             address
+                        } else if ty == Type::F64 {
+                            builder
+                                .ins()
+                                .load(types::F64, ir::MemFlagsData::new(), address, 0)
                         } else {
                             let word =
                                 builder
@@ -361,13 +387,23 @@ pub fn compile_function<M: Backend>(
                         let v = builder.ins().iconst(cl_type(function.values[*dst]), *value);
                         values.insert(*dst, v);
                     }
+                    MirInst::FloatConst { dst, value } => {
+                        values.insert(*dst, builder.ins().f64const(*value));
+                    }
                     MirInst::Unary { dst, op, value } => {
                         let input = values
                             .get(value)
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
                         let v = match op {
+                            UnaryOp::Neg if function.values[*value] == Type::F64 => {
+                                builder.ins().fneg(input)
+                            }
                             UnaryOp::Neg => builder.ins().ineg(input),
+                            UnaryOp::ToF64 => builder.ins().fcvt_from_sint(types::F64, input),
+                            // Match Rust's constant folding: truncate toward zero,
+                            // clamp out-of-range results, and map NaN to zero.
+                            UnaryOp::ToI64 => builder.ins().fcvt_to_sint_sat(types::I64, input),
                         };
                         values.insert(*dst, v);
                     }
@@ -386,6 +422,9 @@ pub fn compile_function<M: Backend>(
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
                         let v = match op {
+                            _ if function.values[*left] == Type::F64 => {
+                                float_binary(&mut builder, *op, a, b)
+                            }
                             BinOp::Add => builder.ins().iadd(a, b),
                             BinOp::Sub => builder.ins().isub(a, b),
                             BinOp::Mul => builder.ins().imul(a, b),
@@ -838,7 +877,11 @@ pub fn compile_function<M: Backend>(
                     if result_ptr.is_some() {
                         builder.ins().return_(&[]);
                     } else {
-                        let zero = builder.ins().iconst(cl_type(function.return_type), 0);
+                        let zero = if function.return_type == Type::F64 {
+                            builder.ins().f64const(0.0)
+                        } else {
+                            builder.ins().iconst(cl_type(function.return_type), 0)
+                        };
                         builder.ins().return_(&[zero]);
                     }
                 }

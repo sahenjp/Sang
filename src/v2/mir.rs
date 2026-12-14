@@ -82,6 +82,10 @@ pub enum MirInst {
         dst: ValueId,
         value: i64,
     },
+    FloatConst {
+        dst: ValueId,
+        value: f64,
+    },
     Unary {
         dst: ValueId,
         op: UnaryOp,
@@ -200,6 +204,7 @@ impl MirInst {
             | MirInst::Payload { dst, .. }
             | MirInst::FieldGet { dst, .. }
             | MirInst::Const { dst, .. }
+            | MirInst::FloatConst { dst, .. }
             | MirInst::CStr { dst, .. }
             | MirInst::Unary { dst, .. }
             | MirInst::Binary { dst, .. }
@@ -1144,6 +1149,11 @@ impl Builder<'_> {
                 Ok((dst, end))
             }
             HirExprKind::Int(value) => Ok((self.const_int(current, *value), current)),
+            HirExprKind::Float(value) => {
+                let dst = self.value(Type::F64);
+                self.inst(current, MirInst::FloatConst { dst, value: *value });
+                Ok((dst, current))
+            }
             HirExprKind::Bool(value) => Ok((
                 self.const_typed(current, Type::Bool, i64::from(*value)),
                 current,
@@ -1176,7 +1186,7 @@ impl Builder<'_> {
             HirExprKind::Binary(op, left, right) => {
                 let (left, middle) = self.lower_expr(left, current, env)?;
                 let (right, end) = self.lower_expr(right, middle, env)?;
-                if matches!(op, BinOp::Div | BinOp::Rem) {
+                if expr.ty == Type::I64 && matches!(op, BinOp::Div | BinOp::Rem) {
                     self.checked_division(*op, expr.ty, left, right, end)
                 } else {
                     let dst = self.binary_inst(end, expr.ty, *op, left, right);
@@ -1657,9 +1667,14 @@ fn validate(program: &MirProgram) -> Result<()> {
                             return Err(Error::new("internal MIR invalid constant type"));
                         }
                     }
-                    MirInst::Unary { dst, value, .. } => {
+                    MirInst::FloatConst { dst, .. } => {
+                        if value_type(*dst)? != Type::F64 {
+                            return Err(Error::new("internal MIR invalid float constant type"));
+                        }
+                    }
+                    MirInst::Unary { dst, value, op } => {
                         check_use(*value)?;
-                        if value_type(*value)? != Type::I64 || value_type(*dst)? != Type::I64 {
+                        if value_type(*value)?.unary_result(*op) != Some(value_type(*dst)?) {
                             return Err(Error::new("internal MIR unary type mismatch"));
                         }
                     }
@@ -1672,16 +1687,9 @@ fn validate(program: &MirProgram) -> Result<()> {
                         check_use(*left)?;
                         check_use(*right)?;
                         let input = value_type(*left)?;
-                        let result = match op {
-                            BinOp::Eq | BinOp::Ne if input == Type::Bool => Type::Bool,
-                            _ if input != Type::I64 => {
-                                return Err(Error::new("internal MIR invalid binary operand"))
-                            }
-                            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                                Type::I64
-                            }
-                            _ => Type::Bool,
-                        };
+                        let result = input
+                            .binary_result(*op)
+                            .ok_or_else(|| Error::new("internal MIR invalid binary operand"))?;
                         if input != value_type(*right)? || result != value_type(*dst)? {
                             return Err(Error::new("internal MIR binary type mismatch"));
                         }

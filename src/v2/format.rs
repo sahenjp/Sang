@@ -24,6 +24,7 @@ fn is_word(kind: TokenKind) -> bool {
         TokenKind::Ident
             | TokenKind::Quoted
             | TokenKind::Int
+            | TokenKind::Float
             | TokenKind::Fn
             | TokenKind::Struct
             | TokenKind::Enum
@@ -44,6 +45,7 @@ fn is_word(kind: TokenKind) -> bool {
             | TokenKind::True
             | TokenKind::False
             | TokenKind::I64Ty
+            | TokenKind::F64Ty
     )
 }
 
@@ -184,7 +186,11 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
             }
         }
         ExprKind::Resume(value) => collect_expr_semicolons(value, insert),
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::CStr(_) | ExprKind::Var(_) => {}
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::CStr(_)
+        | ExprKind::Var(_) => {}
     }
 }
 
@@ -220,7 +226,7 @@ fn generic_angles(tokens: &[Token]) -> std::collections::HashSet<usize> {
                         break;
                     }
                 }
-                TokenKind::Ident | TokenKind::I64Ty | TokenKind::Comma => {}
+                TokenKind::Ident | TokenKind::I64Ty | TokenKind::F64Ty | TokenKind::Comma => {}
                 kind if kind.is_trivia() => {}
                 _ => break,
             }
@@ -239,6 +245,7 @@ fn generic_angles(tokens: &[Token]) -> std::collections::HashSet<usize> {
                     | TokenKind::LBrace
                     | TokenKind::ColonColon
                     | TokenKind::Comma
+                    | TokenKind::Eq
                     | TokenKind::RParen
                     | TokenKind::Gt
                     | TokenKind::RBrace
@@ -406,10 +413,15 @@ pub fn format(parsed: &Parsed) -> String {
         }
         // Layout follows the normalized separators, including after a loop
         // whose optional semicolon will disappear.
-        let next_significant = tokens[index + 1..]
+        let mut following = tokens[index + 1..]
             .iter()
-            .find(|next| !matches!(next.kind, TokenKind::Whitespace | TokenKind::Semicolon))
-            .map(|next| next.kind);
+            .filter(|next| !matches!(next.kind, TokenKind::Whitespace | TokenKind::Semicolon));
+        let next_token = following.next();
+        let next_significant = next_token.map(|next| next.kind);
+        let before_cast = next_token.is_some_and(|next| next.text == "as")
+            && following
+                .find(|next| !next.kind.is_trivia())
+                .is_some_and(|ty| matches!(ty.kind, TokenKind::I64Ty | TokenKind::F64Ty));
         match token.kind {
             TokenKind::Comment => {
                 if out.ends_with('\n') || out.is_empty() {
@@ -446,7 +458,9 @@ pub fn format(parsed: &Parsed) -> String {
                     )
                 {
                     out.push_str("\n\n");
-                } else if matches!(next_significant, Some(TokenKind::Else | TokenKind::With)) {
+                } else if before_cast
+                    || matches!(next_significant, Some(TokenKind::Else | TokenKind::With))
+                {
                     out.push(' ');
                 }
             }
@@ -561,6 +575,7 @@ pub fn format(parsed: &Parsed) -> String {
             // remains compact.
             if token.kind == TokenKind::RBrace
                 && !statement_end
+                && !before_cast
                 && depth > 0
                 && !matches!(
                     next_significant,

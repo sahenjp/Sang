@@ -1,0 +1,25 @@
+struct Point {
+    x f64,
+    y f64
+}
+
+fn dot(a, b Point) f64 {
+    a.x * b.x + a.y * b.y
+}
+
+fn main() i64 {
+    let a = Point {
+        x: 3.0,
+        y: -1.25
+    };
+    let b = Point {
+        x: 2.0,
+        y: 0.8
+    };
+    let score f64 = dot(a, b) / 0.5;
+    if score >= 1.0e-5 {
+        score as i64
+    } else {
+        0
+    }
+}

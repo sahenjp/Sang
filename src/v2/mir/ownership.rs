@@ -372,6 +372,7 @@ fn transfer_inst(
         | MirInst::FieldGet { .. }
         | MirInst::FieldSet { .. }
         | MirInst::Const { .. }
+        | MirInst::FloatConst { .. }
         | MirInst::CStr { .. }
         | MirInst::Unary { .. }
         | MirInst::Binary { .. }
@@ -725,6 +726,7 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
                 }
                 MirInst::BufferFree { buffer } => note_use(function, &mut uses, *buffer, position),
                 MirInst::Const { .. }
+                | MirInst::FloatConst { .. }
                 | MirInst::CStr { .. }
                 | MirInst::LocalGet { .. }
                 | MirInst::BufferAlloc { .. }

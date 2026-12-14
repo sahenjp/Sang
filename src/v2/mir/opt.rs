@@ -52,6 +52,7 @@ const SIMPLIFY_ROUNDS: usize = 3;
 /// A single-instruction rewrite that keeps the destination value.
 enum Rewrite {
     Constant(i64),
+    Float(f64),
     Alias(ValueId),
 }
 
@@ -105,7 +106,7 @@ pub(super) fn optimize(program: &mut MirProgram) {
 }
 
 fn is_scalar(ty: Type) -> bool {
-    matches!(ty, Type::I64 | Type::Bool | Type::Unit)
+    matches!(ty, Type::I64 | Type::F64 | Type::Bool | Type::Unit)
 }
 
 fn is_effect_inst(inst: &MirInst) -> bool {
@@ -418,6 +419,7 @@ fn fold(function: &mut MirFunction) -> bool {
     for block_index in 0..function.blocks.len() {
         let mut block = replace_block(function, block_index);
         let mut known: HashMap<ValueId, i64> = HashMap::new();
+        let mut floats: HashMap<ValueId, f64> = HashMap::new();
         let mut removed: HashSet<usize> = HashSet::new();
         for index in 0..block.instructions.len() {
             let Some(dst) = block.instructions[index].destination() else {
@@ -428,13 +430,28 @@ fn fold(function: &mut MirFunction) -> bool {
                     known.insert(dst, *value);
                     None
                 }
-                MirInst::Unary {
-                    op: UnaryOp::Neg,
-                    value,
-                    ..
-                } => known
-                    .get(value)
-                    .map(|value| Rewrite::Constant(value.wrapping_neg())),
+                MirInst::FloatConst { value, .. } => {
+                    floats.insert(dst, *value);
+                    None
+                }
+                MirInst::Unary { op, value, .. } => match op {
+                    UnaryOp::Neg if function.values[*value] == Type::F64 => {
+                        floats.get(value).map(|x| Rewrite::Float(-x))
+                    }
+                    UnaryOp::Neg => known
+                        .get(value)
+                        .map(|x| Rewrite::Constant(x.wrapping_neg())),
+                    UnaryOp::ToF64 => known.get(value).map(|x| Rewrite::Float(*x as f64)),
+                    UnaryOp::ToI64 => floats.get(value).map(|x| Rewrite::Constant(*x as i64)),
+                },
+                // Integer identities such as x * 0 and x + 0 are unsound for
+                // NaNs, infinities and signed zero. Fold only two known inputs.
+                MirInst::Binary {
+                    op, left, right, ..
+                } if function.values[*left] == Type::F64 => floats
+                    .get(left)
+                    .zip(floats.get(right))
+                    .map(|(&a, &b)| fold_float(*op, a, b)),
                 MirInst::Binary {
                     op, left, right, ..
                 } => {
@@ -448,6 +465,11 @@ fn fold(function: &mut MirFunction) -> bool {
                 Some(Rewrite::Constant(value)) => {
                     block.instructions[index] = MirInst::Const { dst, value };
                     known.insert(dst, value);
+                    changed = true;
+                }
+                Some(Rewrite::Float(value)) => {
+                    block.instructions[index] = MirInst::FloatConst { dst, value };
+                    floats.insert(dst, value);
                     changed = true;
                 }
                 Some(Rewrite::Alias(source)) => {
@@ -516,6 +538,22 @@ fn fold(function: &mut MirFunction) -> bool {
         }
     }
     changed
+}
+
+fn fold_float(op: BinOp, a: f64, b: f64) -> Rewrite {
+    match op {
+        BinOp::Add => Rewrite::Float(a + b),
+        BinOp::Sub => Rewrite::Float(a - b),
+        BinOp::Mul => Rewrite::Float(a * b),
+        BinOp::Div => Rewrite::Float(a / b),
+        BinOp::Eq => Rewrite::Constant(i64::from(a == b)),
+        BinOp::Ne => Rewrite::Constant(i64::from(a != b)),
+        BinOp::Lt => Rewrite::Constant(i64::from(a < b)),
+        BinOp::Le => Rewrite::Constant(i64::from(a <= b)),
+        BinOp::Gt => Rewrite::Constant(i64::from(a > b)),
+        BinOp::Ge => Rewrite::Constant(i64::from(a >= b)),
+        BinOp::Rem => unreachable!("validated MIR has no floating-point remainder"),
+    }
 }
 
 /// Folds or simplifies one binary operation. A replaced value keeps its
@@ -704,6 +742,7 @@ fn has_side_effect(inst: &MirInst) -> bool {
     !matches!(
         inst,
         MirInst::Const { .. }
+            | MirInst::FloatConst { .. }
             | MirInst::CStr { .. }
             | MirInst::Unary { .. }
             | MirInst::Binary { .. }
@@ -825,6 +864,7 @@ fn inst_uses(inst: &MirInst, f: &mut impl FnMut(ValueId)) {
             f(*value);
         }
         MirInst::Const { .. }
+        | MirInst::FloatConst { .. }
         | MirInst::CStr { .. }
         | MirInst::LocalGet { .. }
         | MirInst::EffectFind { .. }
@@ -843,6 +883,7 @@ fn for_each_destination(inst: &mut MirInst, f: &mut impl FnMut(&mut ValueId)) {
         | MirInst::FieldGet { dst, .. }
         | MirInst::CStr { dst, .. }
         | MirInst::Const { dst, .. }
+        | MirInst::FloatConst { dst, .. }
         | MirInst::Unary { dst, .. }
         | MirInst::Binary { dst, .. }
         | MirInst::Call { dst, .. }
@@ -933,6 +974,7 @@ fn for_each_use(inst: &mut MirInst, f: &mut impl FnMut(&mut ValueId)) {
             f(value);
         }
         MirInst::Const { .. }
+        | MirInst::FloatConst { .. }
         | MirInst::CStr { .. }
         | MirInst::LocalGet { .. }
         | MirInst::EffectFind { .. }
@@ -954,6 +996,7 @@ fn for_each_local(inst: &mut MirInst, f: &mut impl FnMut(&mut super::LocalId)) {
         | MirInst::FieldGet { .. }
         | MirInst::CStr { .. }
         | MirInst::Const { .. }
+        | MirInst::FloatConst { .. }
         | MirInst::Unary { .. }
         | MirInst::Binary { .. }
         | MirInst::Call { .. }

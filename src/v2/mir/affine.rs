@@ -600,6 +600,7 @@ fn inst_uses(inst: &MirInst, reads: &mut impl FnMut(ValueId)) {
         }
         MirInst::CStr { .. }
         | MirInst::Const { .. }
+        | MirInst::FloatConst { .. }
         | MirInst::LocalGet { .. }
         | MirInst::ReadByte { .. }
         | MirInst::EffectFind { .. }

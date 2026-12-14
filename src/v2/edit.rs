@@ -1,7 +1,7 @@
 use super::error::{Error, Result};
 use super::hir::{HirBlock, HirExpr, HirExprKind, HirProgram, HirStmt, Type};
 use super::json::{self, Json};
-use super::syntax::{parse, parse_expression, BinOp, Cst, Expr, ExprKind};
+use super::syntax::{parse, parse_expression, BinOp, Cst, Expr, ExprKind, UnaryOp};
 use super::token::{lex, TokenKind};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -33,6 +33,7 @@ fn kind(expr: &HirExpr) -> &'static str {
         HirExprKind::Match(..) => "match",
         HirExprKind::Field(..) => "field",
         HirExprKind::Int(_) => "int",
+        HirExprKind::Float(_) => "float",
         HirExprKind::Bool(_) => "bool",
         HirExprKind::CStr(_) => "cstr",
         HirExprKind::Var(_) => "variable",
@@ -165,6 +166,7 @@ fn collect_expr(function: &str, expr: &HirExpr, source: &str, out: &mut Vec<Expr
         HirExprKind::ReadByte
         | HirExprKind::FrameLoad(_)
         | HirExprKind::Int(_)
+        | HirExprKind::Float(_)
         | HirExprKind::Bool(_)
         | HirExprKind::CStr(_)
         | HirExprKind::Var(_) => {}
@@ -310,6 +312,7 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
             HirExprKind::ReadByte
             | HirExprKind::FrameLoad(_)
             | HirExprKind::Int(_)
+            | HirExprKind::Float(_)
             | HirExprKind::Bool(_)
             | HirExprKind::CStr(_)
             | HirExprKind::Var(_) => None,
@@ -354,6 +357,12 @@ fn replacement_needs_parentheses(
 ) -> bool {
     if is_fully_parenthesized(replacement_text) {
         return false;
+    }
+    if matches!(
+        replacement.kind,
+        ExprKind::Unary(UnaryOp::ToF64 | UnaryOp::ToI64, _)
+    ) {
+        return context == OperandContext::Unary;
     }
     let ExprKind::Binary(op, _, _) = &replacement.kind else {
         return false;
@@ -472,6 +481,9 @@ fn splice(
                     && matches!(
                         prev.kind,
                         TokenKind::Int
+                            | TokenKind::Float
+                            | TokenKind::F64Ty
+                            | TokenKind::I64Ty
                             | TokenKind::RParen
                             | TokenKind::RBracket
                             | TokenKind::RBrace

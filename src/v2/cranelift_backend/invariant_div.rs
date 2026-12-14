@@ -3,6 +3,7 @@
 //! computes one multiplier per SSA value, ahead of the loop.
 //! The checked MIR still diagnoses zero and MIN/-1 at the original operation.
 
+use crate::v2::hir::Type;
 use crate::v2::mir::{BlockId, MirFunction, MirInst, Terminator, ValueId};
 use crate::v2::syntax::BinOp;
 use cranelift_codegen::ir::{self, condcodes::IntCC, types, InstBuilder};
@@ -179,6 +180,9 @@ pub(super) fn entry_divisors(function: &MirFunction) -> BTreeMap<ValueId, Diviso
                 ..
             } = inst
             {
+                if function.values[*right] != Type::I64 {
+                    continue;
+                }
                 let value = resolve(*right);
                 if let Some(&def) = invariant.get(&value) {
                     divisors.insert(*right, DivisorSite { block: def, value });
