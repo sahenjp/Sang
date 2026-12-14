@@ -75,6 +75,24 @@ class TestFeaturesAndNumberExtraction(unittest.TestCase):
         p_big = features.preprocess_input("9999999999999999999999999と1を足して")
         self.assertTrue(p_big.has_out_of_range_int)
 
+    def test_infix_multiplication_and_contradiction_detection(self) -> None:
+        for text in ("1*100の合計を求めて", "1×100の合計を求めて", "1＊100の合計を求めて", "1 * 100の合計"):
+            prep = features.preprocess_input(text)
+            with self.subTest(text=text):
+                self.assertTrue(features.has_infix_multiplication(prep))
+                self.assertTrue(features.has_contradictory_multiplication_cue(prep))
+
+        p_mul = features.preprocess_input("18*7を計算して")
+        self.assertTrue(features.has_infix_multiplication(p_mul))
+        self.assertFalse(features.has_contradictory_multiplication_cue(p_mul))
+
+        p_pow = features.preprocess_input("2**10を計算して")
+        self.assertFalse(features.has_infix_multiplication(p_pow))
+
+        p_range = features.preprocess_input("1から100までの合計")
+        self.assertFalse(features.has_infix_multiplication(p_range))
+        self.assertFalse(features.has_contradictory_multiplication_cue(p_range))
+
     def test_feature_parity_with_colab_trainer(self) -> None:
         samples = [
             "1から100までの合計を計算して",
@@ -83,6 +101,7 @@ class TestFeaturesAndNumberExtraction(unittest.TestCase):
             "マイナス42の絶対値",
             "12と5と9のうち一番大きい数",
             "一から百までの総和",
+            "18*7を計算して",
         ]
         for text in samples:
             p1 = features.preprocess_input(text)
@@ -191,6 +210,26 @@ class TestLearnedParserAndCLI(unittest.TestCase):
         self.assertEqual(r3.args, (20, 4))
         self.assertTrue(r3.reversed_order)
 
+    def test_infix_multiplication_never_becomes_range_sum(self) -> None:
+        sem = self._require_weights()
+        for prompt in ("18*7を計算して", "18×7を計算して", "18＊7を計算して"):
+            with self.subTest(prompt=prompt):
+                res = sem.parse(prompt)
+                self.assertEqual(res.intent, "mul")
+                self.assertEqual(res.args, (18, 7))
+
+        contradictions = (
+            "1*100の合計を求めて",
+            "1×100の合計を求めて",
+            "1＊100の合計を求めて",
+            "1 * 100の合計",
+            "1*2*3の合計",
+        )
+        for prompt in contradictions:
+            with self.subTest(prompt=prompt):
+                with self.assertRaises(nl_parser.AmbiguousInputError):
+                    sem.parse(prompt)
+
     def test_rejects_unsupported_ambiguous_and_injection(self) -> None:
         sem = self._require_weights()
         negatives = [
@@ -248,6 +287,15 @@ class TestLearnedParserAndCLI(unittest.TestCase):
             rc = cli.main(["配列をソートして"])
         self.assertEqual(rc, 2)
         self.assertIn("error [", err_buf.getvalue())
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = cli.main(["1*100の合計を求めて"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out_buf.getvalue(), "")
+        self.assertIn("error [ambiguous]", err_buf.getvalue())
+        self.assertNotIn("range_sum(1, 100)", err_buf.getvalue())
 
     @unittest.skipUnless(SANGC_BIN.is_file(), "target/release/sangc not built")
     def test_heldout_end_to_end_via_sangc(self) -> None:

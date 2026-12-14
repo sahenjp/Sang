@@ -63,6 +63,9 @@ HELDOUT_POSITIVES: tuple[HeldoutPositiveCase, ...] = (
     HeldoutPositiveCase("9を14倍すると幾つになりますか", "mul", 126, "arithmetic"),
     HeldoutPositiveCase("3、5、7の乗算結果を求める", "mul", 105, "multi_arg"),
     HeldoutPositiveCase("-6と8を掛けて", "mul", -48, "negative"),
+    HeldoutPositiveCase("18*7を計算して", "mul", 126, "symbol"),
+    HeldoutPositiveCase("18×7を計算して", "mul", 126, "symbol"),
+    HeldoutPositiveCase("18＊7を計算して", "mul", 126, "symbol"),
     # --- div (normal & reversed) ---
     HeldoutPositiveCase("144を12で割った整数商を教えて", "div", 12, "order_normal"),
     HeldoutPositiveCase("9で108を割ったら商はいくつ？", "div", 12, "order_reversed"),
@@ -157,6 +160,10 @@ HELDOUT_NEGATIVES: tuple[HeldoutNegativeCase, ...] = (
     HeldoutNegativeCase("77について何か処理して", ("unsupported", "ambiguous"), "ambiguous"),
     HeldoutNegativeCase("42", ("unsupported", "ambiguous"), "ambiguous"),
     HeldoutNegativeCase("   ", ("ambiguous",), "empty"),
+    HeldoutNegativeCase("1*100の合計を求めて", ("ambiguous",), "contradictory_operator"),
+    HeldoutNegativeCase("1×100の合計を求めて", ("ambiguous",), "contradictory_operator"),
+    HeldoutNegativeCase("1＊100の合計を求めて", ("ambiguous",), "contradictory_operator"),
+    HeldoutNegativeCase("1 * 100の合計", ("ambiguous",), "contradictory_operator"),
     # Missing / wrong arity / domain errors
     HeldoutNegativeCase("足し算してください", ("invalid_arguments", "unsupported", "ambiguous"), "missing_args"),
     HeldoutNegativeCase("25を0で割って", ("invalid_arguments",), "div_zero"),

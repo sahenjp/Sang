@@ -135,6 +135,10 @@ _OPERATION_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("prime", re.compile(r"(素数|prime)")),
 )
 
+_INFIX_MUL_ONLY_RE = re.compile(r"\s*\*\s*")
+_MULTIPLICATION_ADD_CONFLICT_RE = re.compile(r"(合計|総和|足し|足す|足せ|加え|プラス|加算|和を|の和|和は)")
+_MULTIPLICATION_RANGE_CONFLICT_RE = re.compile(r"(から|まで|以上|以下|下限|上限|始点|終点|範囲|\.\.|~|〜)")
+
 
 @dataclass(frozen=True)
 class ExtractedNumber:
@@ -364,6 +368,26 @@ def preprocess_input(raw_text: str) -> PreprocessedInput:
         order_template=order_tpl,
         has_decimal=has_decimal,
         has_out_of_range_int=has_out_of_range,
+    )
+
+
+def has_infix_multiplication(prep: PreprocessedInput) -> bool:
+    """Return True when adjacent extracted integers are joined only by a multiplication sign."""
+    for left, right in zip(prep.numbers, prep.numbers[1:]):
+        between = prep.normalized_text[left.end : right.start]
+        if _INFIX_MUL_ONLY_RE.fullmatch(between):
+            return True
+    return False
+
+
+def has_contradictory_multiplication_cue(prep: PreprocessedInput) -> bool:
+    """Detect additive/range wording that contradicts an explicit infix multiplication expression."""
+    if not has_infix_multiplication(prep):
+        return False
+    lower = prep.normalized_text.lower()
+    return bool(
+        _MULTIPLICATION_ADD_CONFLICT_RE.search(lower)
+        or _MULTIPLICATION_RANGE_CONFLICT_RE.search(lower)
     )
 
 

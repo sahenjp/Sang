@@ -78,6 +78,6 @@ python3 tools/nl_to_sang/eval_heldout.py
 Trained on a standard free Google Colab 2-vCPU runtime (`scipy_lbfgsb`, `seed=20261214`, `train_seconds=34.12`, portable `model_weights.json` size `504,020` bytes, 2,000 intent features / 34,114 non-zero weights, 1,200 order features):
 
 - **Colab grouped validation (unseen template stems)**: intent `76.20%` (`506/664`), argument order `97.23%` (`281/289`)
-- **Held-out positives (`eval_heldout.py`, 68 unseen paraphrases & numbers)**: `68/68` (`100%`) intent exact, `68/68` (`100%`) `sangc v2 check --canonical`, `68/68` (`100%`) `sangc v2 run` exact numeric output
-- **Held-out negatives (`eval_heldout.py`, 28 out-of-domain, compound, ambiguous, domain-invalid, and injection prompts)**: `28/28` (`100%`) rejected cleanly with no `.sg` emitted
+- **Held-out positives (`eval_heldout.py`, 71 unseen paraphrases & numbers)**: `71/71` (`100%`) intent exact, `71/71` (`100%`) `sangc v2 check --canonical`, `71/71` (`100%`) `sangc v2 run` exact numeric output
+- **Held-out negatives (`eval_heldout.py`, 32 out-of-domain, compound, ambiguous, contradictory-operator, domain-invalid, and injection prompts)**: `32/32` (`100%`) rejected cleanly with no `.sg` emitted
 

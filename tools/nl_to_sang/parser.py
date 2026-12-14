@@ -21,6 +21,8 @@ try:
         extract_intent_features,
         extract_order_features,
         has_compound_multi_op_cue,
+        has_contradictory_multiplication_cue,
+        has_infix_multiplication,
         preprocess_input,
     )
 except ImportError:  # pragma: no cover - direct script/unittest discovery fallback
@@ -36,6 +38,8 @@ except ImportError:  # pragma: no cover - direct script/unittest discovery fallb
         extract_intent_features,
         extract_order_features,
         has_compound_multi_op_cue,
+        has_contradictory_multiplication_cue,
+        has_infix_multiplication,
         preprocess_input,
     )
 
@@ -218,6 +222,11 @@ class SemanticParser:
                 "Compound or multi-step instructions combining multiple operations are not supported",
                 details={"normalized": prep.normalized_text},
             )
+        if has_contradictory_multiplication_cue(prep):
+            raise AmbiguousInputError(
+                "Contradictory instruction: explicit multiplication conflicts with additive or range cues",
+                details={"normalized": prep.normalized_text},
+            )
 
         ranked, matched_feats = self.predict_intent_probs(prep)
         top1_intent, top1_prob = ranked[0]
@@ -234,6 +243,12 @@ class SemanticParser:
         if top1_intent == "unsupported":
             raise UnsupportedInputError(
                 f"Unsupported or out-of-domain instruction (p_unsupported={top1_prob:.3f})",
+                details={"top_predictions": top3},
+            )
+
+        if top1_intent.startswith("range_") and has_infix_multiplication(prep):
+            raise AmbiguousInputError(
+                f"Ambiguous instruction: explicit multiplication cannot be interpreted as '{top1_intent}'",
                 details={"top_predictions": top3},
             )
 
