@@ -37,8 +37,10 @@ line after `--` under the JIT, as in `v2 run examples/v2/dot_product.sg -- 1000`
 On 64-bit little-endian ELF hosts, use `sangc v2 build -g app.sg -o app`
 (or `--debug`) to include DWARF line tables for Sang sources and imports.
 Use `addr2line -e app ADDRESS` with a linked code address. Debug builds skip
-MIR optimization passes to preserve statement locations. Cranelift can still
-combine or remove instructions. Local variable information is not emitted.
+MIR optimization passes and disable Cranelift optimization to preserve statement
+locations; this keeps breakpoints and unmapped machine-code ranges accurate, but
+debug executables are larger and slower than default optimized builds. Local
+variable information is not emitted.
 
 ## Core design
 

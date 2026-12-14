@@ -67,7 +67,10 @@ pub(super) fn compile_with_sources(
         // The object is linked into a position independent executable by
         // default, so every reference must be PIC.
         ("is_pic", "true"),
-        ("opt_level", "speed"),
+        (
+            "opt_level",
+            if sources.is_empty() { "speed" } else { "none" },
+        ),
     ] {
         flags
             .set(name, value)

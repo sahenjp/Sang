@@ -89,17 +89,32 @@ pub(super) fn emit(
                 addend: size as i64,
             },
         });
-        program.begin_sequence(Some(begin));
-        for &(offset, source) in &function.rows {
+        let mut sequence: Option<(u32, u32)> = None;
+        for line in &function.rows {
+            let (start, end, source) = (line.start, line.end, line.source);
+            if sequence.map_or(true, |(_, cursor)| start != cursor) {
+                if let Some((base, cursor)) = sequence {
+                    program.end_sequence((cursor - base).into());
+                }
+                program.begin_sequence(Some(Address::Symbol {
+                    symbol,
+                    addend: start.into(),
+                }));
+                sequence = Some((start, start));
+            }
+            let (base, _) = sequence.expect("line sequence just started");
             let source = source as usize;
             let index = sources.partition_point(|s| s.base <= source) - 1;
             let row = program.row();
             row.file = files[index];
             row.line = 1 + sources[index].newlines.partition_point(|&n| n < source) as u64;
-            row.address_offset = offset.into();
+            row.address_offset = (start - base).into();
             program.generate_row();
+            sequence = Some((base, end));
         }
-        program.end_sequence(size);
+        if let Some((base, cursor)) = sequence {
+            program.end_sequence((cursor - base).into());
+        }
     }
     dwarf.unit.line_program = program;
     let ranges = dwarf.unit.ranges.add(RangeList(ranges));

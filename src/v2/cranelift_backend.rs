@@ -191,10 +191,17 @@ fn float_binary(
     }
 }
 
+pub struct FunctionLine {
+    pub start: u32,
+    pub end: u32,
+    /// Byte offset in the combined module source space.
+    pub source: u32,
+}
+
 pub struct FunctionLines {
     pub id: FuncId,
-    /// Machine code offsets paired with byte offsets in the source.
-    pub rows: Vec<(u32, u32)>,
+    /// Machine code `[start, end)` ranges paired with source byte offsets.
+    pub rows: Vec<FunctionLine>,
 }
 
 fn compile_function<M: Backend>(
@@ -964,21 +971,32 @@ fn compile_function<M: Backend>(
     module
         .define_function(func_id, &mut ctx)
         .map_err(|e| Error::new(format!("Cranelift definition failed: {e}")))?;
-    let lines = if let Some(debug) = &function.debug {
+    let lines = if function.debug.is_some() {
         let code = ctx
             .compiled_code()
             .ok_or_else(|| Error::new("missing compiled debug code"))?;
-        let mut rows = vec![(0, debug.entry)];
+        let mut rows: Vec<FunctionLine> = Vec::new();
         for loc in code.buffer.get_srclocs_sorted() {
             let source = loc.loc.as_abs();
-            if source.is_default() || loc.start == loc.end {
+            if source.is_default() || loc.start >= loc.end {
                 continue;
             }
-            if loc.start == 0 {
-                rows[0].1 = source.bits();
-            } else {
-                rows.push((loc.start, source.bits()));
+            let mut start = loc.start;
+            let end = loc.end;
+            let source = source.bits();
+            if let Some(last) = rows.last_mut() {
+                if start < last.end {
+                    start = last.end;
+                }
+                if start >= end {
+                    continue;
+                }
+                if start == last.end && source == last.source {
+                    last.end = end;
+                    continue;
+                }
             }
+            rows.push(FunctionLine { start, end, source });
         }
         Some(FunctionLines { id: func_id, rows })
     } else {

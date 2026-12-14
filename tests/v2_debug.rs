@@ -40,7 +40,7 @@ fn stdout(command: &mut Command) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn locations(binary: &Path, symbol: &str) -> String {
+fn symbol_span(binary: &Path, symbol: &str) -> (u64, u64) {
     let symbols = stdout(Command::new("nm").arg("-S").arg(binary));
     let mut fields = symbols
         .lines()
@@ -50,6 +50,22 @@ fn locations(binary: &Path, symbol: &str) -> String {
     let start = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
     let size = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
     assert!(start > 0 && size > 0);
+    (start, size)
+}
+
+fn location_at(binary: &Path, address: u64) -> String {
+    stdout(
+        Command::new("addr2line")
+            .arg("-e")
+            .arg(binary)
+            .arg(format!("{address:x}")),
+    )
+    .trim_end()
+    .to_owned()
+}
+
+fn locations(binary: &Path, symbol: &str) -> String {
+    let (start, size) = symbol_span(binary, symbol);
     stdout(
         Command::new("addr2line")
             .arg("-e")
@@ -57,6 +73,8 @@ fn locations(binary: &Path, symbol: &str) -> String {
             .args((start..start + size).map(|a| format!("{a:x}"))),
     )
 }
+
+const DIV_SOURCE: &str = "fn main() i64 {\n    mut sum = 0;\n    let d = 3;\n    for i in 1..10 {\n        sum = sum + 100 / d;\n    }\n    sum\n}\n";
 
 #[test]
 fn linked_statement_lines_and_imports_are_opt_in() {
@@ -156,6 +174,84 @@ fn gdb_stops_at_statement_line() {
             .any(|line| line.starts_with("Breakpoint 1,") && line.ends_with("higher_order.sg:9")),
         "{output}"
     );
+}
+
+#[test]
+fn gdb_stops_at_constant_binding_in_hot_code() {
+    if let Err(error) = Command::new("gdb").arg("--version").output() {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            eprintln!("skipping breakpoint check because GDB is unavailable");
+            return;
+        }
+        panic!("failed to start GDB: {error}");
+    }
+    let temp = Temp::new();
+    let source = temp.0.join("div.sg");
+    fs::write(&source, DIV_SOURCE).unwrap();
+    let binary = temp.0.join("div");
+    stdout(
+        Command::new(env!("CARGO_BIN_EXE_sangc"))
+            .args(["v2", "build", "-g"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary),
+    );
+    assert_eq!(stdout(&mut Command::new(&binary)), "297\n");
+    let output = stdout(
+        Command::new("gdb")
+            .env("LC_ALL", "C")
+            .args([
+                "-nx",
+                "-batch",
+                "-iex",
+                "set debuginfod enabled off",
+                "-ex",
+                "break div.sg:3",
+                "-ex",
+                "run",
+            ])
+            .arg(&binary),
+    );
+    assert!(
+        output
+            .lines()
+            .any(|line| line.starts_with("Breakpoint 1,") && line.ends_with("div.sg:3")),
+        "{output}"
+    );
+    assert!(
+        !output.contains("exited normally"),
+        "breakpoint must be reached before normal exit: {output}"
+    );
+}
+
+#[test]
+fn unmapped_edges_and_pool_tail_have_no_source_line() {
+    let temp = Temp::new();
+    let source = temp.0.join("div.sg");
+    fs::write(&source, DIV_SOURCE).unwrap();
+    let binary = temp.0.join("div");
+    stdout(
+        Command::new(env!("CARGO_BIN_EXE_sangc"))
+            .args(["v2", "build", "-g"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary),
+    );
+    let (start, size) = symbol_span(&binary, "sang_v2_main");
+    let end = start + size;
+    for address in [start, start + 1, end - 1] {
+        assert!(
+            location_at(&binary, address).starts_with("??"),
+            "{address:#x} must not have an invented source line"
+        );
+    }
+    let all = locations(&binary, "sang_v2_main");
+    for line in [3, 5] {
+        assert!(
+            all.lines().any(|s| s.ends_with(&format!("div.sg:{line}"))),
+            "{all}"
+        );
+    }
 }
 
 #[test]
