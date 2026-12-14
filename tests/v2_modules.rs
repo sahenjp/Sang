@@ -236,10 +236,19 @@ fn editing_resolves_imports_but_only_exposes_the_entry_source() {
     let inspect = success(project.cli("inspect", &[]));
     assert!(inspect.contains("main:tail"));
     assert!(!inspect.contains("double:tail"));
-    let rev = revision(main);
-    let patched = success(project.cli("patch", &["main:tail", &rev, "double(22)"]));
+    let rev = inspect
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("revision: ")
+        .unwrap();
+    failure(
+        project.cli("patch", &["main:tail", &revision(main), "0"]),
+        "stale revision",
+    );
+    let patched = success(project.cli("patch", &["main:tail", rev, "double(22)"]));
     assert_eq!(patched, main.replace("21", "22"));
-    let invalid = project.cli("patch", &["main:tail", &rev, "missing"]);
+    let invalid = project.cli("patch", &["main:tail", rev, "missing"]);
     assert_eq!(
         String::from_utf8_lossy(&invalid.stderr)
             .matches("main.sg")
@@ -248,7 +257,7 @@ fn editing_resolves_imports_but_only_exposes_the_entry_source() {
     );
     failure(invalid, "unknown variable missing");
     failure(
-        project.cli("patch", &["double:tail", &rev, "1"]),
+        project.cli("patch", &["double:tail", rev, "1"]),
         "imported module",
     );
 }

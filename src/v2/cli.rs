@@ -1,18 +1,21 @@
 use super::aot_native;
 use super::edit;
-use super::error::{render, Error, Result};
+use super::error::{Diagnostic, Error, Result};
 use super::hir::{self, HirProgram};
 use super::jit;
+use super::json;
 use super::mir::{self, MirProgram};
 use super::modules::{self, Project};
 use super::syntax::{self, Parsed};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const USAGE: &str = "usage: sangc v2 run FILE [-- PROGRAM_ARGS...] | check FILE [--canonical] | build FILE -o OUTPUT [--canonical] | fmt FILE | inspect FILE | patch FILE ID REV EXPR | patch FILE --batch JSON_OR_PATH | patch --batch JSON_OR_PATH FILE";
+pub const USAGE: &str = "usage: sangc v2 run [--json] FILE [-- PROGRAM_ARGS...] | check [--json] FILE [--canonical] | build [--json] FILE -o OUTPUT [--canonical] | fmt FILE | inspect FILE | patch [--json] [--write] FILE ID REV REPLACEMENT | patch [--json] [--write] FILE --batch JSON_OR_PATH";
+
+type CliResult<T> = std::result::Result<T, Diagnostic>;
 
 pub struct Analysis {
     pub parsed: Parsed,
@@ -30,8 +33,9 @@ pub fn analyze(source: &str) -> Result<Analysis> {
     Ok(Analysis { parsed, hir, mir })
 }
 
-fn analyze_file(file: &str) -> std::result::Result<Project, String> {
-    let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+fn analyze_file(file: &str) -> CliResult<Project> {
+    let source = fs::read_to_string(file)
+        .map_err(|e| Diagnostic::new(file, "", Error::new(e.to_string())))?;
     modules::load(file, source)
 }
 
@@ -133,12 +137,13 @@ fn unique_staging_dir(parent: &Path) -> std::result::Result<PathBuf, String> {
     Err("could not create a unique build directory".into())
 }
 
-fn build(file: &str, output: &str, canonical: bool) -> std::result::Result<i32, String> {
+fn build(file: &str, output: &str, canonical: bool, json: bool) -> CliResult<()> {
     let analysis = analyze_file(file)?;
     if canonical {
         require_canonical(file, &analysis)?;
     }
-    jit::check_imports(&analysis.mir.externs).map_err(|e| format!("{file}: {}", e.message))?;
+    jit::check_imports(&analysis.mir.externs)
+        .map_err(|e| Diagnostic::new(file, &analysis.source, e))?;
     let requested_output = PathBuf::from(output);
     if requested_output.as_os_str().is_empty() {
         return Err("output path is empty".into());
@@ -158,8 +163,8 @@ fn build(file: &str, output: &str, canonical: bool) -> std::result::Result<i32, 
     let object_file = temp.0.join("program.o");
     let runtime_file = temp.0.join("runtime.c");
     let staged_output = temp.0.join("output");
-    let object =
-        aot_native::compile_object(&analysis.mir).map_err(|e| format!("{file}: {}", e.message))?;
+    let object = aot_native::compile_object(&analysis.mir)
+        .map_err(|e| Diagnostic::new(file, &analysis.source, e))?;
     fs::write(&object_file, object).map_err(|e| format!("{}: {e}", object_file.display()))?;
     fs::write(&runtime_file, aot_native::RUNTIME_SOURCE)
         .map_err(|e| format!("{}: {e}", runtime_file.display()))?;
@@ -174,7 +179,11 @@ fn build(file: &str, output: &str, canonical: bool) -> std::result::Result<i32, 
     // fall back to the default dynamic link, so a missing libc.a is not an
     // error; a genuine failure is reported by the second attempt.
     let link = |extra: &[&str]| {
-        Command::new(linker())
+        let mut command = Command::new(linker());
+        if json {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        command
             .args(["-std=c11", "-O2"])
             .args(extra)
             .arg(&print_result)
@@ -192,13 +201,38 @@ fn build(file: &str, output: &str, canonical: bool) -> std::result::Result<i32, 
         return Err("native link failed".into());
     }
     fs::rename(&staged_output, &output).map_err(|e| format!("{}: {e}", output.display()))?;
-    Ok(0)
+    Ok(())
 }
 
-fn run_file(file: &str, args: &[String]) -> std::result::Result<i32, String> {
+fn run_file(file: &str, args: &[String], json: bool) -> CliResult<()> {
     let analysis = analyze_file(file)?;
+    if json {
+        // Runtime traps exit the process, and externs may write arbitrary
+        // bytes. Keep those streams separate from the diagnostic document.
+        let output = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+            .args(["v2", "run", file, "--"])
+            .args(args)
+            .stdin(Stdio::inherit())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let message = String::from_utf8_lossy(&output.stderr);
+            return Err(if message.is_empty() {
+                format!("program exited with {}", output.status)
+            } else {
+                message.trim_end().to_owned()
+            }
+            .into());
+        }
+        let result = match String::from_utf8(output.stdout) {
+            Ok(text) => format!(r#""stdout":"{}""#, json::escape(&text)),
+            Err(error) => format!(r#""stdout_bytes":{:?}"#, error.as_bytes()),
+        };
+        println!(r#"{{"ok":true,"diagnostics":[],{result}}}"#);
+        return Ok(());
+    }
     let value = jit::execute_named(&analysis.mir, file, args)
-        .map_err(|e| format!("{file}: {}", e.message))?;
+        .map_err(|e| Diagnostic::new(file, &analysis.source, e))?;
     if analysis.hir.writes_bytes {
         std::io::stdout()
             .flush()
@@ -206,12 +240,12 @@ fn run_file(file: &str, args: &[String]) -> std::result::Result<i32, String> {
     } else {
         println!("{value}");
     }
-    Ok(0)
+    Ok(())
 }
 
 /// Reject a source file that `sangc v2 fmt` would rewrite, with the position
 /// of the first differing byte.
-fn require_canonical(file: &str, project: &Project) -> std::result::Result<(), String> {
+fn require_canonical(file: &str, project: &Project) -> CliResult<()> {
     let formatted = super::format::format(&project.parsed);
     if formatted == project.source {
         return Ok(());
@@ -222,134 +256,200 @@ fn require_canonical(file: &str, project: &Project) -> std::result::Result<(), S
         .zip(formatted.bytes())
         .position(|(left, right)| left != right)
         .unwrap_or(project.source.len().min(formatted.len()));
-    let (line, column) = super::error::line_col(&project.source, position);
-    Err(format!(
-        "{file}:{line}:{column}: source is not canonical; first difference at byte {position}; \
+    let message = format!(
+        "source is not canonical; first difference at byte {position}; \
          run `sangc v2 fmt {file}` to rewrite it"
+    );
+    Err(Diagnostic::new(
+        file,
+        &project.source,
+        Error::at(message, position..position),
     ))
 }
 
-fn run_batch_patch(file: &str, batch_arg: &str) -> std::result::Result<i32, String> {
+fn write_patch(file: &str, revision: &str, source: &str) -> CliResult<()> {
+    let path = fs::canonicalize(file).map_err(|e| e.to_string())?;
+    let parent = path.parent().ok_or("expected a source file")?;
+    let temp = Temp(unique_staging_dir(parent)?);
+    let staged = temp.0.join("source");
+    fs::write(&staged, source).map_err(|e| e.to_string())?;
+    // Serialize cooperating writers across the final revision check and
+    // rename. A waiter can have the old inode open, so always re-read by path.
+    #[cfg(unix)]
+    let _lock = {
+        let entry = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        entry.lock().map_err(|e| e.to_string())?;
+        entry
+    };
+    let permissions = fs::metadata(&path)
+        .map_err(|e| e.to_string())?
+        .permissions();
+    fs::set_permissions(&staged, permissions).map_err(|e| e.to_string())?;
+    // Compilation can take time. Check the entire import graph again as
+    // close as possible to the same-filesystem rename.
+    if analyze_file(file)?.revision != revision
+        || fs::canonicalize(file).ok().as_ref() != Some(&path)
+    {
+        return Err("stale revision: source or imports changed during patch".into());
+    }
+    fs::rename(staged, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn patch(file: &str, requests: &[edit::BatchEdit], json: bool, write: bool) -> CliResult<i32> {
     let analysis = analyze_file(file)?;
-    // The batch argument is inline JSON, or a path to a JSON document.
-    let requests_text = match fs::read_to_string(batch_arg) {
-        Ok(text) => text,
-        Err(_) => batch_arg.to_owned(),
-    };
-    let report = edit::patch_batch(
+    let prepared = match edit::prepare_edits(
         &analysis.source,
-        &requests_text,
+        &analysis.revision,
+        requests,
         &analysis.hir,
-        |candidate| {
-            let updated = modules::load(file, candidate.to_owned()).map_err(Error::new)?;
-            jit::compile_check(&updated.mir).map_err(|e| Error::new(e.message))?;
-            Ok(updated.hir)
-        },
-    );
-    print!("{}", report.to_json(file));
-    Ok(if report.ok { 0 } else { 1 })
-}
-
-/// Recognize `patch [--batch JSON_OR_PATH] FILE` in either argument order.
-fn batch_patch_args(args: &[String]) -> Option<std::result::Result<i32, String>> {
-    if args.first().map(String::as_str) != Some("patch") {
-        return None;
-    }
-    let mut positional: Vec<String> = Vec::new();
-    let mut batch: Option<String> = None;
-    let mut index = 1;
-    while index < args.len() {
-        if args[index] == "--batch" {
-            if batch.is_some() || index + 1 >= args.len() {
-                return Some(Err(USAGE.into()));
-            }
-            batch = Some(args[index + 1].clone());
-            index += 2;
-        } else {
-            positional.push(args[index].clone());
-            index += 1;
+        &analysis.parsed.cst,
+    ) {
+        Ok(prepared) => prepared,
+        Err(diagnostics) if json => {
+            let report = edit::BatchReport {
+                ok: false,
+                revision: analysis.revision,
+                diagnostics,
+                applied: None,
+            };
+            print!("{}", report.to_json_with_source(file, &analysis.source));
+            return Ok(1);
         }
-    }
-    let Some(batch) = batch else {
-        return None;
+        Err(diagnostics) => {
+            return Err(Diagnostic::new(
+                file,
+                &analysis.source,
+                diagnostics.into_iter().next().unwrap().into_error(),
+            ));
+        }
     };
-    if positional.len() != 1 {
-        return Some(Err(USAGE.into()));
+    let diagnose = |e| Diagnostic::new(file, &prepared.source, e);
+    prepared.verify_structure().map_err(diagnose)?;
+    let updated = modules::load(file, prepared.source.clone())?;
+    jit::compile_check(&updated.mir).map_err(diagnose)?;
+    prepared
+        .verify(&analysis.hir, &updated.hir)
+        .map_err(diagnose)?;
+    if write {
+        write_patch(file, &analysis.revision, &prepared.source)?;
     }
-    Some(run_batch_patch(&positional[0], &batch))
+    if json {
+        print!(
+            "{}",
+            prepared
+                .report(analysis.revision, updated.revision)
+                .to_json(file)
+        );
+    } else {
+        print!("{}", prepared.source);
+    }
+    Ok(0)
 }
 
-pub fn run(args: &[String]) -> std::result::Result<i32, String> {
-    if let Some(outcome) = batch_patch_args(args) {
-        return outcome;
-    }
-    let mut canonical = false;
-    let mut rest: Vec<String> = Vec::new();
-    let mut compiler_args = true;
-    for arg in args {
-        if arg == "--" {
-            compiler_args = false;
-        }
-        if compiler_args && arg == "--canonical" {
-            canonical = true;
-        } else {
-            rest.push(arg.clone());
-        }
-    }
-    let args = &rest[..];
+fn dispatch(args: &[String], canonical: bool, json: bool, write: bool) -> CliResult<i32> {
     match args {
-        [command, file] if command == "run" => run_file(file, &[]),
-        [command, file, separator, program_args @ ..] if command == "run" && separator == "--" => {
-            run_file(file, program_args)
+        [command, file] if command == "run" => run_file(file, &[], json)?,
+        [command, file, sep, program_args @ ..] if command == "run" && sep == "--" => {
+            run_file(file, program_args, json)?
         }
         [command, file] if command == "check" => {
             let analysis = analyze_file(file)?;
             if canonical {
                 require_canonical(file, &analysis)?;
             }
-            jit::compile_check(&analysis.mir).map_err(|e| format!("{file}: {}", e.message))?;
-            Ok(0)
+            jit::compile_check(&analysis.mir)
+                .map_err(|e| Diagnostic::new(file, &analysis.source, e))?;
         }
-        [command, file, output_flag, output] if command == "build" && output_flag == "-o" => {
-            build(file, output, canonical)
+        [command, file, flag, output] if command == "build" && flag == "-o" => {
+            build(file, output, canonical, json)?;
         }
-        [command, file] if command == "fmt" => {
+        [command, file] if command == "fmt" && !json => {
             let analysis = analyze_file(file)?;
             let formatted = super::format::format(&analysis.parsed);
-            // Validate before printing, including limits on the expanded layout.
             let checked = modules::load(file, formatted)
                 .map_err(|e| format!("invalid formatted output: {e}"))?;
             if super::format::format(&checked.parsed) != checked.source {
-                return Err(format!("{file}: formatting would not be idempotent"));
+                return Err(format!("{file}: formatting would not be idempotent").into());
             }
             print!("{}", checked.source);
-            Ok(0)
         }
-        [command, file] if command == "inspect" => {
+        [command, file] if command == "inspect" && !json => {
             let analysis = analyze_file(file)?;
             print!(
                 "{}",
-                edit::inspect(&analysis.hir, &analysis.source, &analysis.parsed.cst)
+                edit::inspect_with_revision(
+                    &analysis.hir,
+                    &analysis.source,
+                    &analysis.parsed.cst,
+                    &analysis.revision
+                )
             );
-            Ok(0)
         }
-        [command, file, id, expected_revision, replacement] if command == "patch" => {
-            let analysis = analyze_file(file)?;
-            let (candidate, expected) = edit::prepare_patch(
-                &analysis.source,
-                id,
-                expected_revision,
-                replacement,
-                &analysis.hir,
-            )
-            .map_err(|e| render(&e, &analysis.source, file))?;
-            let updated = modules::load(file, candidate)?;
-            jit::compile_check(&updated.mir).map_err(|e| format!("{file}: {}", e.message))?;
-            edit::verify_patch(id, &analysis.hir, &updated.hir, expected)
-                .map_err(|e| render(&e, &updated.source, file))?;
-            print!("{}", updated.source);
-            Ok(0)
+        [command, file, id, rev, expr] if command == "patch" => {
+            return patch(
+                file,
+                &[edit::BatchEdit {
+                    id: id.clone(),
+                    rev: rev.clone(),
+                    expr: expr.clone(),
+                }],
+                json,
+                write,
+            );
         }
-        _ => Err(USAGE.into()),
+        [command, file, flag, batch] | [command, flag, batch, file]
+            if command == "patch" && flag == "--batch" =>
+        {
+            let text = fs::read_to_string(batch).unwrap_or_else(|_| batch.to_owned());
+            return patch(file, &edit::parse_batch(&text)?, true, write);
+        }
+        _ => return Err(USAGE.into()),
+    }
+    if json && args[0] != "run" {
+        println!(r#"{{"ok":true,"diagnostics":[]}}"#);
+    }
+    Ok(0)
+}
+
+pub fn run(args: &[String]) -> std::result::Result<i32, String> {
+    let mut canonical = false;
+    let mut json = false;
+    let mut write = false;
+    let mut rest = Vec::new();
+    let mut compiler_args = true;
+    let patch = args.first().is_some_and(|cmd| cmd == "patch");
+    for arg in args {
+        match arg.as_str() {
+            "--json" if compiler_args => json = true,
+            "--write" if compiler_args && patch => write = true,
+            "--canonical" if compiler_args => canonical = true,
+            _ => {
+                if arg == "--" {
+                    compiler_args = false;
+                }
+                rest.push(arg.clone());
+            }
+        }
+    }
+    let batch = patch && rest.iter().any(|arg| arg == "--batch");
+    let file = match rest.as_slice() {
+        [_, flag, _, file] if flag == "--batch" => file.as_str(),
+        [_, file, ..] => file.as_str(),
+        _ => "",
+    };
+    match dispatch(&rest, canonical, json, write) {
+        Err(e) if json || batch => {
+            println!(
+                r#"{{"ok":false,"diagnostics":[{{{}}}]}}"#,
+                e.json_fields(file)
+            );
+            Ok(1)
+        }
+        result => result.map_err(|e| e.to_string()),
     }
 }

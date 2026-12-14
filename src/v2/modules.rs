@@ -1,4 +1,4 @@
-use super::error::{render, Error};
+use super::error::{Diagnostic, Error};
 use super::hir::{self, HirProgram};
 use super::mir::{self, MirProgram};
 use super::syntax::{self, Cst, Parsed, Program};
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct Project {
     pub source: String,
+    pub revision: String,
     pub parsed: Parsed,
     pub hir: HirProgram,
     pub mir: MirProgram,
@@ -21,15 +22,15 @@ struct Source {
 }
 
 impl Source {
-    fn diagnostic(&self, mut error: Error) -> String {
+    fn diagnostic(&self, mut error: Error) -> Diagnostic {
         if let Some(span) = &mut error.span {
             span.start -= self.base;
             span.end -= self.base;
         }
-        render(&error, &self.text, &self.path.to_string_lossy())
+        Diagnostic::new(&self.path.to_string_lossy(), &self.text, error)
     }
 
-    fn parse(self) -> Result<(Module, Cst), String> {
+    fn parse(self) -> Result<(Module, Cst), Diagnostic> {
         let Parsed { program, cst } =
             syntax::parse_at(&self.text, self.base).map_err(|error| self.diagnostic(error))?;
         Ok((
@@ -48,7 +49,7 @@ struct Module {
 }
 
 /// The entry text can be a format or patch preview. Never reload it from disk.
-pub(super) fn load(file: &str, text: String) -> Result<Project, String> {
+pub(super) fn load(file: &str, text: String) -> Result<Project, Diagnostic> {
     let (entry, cst) = Source {
         path: file.into(),
         text,
@@ -108,18 +109,21 @@ pub(super) fn load(file: &str, text: String) -> Result<Project, String> {
     }
 
     let programs: Vec<_> = modules.iter().map(|module| &module.program).collect();
-    let hir = hir::lower_modules(&programs).map_err(|error| {
+    let diagnose = |error: Error| {
         let offset = error.span.as_ref().map_or(0, |span| span.start);
         let index = modules.partition_point(|module| module.source.base <= offset) - 1;
         modules[index].source.diagnostic(error)
-    })?;
-    let mir = mir::build(&hir).map_err(|e| modules[0].source.diagnostic(e))?;
+    };
+    let hir = hir::lower_modules(&programs).map_err(diagnose)?;
+    let mir = mir::build(&hir).map_err(diagnose)?;
+    let revision = super::edit::project_revision(modules.iter().map(|m| m.source.text.as_str()));
     let inputs = modules
         .iter()
         .map(|module| module.source.path.clone())
         .collect();
     let Module { source, program } = modules.swap_remove(0);
     Ok(Project {
+        revision,
         source: source.text,
         parsed: Parsed { program, cst },
         hir,

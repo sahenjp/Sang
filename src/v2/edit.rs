@@ -1,18 +1,29 @@
 use super::error::{Error, Result};
 use super::hir::{HirBlock, HirExpr, HirExprKind, HirProgram, HirStmt, Type};
 use super::json::{self, Json};
-use super::syntax::{parse, parse_expression, BinOp, Cst, Expr, ExprKind, UnaryOp};
+use super::syntax::{
+    parse, parse_expression, BinOp, Cst, CstElement, Expr, ExprKind, NodeKind, UnaryOp,
+};
 use super::token::{lex, TokenKind};
 use std::collections::HashSet;
 use std::ops::Range;
 
 pub fn revision(source: &str) -> String {
+    project_revision([source])
+}
+
+pub(super) fn project_revision<'a>(sources: impl IntoIterator<Item = &'a str>) -> String {
     // FNV-1a, used as a deterministic optimistic-concurrency token rather
     // than as a cryptographic hash.
     let mut hash = 0xcbf29ce484222325u64;
-    for byte in source.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
+    // DFS import order is deterministic. 0xff cannot occur in UTF-8, so
+    // file boundaries are unambiguous and single-file revisions stay stable.
+    for (index, source) in sources.into_iter().enumerate() {
+        let separator = (index != 0).then_some(0xff);
+        for byte in separator.into_iter().chain(source.bytes()) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
     }
     format!("{hash:016x}")
 }
@@ -182,8 +193,113 @@ pub fn expressions(program: &HirProgram, source: &str) -> Vec<ExprInfo> {
     out
 }
 
-pub fn inspect(program: &HirProgram, source: &str, _cst: &Cst) -> String {
-    let mut out = format!("revision: {}\n", revision(source));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetKind {
+    Expression(OperandContext),
+    Item(&'static str),
+    Body,
+}
+
+#[derive(Clone)]
+struct Target {
+    span: Range<usize>,
+    kind: TargetKind,
+}
+
+/// Only the entry CST is editable. In particular, generic declarations appear
+/// once here even when the HIR has zero or many specializations.
+fn declarations(cst: &Cst) -> Vec<(String, Target)> {
+    let mut targets = Vec::new();
+    for child in &cst.root.children {
+        let CstElement::Node(node) = child else {
+            continue;
+        };
+        let kind = match node.kind {
+            NodeKind::Function => "fn",
+            NodeKind::StructDef => "struct",
+            NodeKind::EnumDef => "enum",
+            _ => continue,
+        };
+        let tokens = node.children.iter().filter_map(|child| match child {
+            CstElement::Token(i) => Some(&cst.tokens[*i]),
+            _ => None,
+        });
+        // Skip the optional extern "C" prefix and trivia around the keyword.
+        let Some(name) = tokens
+            .skip_while(|t| !matches!(t.kind, TokenKind::Fn | TokenKind::Struct | TokenKind::Enum))
+            .find(|t| t.kind == TokenKind::Ident)
+        else {
+            continue;
+        };
+        targets.push((
+            name.text.clone(),
+            Target {
+                kind: TargetKind::Item(kind),
+                span: node.span.clone(),
+            },
+        ));
+        if let Some(block) = node.children.iter().find_map(|child| match child {
+            CstElement::Node(block) if block.kind == NodeKind::Block => Some(block),
+            _ => None,
+        }) {
+            // The block CST also owns any trivia before its opening brace.
+            if let Some(open) = block.children.iter().find_map(|child| match child {
+                CstElement::Token(i) if cst.tokens[*i].kind == TokenKind::LBrace => {
+                    Some(&cst.tokens[*i])
+                }
+                _ => None,
+            }) {
+                targets.push((
+                    format!("{}:body", name.text),
+                    Target {
+                        kind: TargetKind::Body,
+                        span: open.span.start..block.span.end,
+                    },
+                ));
+            }
+        }
+    }
+    targets
+}
+
+fn resolve(program: &HirProgram, items: &[(String, Target)], id: &str) -> Result<Target> {
+    if id.contains(':') && !id.ends_with(":body") {
+        let target = find_expression(program, id)?;
+        return Ok(Target {
+            span: target.expr.span.clone(),
+            kind: TargetKind::Expression(target.context),
+        });
+    }
+    let mut matches = items.iter().filter(|(name, _)| name == id);
+    let (_, target) = matches
+        .next()
+        .ok_or_else(|| Error::new(format!("unknown entry item or body: {id}")))?;
+    if matches.next().is_some() {
+        return Err(Error::new(format!("ambiguous item id: {id}")));
+    }
+    Ok(target.clone())
+}
+
+pub fn inspect(program: &HirProgram, source: &str, cst: &Cst) -> String {
+    inspect_with_revision(program, source, cst, &revision(source))
+}
+
+pub(super) fn inspect_with_revision(
+    program: &HirProgram,
+    source: &str,
+    cst: &Cst,
+    rev: &str,
+) -> String {
+    let mut out = format!("revision: {rev}\n");
+    for (id, target) in declarations(cst) {
+        let span = target.span;
+        let label = match target.kind {
+            TargetKind::Item(kind) => format!("item {id} kind={kind}"),
+            TargetKind::Body => format!("body {id}"),
+            TargetKind::Expression(_) => unreachable!(),
+        };
+        out.push_str(&format!("{label} span={}..{}\n", span.start, span.end));
+    }
     for expr in expressions(program, source) {
         if expr.span.end > source.len() {
             continue;
@@ -395,42 +511,24 @@ pub fn patch_preview(
     program: &HirProgram,
     validate: impl FnOnce(&str) -> Result<()>,
 ) -> Result<String> {
-    let (candidate, expected) = prepare_patch(
+    let request = BatchEdit {
+        id: qualified_id.into(),
+        rev: expected_revision.into(),
+        expr: replacement.into(),
+    };
+    let prepared = prepare_edits(
         source,
-        qualified_id,
-        expected_revision,
-        replacement,
+        &revision(source),
+        &[request],
         program,
-    )?;
-    validate(&candidate)?;
-    let updated = super::hir::lower(&parse(&candidate)?.program)?;
-    verify_patch(qualified_id, program, &updated, expected)?;
-    Ok(candidate)
-}
-
-pub(super) fn prepare_patch(
-    source: &str,
-    qualified_id: &str,
-    expected_revision: &str,
-    replacement: &str,
-    program: &HirProgram,
-) -> Result<(String, Range<usize>)> {
-    let actual_revision = revision(source);
-    if expected_revision != actual_revision {
-        return Err(Error::new(format!(
-            "stale revision: expected {expected_revision}, current {actual_revision}"
-        )));
-    }
-    let target = find_expression(program, qualified_id)?;
-    if target.expr.span.end > source.len() {
-        return Err(Error::new("patch target belongs to an imported module"));
-    }
-    splice(
-        source,
-        target.expr.span.clone(),
-        target.context,
-        replacement,
+        &parse(source)?.cst,
     )
+    .map_err(|errors| errors.into_iter().next().unwrap().into_error())?;
+    prepared.verify_structure()?;
+    validate(&prepared.source)?;
+    let updated = super::hir::lower(&parse(&prepared.source)?.program)?;
+    prepared.verify(program, &updated)?;
+    Ok(prepared.source)
 }
 
 /// Replace the expression at `span` with `replacement`, returning the new source
@@ -511,32 +609,6 @@ fn splice(
     Ok((candidate, expected))
 }
 
-pub(super) fn verify_patch(
-    qualified_id: &str,
-    program: &HirProgram,
-    updated: &HirProgram,
-    expected: Range<usize>,
-) -> Result<()> {
-    // Compilation alone can accept an edit that consumed a sibling. Require
-    // the same path to cover exactly the replacement and retain the ordered
-    // expression paths and kinds outside the edited subtree.
-    let target = find_expression(program, qualified_id)?;
-    let actual = find_expression(updated, qualified_id)?;
-    let outside = |program: &HirProgram, span: Range<usize>| {
-        // Omit source text since ancestor text and byte offsets can change.
-        expressions(program, "")
-            .into_iter()
-            .filter(move |e| e.span.start < span.start || e.span.end > span.end)
-            .map(|e| (e.qualified_id, e.kind))
-    };
-    if actual.expr.span != expected
-        || !outside(program, target.expr.span.clone()).eq(outside(updated, expected))
-    {
-        return Err(Error::new("patch changes surrounding expression structure"));
-    }
-    Ok(())
-}
-
 /// One `(id, rev, expr)` edit in a `--batch` request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchEdit {
@@ -613,7 +685,7 @@ pub fn parse_batch(text: &str) -> std::result::Result<Vec<BatchEdit>, String> {
 
 /// Apply every edit against the original source in one transaction: all
 /// revisions must match, all ids must resolve to distinct non-overlapping
-/// expressions, and the combined result must pass `validate` plus a structural
+/// targets, and the combined result must pass `validate` plus a structural
 /// check before anything is reported as applied.
 pub fn patch_batch(
     source: &str,
@@ -638,8 +710,60 @@ pub fn patch_batch(
             }])
         }
     };
+    let error = |e: Error| fail(vec![e.into()]);
+    let parsed = match parse(source) {
+        Ok(parsed) => parsed,
+        Err(e) => return error(e),
+    };
+    let prepared = match prepare_edits(source, &current_revision, &requests, program, &parsed.cst) {
+        Ok(prepared) => prepared,
+        Err(errors) => return fail(errors),
+    };
+    if let Err(e) = prepared
+        .verify_structure()
+        .and_then(|_| validate(&prepared.source))
+        .and_then(|updated| prepared.verify(program, &updated))
+    {
+        return error(e);
+    }
+    let patched_revision = revision(&prepared.source);
+    prepared.report(current_revision, patched_revision)
+}
+
+impl From<Error> for BatchDiagnostic {
+    fn from(error: Error) -> Self {
+        Self {
+            id: None,
+            message: error.message,
+            span: error.span,
+        }
+    }
+}
+
+impl BatchDiagnostic {
+    pub(super) fn into_error(self) -> Error {
+        Error {
+            message: self.message,
+            span: self.span,
+        }
+    }
+}
+
+pub(super) struct Prepared {
+    pub source: String,
+    edits: Vec<AppliedEdit>,
+    targets: Vec<Target>,
+}
+
+pub(super) fn prepare_edits(
+    source: &str,
+    current_revision: &str,
+    requests: &[BatchEdit],
+    program: &HirProgram,
+    cst: &Cst,
+) -> std::result::Result<Prepared, Vec<BatchDiagnostic>> {
     let mut diagnostics = Vec::new();
-    for request in &requests {
+    for request in requests {
         if request.rev != current_revision {
             diagnostics.push(BatchDiagnostic {
                 id: Some(request.id.clone()),
@@ -651,9 +775,13 @@ pub fn patch_batch(
             });
         }
     }
-    let mut resolved: Vec<(&BatchEdit, TargetExpr<'_>)> = Vec::new();
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    let items = declarations(cst);
+    let mut resolved: Vec<(&BatchEdit, Target)> = Vec::new();
     let mut seen = HashSet::new();
-    for request in &requests {
+    for request in requests {
         if !seen.insert(request.id.clone()) {
             diagnostics.push(BatchDiagnostic {
                 id: Some(request.id.clone()),
@@ -662,13 +790,13 @@ pub fn patch_batch(
             });
             continue;
         }
-        match find_expression(program, &request.id) {
+        match resolve(program, &items, &request.id) {
             Ok(target) => {
-                if target.expr.span.end > source.len() {
+                if target.span.end > source.len() {
                     diagnostics.push(BatchDiagnostic {
                         id: Some(request.id.clone()),
                         message: "patch target belongs to an imported module".to_owned(),
-                        span: Some(target.expr.span.clone()),
+                        span: None,
                     });
                 } else {
                     resolved.push((request, target));
@@ -681,36 +809,46 @@ pub fn patch_batch(
             }),
         }
     }
-    resolved.sort_by_key(|(_, target)| target.expr.span.start);
+    resolved.sort_by_key(|(_, target)| target.span.start);
     for window in resolved.windows(2) {
         let (left, left_target) = &window[0];
         let (right, right_target) = &window[1];
-        if left_target.expr.span.end > right_target.expr.span.start {
+        if left_target.span.end > right_target.span.start {
             diagnostics.push(BatchDiagnostic {
                 id: Some(right.id.clone()),
                 message: format!("edit overlaps {}", left.id),
-                span: Some(right_target.expr.span.clone()),
+                span: Some(right_target.span.clone()),
             });
         }
     }
     if !diagnostics.is_empty() {
-        return fail(diagnostics);
+        return Err(diagnostics);
     }
 
     let mut candidate = source.to_owned();
-    let mut applied: Vec<(String, Range<usize>, Range<usize>)> = Vec::new();
+    let mut targets = Vec::new();
     let mut applied_edits = Vec::new();
-    for (request, target) in &resolved {
+    for (request, target) in resolved {
         // Earlier edits leave the suffix from this target to EOF unchanged.
-        let start = candidate.len() - (source.len() - target.expr.span.start);
-        let span = start..start + target.expr.span.len();
-        match splice(&candidate, span, target.context, &request.expr) {
+        let start = candidate.len() - (source.len() - target.span.start);
+        let span = start..start + target.span.len();
+        let result = match target.kind {
+            TargetKind::Expression(context) => splice(&candidate, span, context, &request.expr),
+            TargetKind::Body | TargetKind::Item(_) => {
+                let text = request.expr.trim();
+                let replacement = if target.kind == TargetKind::Body && !text.starts_with('{') {
+                    format!("{{ {text} }}")
+                } else {
+                    text.to_owned()
+                };
+                let mut next = candidate.clone();
+                next.replace_range(span, &replacement);
+                Ok((next, start..start + replacement.len()))
+            }
+        };
+        match result {
             Ok((next, expected)) => {
-                applied.push((
-                    request.id.clone(),
-                    target.expr.span.clone(),
-                    expected.clone(),
-                ));
+                targets.push(target);
                 applied_edits.push(AppliedEdit {
                     id: request.id.clone(),
                     expr: request.expr.clone(),
@@ -726,94 +864,120 @@ pub fn patch_batch(
         }
     }
     if !diagnostics.is_empty() {
-        return fail(diagnostics);
+        return Err(diagnostics);
     }
 
-    let updated = match validate(&candidate) {
-        Ok(updated) => updated,
-        Err(error) => {
-            return fail(vec![BatchDiagnostic {
-                id: None,
-                message: error.message,
-                span: error.span,
-            }])
-        }
-    };
-    if let Err(error) = verify_batch(program, &updated, &applied) {
-        return fail(vec![BatchDiagnostic {
-            id: None,
-            message: error.message,
-            span: error.span,
-        }]);
-    }
-    BatchReport {
-        ok: true,
-        revision: current_revision,
-        diagnostics: Vec::new(),
-        applied: Some(BatchApplied {
-            patched_revision: revision(&candidate),
-            source: candidate,
-            edits: applied_edits,
-        }),
-    }
+    Ok(Prepared {
+        source: candidate,
+        edits: applied_edits,
+        targets,
+    })
 }
 
-/// Structural check for a batch: every edited path must cover exactly its
-/// replacement, and the ordered expression paths and kinds outside all edited
-/// subtrees must be unchanged.
-fn verify_batch(
-    program: &HirProgram,
-    updated: &HirProgram,
-    applied: &[(String, Range<usize>, Range<usize>)],
-) -> Result<()> {
-    for (id, _, expected) in applied {
-        let actual = find_expression(updated, id)?;
-        if actual.expr.span != *expected {
-            return Err(Error::new(format!(
-                "patch of {id} changes surrounding expression structure"
-            )));
+impl Prepared {
+    pub fn verify_structure(&self) -> Result<()> {
+        // Reject additional declarations or escaped braces before resolving
+        // imports from the candidate. One replacement must occupy exactly one node.
+        if self
+            .targets
+            .iter()
+            .any(|t| !matches!(t.kind, TargetKind::Expression(_)))
+        {
+            let updated = parse(&self.source)?;
+            let items = declarations(&updated.cst);
+            for (target, edit) in self.targets.iter().zip(&self.edits) {
+                if matches!(target.kind, TargetKind::Expression(_)) {
+                    continue;
+                }
+                if !items.iter().any(|(id, item)| {
+                    id == &edit.id && item.kind == target.kind && item.span == edit.span
+                }) {
+                    return Err(Error::at(
+                        format!(
+                            "replacement must be exactly one matching item or body for {}",
+                            edit.id
+                        ),
+                        edit.span.clone(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn report(self, revision: String, patched_revision: String) -> BatchReport {
+        BatchReport {
+            ok: true,
+            revision,
+            diagnostics: Vec::new(),
+            applied: Some(BatchApplied {
+                patched_revision,
+                source: self.source,
+                edits: self.edits,
+            }),
         }
     }
-    fn outside<'a>(
-        program: &'a HirProgram,
-        spans: &'a [Range<usize>],
-    ) -> impl Iterator<Item = (String, &'static str)> + 'a {
-        expressions(program, "")
-            .into_iter()
-            .filter(|e| {
-                spans
-                    .iter()
-                    .all(|span| e.span.start < span.start || e.span.end > span.end)
-            })
-            .map(|e| (e.qualified_id, e.kind))
+
+    pub fn verify(&self, program: &HirProgram, updated: &HirProgram) -> Result<()> {
+        for (target, edit) in self.targets.iter().zip(&self.edits) {
+            if !matches!(target.kind, TargetKind::Expression(_)) {
+                continue;
+            }
+            let actual = find_expression(updated, &edit.id)?;
+            if actual.expr.span != edit.span {
+                return Err(Error::new(format!(
+                    "patch of {} changes surrounding expression structure",
+                    edit.id
+                )));
+            }
+        }
+        // Whole declarations can legitimately change HIR specializations.
+        if self
+            .targets
+            .iter()
+            .all(|t| !matches!(t.kind, TargetKind::Expression(_)))
+        {
+            return Ok(());
+        }
+        fn outside<'a>(
+            program: &'a HirProgram,
+            spans: &'a [Range<usize>],
+        ) -> impl Iterator<Item = (String, &'static str)> + 'a {
+            expressions(program, "")
+                .into_iter()
+                .filter(|e| {
+                    spans
+                        .iter()
+                        .all(|span| e.span.start < span.start || e.span.end > span.end)
+                })
+                .map(|e| (e.qualified_id, e.kind))
+        }
+        let original_spans: Vec<Range<usize>> =
+            self.targets.iter().map(|t| t.span.clone()).collect();
+        let expected_spans: Vec<Range<usize>> = self.edits.iter().map(|e| e.span.clone()).collect();
+        if !outside(program, &original_spans).eq(outside(updated, &expected_spans)) {
+            return Err(Error::new(
+                "batch patch changes surrounding expression structure",
+            ));
+        }
+        Ok(())
     }
-    let original_spans: Vec<Range<usize>> =
-        applied.iter().map(|(_, span, _)| span.clone()).collect();
-    let expected_spans: Vec<Range<usize>> =
-        applied.iter().map(|(_, _, span)| span.clone()).collect();
-    if !outside(program, &original_spans).eq(outside(updated, &expected_spans)) {
-        return Err(Error::new(
-            "batch patch changes surrounding expression structure",
-        ));
-    }
-    Ok(())
 }
 
 impl BatchReport {
     /// Structured JSON diagnostics for the batch transaction, printed on
     /// stdout whether the transaction succeeded or failed.
     pub fn to_json(&self, file: &str) -> String {
-        fn span_json(span: &Option<Range<usize>>) -> String {
-            match span {
-                Some(span) => format!("[{}, {}]", span.start, span.end),
-                None => "null".to_owned(),
-            }
-        }
+        self.to_json_with_source(file, "")
+    }
+
+    pub(super) fn to_json_with_source(&self, file: &str, source: &str) -> String {
         let mut out = String::from("{\n");
         out.push_str(&format!("  \"ok\": {},\n", self.ok));
         out.push_str(&format!("  \"file\": \"{}\",\n", json::escape(file)));
         out.push_str(&format!("  \"revision\": \"{}\",\n", self.revision));
         if let Some(applied) = &self.applied {
+            out.push_str("  \"diagnostics\": [],\n");
             out.push_str(&format!(
                 "  \"patched_revision\": \"{}\",\n",
                 applied.patched_revision
@@ -845,16 +1009,15 @@ impl BatchReport {
                 if index > 0 {
                     out.push(',');
                 }
-                out.push_str(&format!(
-                    "\n    {{\"id\": {}, \"message\": \"{}\", \"span\": {}}}",
-                    diagnostic
-                        .id
-                        .as_ref()
-                        .map(|id| format!("\"{}\"", json::escape(id)))
-                        .unwrap_or_else(|| "null".to_owned()),
-                    json::escape(&diagnostic.message),
-                    span_json(&diagnostic.span)
-                ));
+                let id = diagnostic
+                    .id
+                    .as_ref()
+                    .map(|id| format!("\"{}\"", json::escape(id)))
+                    .unwrap_or_else(|| "null".to_owned());
+                let detail =
+                    super::error::Diagnostic::new(file, source, diagnostic.clone().into_error())
+                        .json_fields(file);
+                out.push_str(&format!("\n    {{\"id\":{id},{detail}}}"));
             }
             if !self.diagnostics.is_empty() {
                 out.push_str("\n  ");

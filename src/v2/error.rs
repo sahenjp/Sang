@@ -49,11 +49,67 @@ pub fn line_col(source: &str, offset: usize) -> (usize, usize) {
 }
 
 pub fn render(error: &Error, source: &str, file: &str) -> String {
-    match &error.span {
-        Some(span) => {
-            let (line, column) = line_col(source, span.start);
-            format!("{file}:{line}:{column}: {}", error.message)
+    Diagnostic::new(file, source, error.clone()).to_string()
+}
+
+/// A compiler error resolved to a single file before its source is discarded.
+#[derive(Debug)]
+pub(super) struct Diagnostic {
+    file: String,
+    error: Error,
+    position: Option<(usize, usize)>,
+}
+
+impl Diagnostic {
+    pub fn new(file: &str, source: &str, error: Error) -> Self {
+        let position = error.span.as_ref().map(|span| line_col(source, span.start));
+        Self {
+            file: file.to_owned(),
+            error,
+            position,
         }
-        None => format!("{file}: {}", error.message),
+    }
+
+    pub fn json_fields(&self, fallback_file: &str) -> String {
+        use super::json::escape;
+        let file = if self.file.is_empty() {
+            fallback_file
+        } else {
+            &self.file
+        };
+        let (line, col) = self.position.unwrap_or((1, 1));
+        let span = self.error.span.clone().unwrap_or(0..0);
+        format!(
+            r#""severity":"error","message":"{}","file":"{}","line":{line},"col":{col},"span":[{},{}]"#,
+            escape(&self.error.message),
+            escape(file),
+            span.start,
+            span.end
+        )
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.file.is_empty() {
+            write!(f, "{}", self.file)?;
+            if let Some((line, col)) = self.position {
+                write!(f, ":{line}:{col}")?;
+            }
+            write!(f, ": ")?;
+        }
+        self.error.fmt(f)
+    }
+}
+
+impl From<String> for Diagnostic {
+    fn from(message: String) -> Self {
+        Self::new("", "", Error::new(message))
+    }
+}
+
+impl From<&str> for Diagnostic {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
     }
 }
