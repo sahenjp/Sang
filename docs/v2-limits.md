@@ -192,14 +192,15 @@ ASCII digit; no whitespace or other characters are accepted. Values outside the
 
 ## Native builds and output paths
 
-`v2 build FILE -o OUTPUT` lowers MIR to Cranelift IR, emits a position
-independent ELF object file, and links it with the driver named by `CC` (default
-`cc`) using argument arrays rather than a shell. The driver only compiles the
-fixed runtime in `src/v2/runtime_native.c` and links it against that object. The
-output is a host native executable and is not portable to other CPU
-architectures.
+`v2 build FILE -o OUTPUT` lowers MIR to Cranelift IR and emits an ELF or COFF
+object. Sang links it in process with the embedded freestanding runtime.
+Building a Sang program requires no external compiler or linker.
+
+An output name ending in `.exe` selects a standalone Windows x64 console PE.
+Other names select a standalone x86-64 Linux ELF. Use `--target windows-x86_64`
+or `--target linux-x86_64` to override the filename.
 
 Before compiling, the CLI resolves the source and output paths and rejects an
 output that would overwrite the source. It does not make the output write
 crash-atomic and does not protect unrelated existing output files. A missing
-output directory or compiler failure is reported as a build error.
+output directory or link failure is reported as a build error.

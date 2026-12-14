@@ -419,6 +419,8 @@ dependencies = [
  "cranelift-native",
  "cranelift-object",
  "gimli",
+ "object",
+ "target-lexicon",
 ]
 
 [[package]]

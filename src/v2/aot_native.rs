@@ -1,7 +1,8 @@
 //! Direct native AOT backend: MIR is lowered to Cranelift IR by the shared
-//! `cranelift_backend` lowering and emitted as an ELF object file. `cc` only
-//! links that object against the fixed runtime shim in `runtime_native.c`;
-//! no part of the Sang program is turned into C.
+//! `cranelift_backend` lowering and emitted as a relocatable ELF or COFF
+//! object. The in-process static linker combines it with a freestanding
+//! runtime object; no part of the program is turned into C and no external
+//! compiler or linker is invoked.
 
 mod dwarf;
 
@@ -15,15 +16,51 @@ use cranelift_module::{default_libcall_names, DataDescription, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::HashMap;
 use std::ffi::CString;
+use target_lexicon::Triple;
 
-/// The C `main` in the runtime shim calls this symbol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildTarget {
+    LinuxX86_64,
+    WindowsX86_64,
+}
+
+impl BuildTarget {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "linux-x86_64" | "x86_64-linux" | "x86_64-linux-gnu" => Some(Self::LinuxX86_64),
+            "windows-x86_64" | "x86_64-windows" | "x86_64-windows-gnu" => Some(Self::WindowsX86_64),
+            _ => None,
+        }
+    }
+
+    pub fn infer(output: &std::path::Path) -> Self {
+        if output
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        {
+            Self::WindowsX86_64
+        } else {
+            Self::LinuxX86_64
+        }
+    }
+
+    fn triple(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "x86_64-unknown-linux-gnu",
+            Self::WindowsX86_64 => "x86_64-pc-windows-gnu",
+        }
+    }
+
+    pub fn object_format(self) -> super::linker::TargetFormat {
+        match self {
+            Self::LinuxX86_64 => super::linker::TargetFormat::Elf,
+            Self::WindowsX86_64 => super::linker::TargetFormat::Pe,
+        }
+    }
+}
+
+/// The freestanding runtime calls this symbol.
 const ENTRY_SYMBOL: &str = "sang_v2_main";
-
-/// Fixed runtime helpers, compiled beside the object at link time.
-pub const RUNTIME_SOURCE: &str = include_str!("runtime_native.c");
-
-/// Selects whether the runtime prints `main`'s integer result.
-pub const PRINT_RESULT_DEFINE: &str = "SANG_PRINT_RESULT";
 
 impl Backend for ObjectModule {
     fn cstr_address(
@@ -54,19 +91,31 @@ fn object_symbol(name: &str) -> (String, Linkage) {
 
 /// Lowers the whole program into a relocatable object image.
 pub fn compile_object(program: &MirProgram) -> Result<Vec<u8>> {
-    compile_with_sources(program, &[])
+    compile_with_sources(program, &[], BuildTarget::LinuxX86_64)
 }
 
 pub(super) fn compile_with_sources(
     program: &MirProgram,
     sources: &[super::modules::DebugSource],
+    target: BuildTarget,
 ) -> Result<Vec<u8>> {
+    // MIR retains pre-optimization calls but omits unused declarations.
+    // Check these before user names can bind to internal or OS symbols.
+    const COMPAT: &[&str] = &[
+        "memcpy", "memmove", "memset", "memcmp", "bcmp", "strlen", "abs", "labs", "strcmp", "puts",
+        "getpid",
+    ];
+    for name in program.externs.keys() {
+        if !COMPAT.contains(&name.as_str()) {
+            return Err(Error::new(format!("unresolved extern C symbol {name}")));
+        }
+    }
     let mut flags = settings::builder();
     for (name, value) in [
         ("use_colocated_libcalls", "false"),
-        // The object is linked into a position independent executable by
-        // default, so every reference must be PIC.
-        ("is_pic", "true"),
+        // Outputs have fixed load addresses, so direct static relocations
+        // avoid a GOT wherever the target architecture permits it.
+        ("is_pic", "false"),
         (
             "opt_level",
             if sources.is_empty() { "speed" } else { "none" },
@@ -76,8 +125,12 @@ pub(super) fn compile_with_sources(
             .set(name, value)
             .map_err(|e| Error::new(format!("Cranelift setting failed: {e}")))?;
     }
-    let isa_builder = cranelift_native::builder()
-        .map_err(|e| Error::new(format!("host machine is not supported: {e}")))?;
+    let triple = target
+        .triple()
+        .parse::<Triple>()
+        .map_err(|e| Error::new(format!("invalid Cranelift target triple: {e}")))?;
+    let isa_builder = cranelift_codegen::isa::lookup(triple)
+        .map_err(|e| Error::new(format!("target machine is not supported: {e}")))?;
     let isa = isa_builder
         .finish(settings::Flags::new(flags))
         .map_err(|e| Error::new(format!("Cranelift target creation failed: {e}")))?;
@@ -98,4 +151,23 @@ pub(super) fn compile_with_sources(
     product
         .emit()
         .map_err(|e| Error::new(format!("native object emission failed: {e}")))
+}
+
+/// Runtime object embedded by `build.rs`. There is no host runtime dependency:
+/// the bytes are target machine code produced when this compiler was built.
+pub fn runtime_object(target: BuildTarget, print_result: bool) -> &'static [u8] {
+    match (target, print_result) {
+        (BuildTarget::LinuxX86_64, true) => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/sang-v2-runtime-linux-print.o"))
+        }
+        (BuildTarget::LinuxX86_64, false) => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/sang-v2-runtime-linux-bytes.o"))
+        }
+        (BuildTarget::WindowsX86_64, true) => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/sang-v2-runtime-windows-print.o"))
+        }
+        (BuildTarget::WindowsX86_64, false) => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/sang-v2-runtime-windows-bytes.o"))
+        }
+    }
 }

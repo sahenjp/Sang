@@ -21,6 +21,7 @@ pub mod format;
 pub mod hir;
 pub mod jit;
 pub mod json;
+pub mod linker;
 pub mod mir;
 mod modules;
 pub mod syntax;

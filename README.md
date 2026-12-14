@@ -3,9 +3,12 @@
 Sang is a small statically typed language with its own compiler, written in Rust
 with Cranelift for code generation and gimli for debug information. A program goes through a
 lossless token CST, typed HIR and CFG MIR, and the same verified MIR is lowered
-straight to machine code: `run` and `check` use the Cranelift JIT, `build` emits
-an ELF object and links it against a fixed runtime shim. No translation unit is
-generated from the program, and there is no garbage collector.
+straight to machine code: `run` and `check` use the Cranelift JIT, while `build`
+emits a target object and links it in process with an embedded freestanding
+runtime. The result is a standalone x86-64 Linux ELF or Windows x64 console PE;
+Linux outputs need no libc or dynamic loader, and Windows outputs import only
+system-provided kernel32 functions. No translation unit is generated from the
+program, and there is no garbage collector.
 
 ```sg
 fn add(a, b i64) i64 { a + b }
@@ -17,30 +20,40 @@ That program prints `42`.
 
 ## Quickstart
 
-Install stable Rust with Cargo and a C linker driver (`cc` by default, `CC`
-overrides it). Run these from the repository root.
+Install stable Rust with Cargo. Building the compiler compiles its embedded
+runtime for `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-gnu`, so those two
+Rust targets must be installed. They are needed only while building `sangc`;
+running the compiled compiler does not invoke Rust, a C compiler, or a linker.
+Run these from the repository root.
 
 ```sh
+rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-gnu
 cargo build --release
 cargo run --release -- v2 run examples/v2/answer.sg          # JIT, prints 42
 cargo run --release -- v2 check examples/v2/answer.sg        # type check and compile check
 cargo run --release -- v2 build examples/v2/dot_product.sg -o dot
 ./dot 2000000
+cargo run --release -- v2 build examples/v2/higher_order.sg -o higher_order.exe
 cargo test --locked
 ```
 
 `build` writes a native executable whose `main` returns the program's `i64`
-result; runtime failures print a diagnostic and exit with status 1. `check` is
-quiet on success. Programs that read input take their integers from the command
-line after `--` under the JIT, as in `v2 run examples/v2/dot_product.sg -- 1000`.
+result; runtime failures print a diagnostic and exit with status 1. An output
+name ending in `.exe` selects a Windows x64 console PE. Any other name selects
+an x86-64 Linux ELF unless `--target linux-x86_64` or
+`--target windows-x86_64` explicitly overrides the inference. `check` is quiet
+on success. Programs that read input take their integers from the command line
+after `--` under the JIT, as in `v2 run examples/v2/dot_product.sg -- 1000`.
 
-On 64-bit little-endian ELF hosts, use `sangc v2 build -g app.sg -o app`
-(or `--debug`) to include DWARF line tables for Sang sources and imports.
-Use `addr2line -e app ADDRESS` with a linked code address. Debug builds skip
-MIR optimization passes and disable Cranelift optimization to preserve statement
+On x86-64 Linux targets, use `sangc v2 build -g app.sg -o app` (or `--debug`)
+to include DWARF line tables for Sang sources and imports. Use
+`addr2line -e app ADDRESS` with a linked code address. Debug builds skip MIR
+optimization passes and disable Cranelift optimization to preserve statement
 locations; this keeps breakpoints and unmapped machine-code ranges accurate, but
 debug executables are larger and slower than default optimized builds. Local
-variable information is not emitted.
+variable information is not emitted. DWARF output is not implemented for
+`windows-x86_64`; combining `-g` with that target is a compile error rather
+than silently dropping debug information.
 
 ## Core design
 
@@ -48,9 +61,10 @@ variable information is not emitted.
 
 Indentation, comments and whitespace are tokens in the CST, so concatenating the
 leaves reproduces the input exactly and `v2 fmt FILE` can print one canonical
-layout without losing a byte of meaning. Types are `i64` and `bool`, plus
-`buffer`/`[i64]` arrays, declared `struct` and `enum` types, and `T` in generic
-code. Arithmetic wraps, division and remainder are checked.
+layout without losing a byte of meaning. Types are `i64`, `bool`, `f64` and
+immutable byte-string `str`, plus `buffer`/`[i64]` arrays, declared `struct`
+and `enum` types, and `T` in generic code. Integer arithmetic wraps; integer
+division and remainder are checked.
 
 ### Structural editing for agents
 
@@ -179,7 +193,17 @@ fn main() i64 { labs(-42) }
 
 Declared symbols must resolve before the program runs, so a missing or mistyped
 library function is a compile or link error instead of a failure at the first
-call.
+call. Built executables are freestanding rather than linked to libc, so `build`
+does not provide arbitrary dynamic extern-C resolution. It resolves the small
+freestanding compatibility set embedded in the runtime (`memcpy`, `memmove`,
+`memset`, `memcmp`, `bcmp`, `strlen`, `abs`, `labs`, `strcmp`, `puts`, and
+`getpid`) and reports any other referenced symbol as
+`unresolved extern C symbol NAME`. Unused declarations are allowed.
+Calls count as references even in unreachable functions or branches removed
+by optimization. The host-powered JIT
+can resolve additional host symbols for `run` and `check`, so those commands
+can accept an extern program that the standalone `build` backend explicitly
+rejects.
 
 ### Multi-file programs
 
@@ -349,13 +373,14 @@ python3 bench/v2/dynamic/run.py            # table on stderr, JSON on stdout
 python3 bench/v2/dynamic/run.py --baseline /path/to/older/sangc --trials 20
 ```
 
-It needs `g++`, `rustc` and `cc`, refuses to start without them, and checks every
-implementation against its own Python oracle before timing anything, so a fast
-number cannot come from a binary that did less work.
+The suite needs `g++` and `rustc` with their usual host linkers for the reference
+programs. Sang links its own x86-64 Linux ELF executables in process. The suite
+checks every implementation against a Python oracle before timing it.
 
 ## Limits
 
-- Scalars are `i64` and `bool`; there is no floating point and no string type.
+- Scalars are `i64`, `bool` and `f64`; `str` values are immutable byte
+  sequences and cannot contain NUL.
 - Buffers hold `i64` only, cannot be copied, moved to another binding, replaced
   or returned, and are checked on every access.
 - Effects carry `i64` values, arms capture `i64` bindings, and `resume` is

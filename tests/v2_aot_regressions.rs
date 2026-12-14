@@ -255,7 +255,10 @@ fn linker_failure_preserves_existing_output_and_cleans_staging() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new();
-    dir.write("source.sg", "fn main() i64 { 42 }\n");
+    dir.write(
+        "source.sg",
+        "extern \"C\" fn sang_test_no_such_aot_symbol() i64\nfn main() i64 { sang_test_no_such_aot_symbol() }\n",
+    );
     dir.write("program", "sentinel\n");
     let args_log = dir.join("cc-args");
     fs::write(&args_log, "").unwrap();
@@ -280,7 +283,7 @@ fn linker_failure_preserves_existing_output_and_cleans_staging() {
     let build = command.output().unwrap();
     assert_eq!(build.status.code(), Some(1));
     assert!(
-        stderr(&build).contains("native link failed"),
+        stderr(&build).contains("unresolved extern C symbol sang_test_no_such_aot_symbol"),
         "{}",
         stderr(&build)
     );
@@ -289,37 +292,8 @@ fn linker_failure_preserves_existing_output_and_cleans_staging() {
         "sentinel\n"
     );
     assert_eq!(entry_names(&dir.0), before_entries);
-
-    let linker_args = fs::read_to_string(args_log).unwrap();
-    let runtime_file = linker_args
-        .lines()
-        .find(|line| line.ends_with("/runtime.c"))
-        .expect("runtime input argument");
-    assert!(runtime_file.starts_with('/'), "{runtime_file}");
-    let object_file = linker_args
-        .lines()
-        .find(|line| line.ends_with("/program.o"))
-        .expect("object input argument");
-    assert!(object_file.starts_with('/'), "{object_file}");
-    assert!(
-        linker_args
-            .lines()
-            .any(|line| line == "-DSANG_PRINT_RESULT=1"),
-        "{linker_args}"
-    );
-    let output_position = linker_args
-        .lines()
-        .position(|line| line == "-o")
-        .expect("-o argument");
-    let staged_output = linker_args
-        .lines()
-        .nth(output_position + 1)
-        .expect("linker output argument");
-    assert!(staged_output.starts_with('/'), "{staged_output}");
-    assert!(
-        staged_output.contains("/.sangc-v2-build-"),
-        "{staged_output}"
-    );
+    // Even a failing compiler/linker named by CC must never be invoked.
+    assert_eq!(fs::read_to_string(args_log).unwrap(), "");
 }
 
 #[cfg(unix)]
@@ -354,24 +328,25 @@ exit 1
     permissions.set_mode(0o755);
     fs::set_permissions(&fakecc, permissions).unwrap();
 
+    // CC names a linker that always fails. A successful build therefore proves
+    // that no external compiler or linker was invoked.
     let build = cli_command(&dir.0)
         .args(["build", "source.sg", "-o", "program"])
         .env("CC", &fakecc)
         .output()
         .unwrap();
-    assert_eq!(build.status.code(), Some(1));
+    assert_success(&build);
+    assert_eq!(fs::read_dir(&capture).unwrap().count(), 0);
 
-    // The linked input must be a relocatable ELF object, not generated C.
-    let object = fs::read(capture.join("program.o")).expect("emitted object file");
-    assert_eq!(&object[..4], b"\x7fELF");
-    let kind = u16::from_le_bytes([object[16], object[17]]);
-    assert_eq!(kind, 1, "object file is not ET_REL");
-
-    // The only C input is the fixed runtime, which names no Sang function.
-    let runtime = fs::read_to_string(capture.join("runtime.c")).unwrap();
-    assert!(runtime.contains("sangc_v2_rt_read_byte"), "{runtime}");
-    assert!(!runtime.contains("labs"), "{runtime}");
-    assert!(!runtime.contains("sang_v2_fn_main"), "{runtime}");
+    // The output is a final statically linked ELF executable, not generated C
+    // or a relocatable input to another linker.
+    let executable = fs::read(dir.join("program")).expect("built executable");
+    assert_eq!(&executable[..4], b"\x7fELF");
+    let kind = u16::from_le_bytes([executable[16], executable[17]]);
+    assert_eq!(kind, 2, "executable is not ET_EXEC");
+    let run = run_binary(&dir.join("program"));
+    assert_success(&run);
+    assert_eq!(stdout(&run), "42\n");
 }
 
 #[test]
@@ -426,6 +401,255 @@ fn main() i64 {{
             }
         }
     }
+}
+
+fn elf_program_types(executable: &[u8]) -> Vec<u32> {
+    let phoff = u64::from_le_bytes(executable[32..40].try_into().unwrap()) as usize;
+    let entsize = u16::from_le_bytes(executable[54..56].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(executable[56..58].try_into().unwrap()) as usize;
+    (0..count)
+        .map(|index| {
+            let at = phoff + index * entsize;
+            u32::from_le_bytes(executable[at..at + 4].try_into().unwrap())
+        })
+        .collect()
+}
+
+fn pe_machine_and_subsystem(executable: &[u8]) -> (u16, u16) {
+    assert_eq!(&executable[..2], b"MZ");
+    let pe = u32::from_le_bytes(executable[0x3c..0x40].try_into().unwrap()) as usize;
+    assert_eq!(&executable[pe..pe + 4], b"PE\0\0");
+    let machine = u16::from_le_bytes(executable[pe + 4..pe + 6].try_into().unwrap());
+    let optional = pe + 24;
+    assert_eq!(
+        u16::from_le_bytes(executable[optional..optional + 2].try_into().unwrap()),
+        0x20b
+    );
+    let subsystem =
+        u16::from_le_bytes(executable[optional + 68..optional + 70].try_into().unwrap());
+    (machine, subsystem)
+}
+
+#[test]
+fn exe_extension_and_explicit_target_select_pe() {
+    let dir = TempDir::new();
+    dir.write("main.sg", "fn main() i64 { 42 }\n");
+    for (target_args, output) in [
+        (Vec::new(), "inferred.exe"),
+        (vec!["--target", "windows-x86_64"], "explicit-no-extension"),
+        (vec!["--target=windows-x86_64"], "equals-no-extension"),
+    ] {
+        let mut args = vec!["build"];
+        args.extend(target_args);
+        args.extend(["main.sg", "-o", output]);
+        let build = cli(&dir.0, &args);
+        assert_success(&build);
+        let executable = fs::read(dir.join(output)).unwrap();
+        assert_eq!(pe_machine_and_subsystem(&executable), (0x8664, 3));
+        assert!(executable
+            .windows(b"kernel32.dll".len())
+            .any(|window| window == b"kernel32.dll"));
+    }
+
+    let build = cli(
+        &dir.0,
+        &[
+            "build",
+            "--target",
+            "linux-x86_64",
+            "main.sg",
+            "-o",
+            "linux-override.exe",
+        ],
+    );
+    assert_success(&build);
+    let executable = fs::read(dir.join("linux-override.exe")).unwrap();
+    assert_eq!(&executable[..4], b"\x7fELF");
+    let run = run_binary(&dir.join("linux-override.exe"));
+    assert_success(&run);
+    assert_eq!(stdout(&run), "42\n");
+}
+
+#[test]
+fn standalone_externs_cannot_bind_internal_symbols() {
+    let dir = TempDir::new();
+    for (name, output) in [
+        ("sangc_v2_start", "program.exe"),
+        ("__imp_GetCurrentProcessId", "program.exe"),
+        ("GetLastError", "program.exe"),
+        ("sangc_linux_entry", "program"),
+        ("sang_v2_main", "program"),
+    ] {
+        let declaration = format!("extern \"C\" fn {name}() i64\n");
+        for body in [
+            format!("{name}()"),
+            format!("if false {{ {name}() }} else {{ 42 }}"),
+        ] {
+            dir.write(
+                "main.sg",
+                &format!("{declaration}fn main() i64 {{ {body} }}\n"),
+            );
+            let out = cli(&dir.0, &["build", "main.sg", "-o", output]);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(
+                stderr(&out).contains(&format!("unresolved extern C symbol {name}")),
+                "{out:?}"
+            );
+            assert!(!dir.join(output).exists());
+        }
+        dir.write("main.sg", &format!("{declaration}fn main() i64 {{ 42 }}\n"));
+        assert_success(&cli(&dir.0, &["build", "main.sg", "-o", output]));
+        fs::remove_file(dir.join(output)).unwrap();
+    }
+}
+
+#[test]
+fn target_errors_respect_json_in_either_order() {
+    let dir = TempDir::new();
+    for (options, expected) in [
+        (vec!["--target", "bogus"], "unsupported target bogus"),
+        (vec!["--target=bogus"], "unsupported target bogus"),
+        (vec!["--target"], "missing value for --target"),
+        (vec!["--target="], "missing value for --target"),
+    ] {
+        for position in [0, options.len()] {
+            let mut args = options.clone();
+            args.insert(position, "--json");
+            args.insert(0, "build");
+            let out = cli(&dir.0, &args);
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stderr.is_empty(), "{out:?}");
+            assert!(stdout(&out).starts_with(r#"{"ok":false,"diagnostics":[{"severity":"error","#));
+            assert!(
+                stdout(&out).contains(&format!(r#""message":"{expected}""#)),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn top_level_help_includes_v2_target() {
+    let out = Command::new(env!("CARGO_BIN_EXE_sangc"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(stdout(&out).contains("--target linux-x86_64|windows-x86_64"));
+}
+
+#[test]
+fn unsupported_target_and_windows_debug_are_rejected() {
+    let dir = TempDir::new();
+    dir.write("main.sg", "fn main() i64 { 42 }\n");
+    let unsupported = cli(
+        &dir.0,
+        &[
+            "build",
+            "--target",
+            "aarch64-linux",
+            "main.sg",
+            "-o",
+            "program",
+        ],
+    );
+    assert_eq!(unsupported.status.code(), Some(1));
+    assert!(stderr(&unsupported).contains("unsupported target aarch64-linux"));
+    assert!(!dir.join("program").exists());
+
+    let debug = cli(
+        &dir.0,
+        &[
+            "build",
+            "-g",
+            "--target",
+            "windows-x86_64",
+            "main.sg",
+            "-o",
+            "program.exe",
+        ],
+    );
+    assert_eq!(debug.status.code(), Some(1));
+    assert!(stderr(&debug).contains("DWARF debug info is not supported"));
+    assert!(!dir.join("program.exe").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn windows_pe_outputs_run_under_wine_when_available() {
+    if let Err(error) = Command::new("wine").arg("--version").output() {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return;
+        }
+        panic!("failed to start wine: {error}");
+    }
+    let dir = TempDir::new();
+    dir.write(
+        "args.sg",
+        "fn main() i64 !io {\n    if str_eq(arg_at(1), \"42\") {\n        if str_eq(arg_at(2), \"a b🍎\") {\n            if str_eq(arg_at(3), \"--canonical\") { arg(0) + args_len() } else { -3 }\n        } else { -2 }\n    } else { -1 }\n}\n",
+    );
+    for (source, output) in [
+        ("fn main() i64 { 42 }\n", "answer.exe"),
+        (include_str!("../examples/v2/dot_product.sg"), "dot.exe"),
+        (include_str!("../examples/v2/cat_bytes.sg"), "cat.exe"),
+    ] {
+        dir.write("main.sg", source);
+        let build = cli(&dir.0, &["build", "main.sg", "-o", output]);
+        assert_success(&build);
+    }
+    let build = cli(&dir.0, &["build", "args.sg", "-o", "args.exe"]);
+    assert_success(&build);
+    let prefix = dir.join("wine-prefix");
+    let wine = |program: &str, args: &[&str]| {
+        Command::new("wine")
+            .current_dir(&dir.0)
+            .arg(program)
+            .args(args)
+            .env("WINEPREFIX", &prefix)
+            .env("WINEDEBUG", "-all")
+            .output()
+            .unwrap()
+    };
+    let answer = wine("answer.exe", &[]);
+    assert_success(&answer);
+    assert_eq!(stdout(&answer), "42\n");
+    let dot = wine("dot.exe", &["10"]);
+    assert_success(&dot);
+    assert_eq!(stdout(&dot), "285\n");
+    let args = wine("args.exe", &["42", "a b🍎", "--canonical"]);
+    assert_success(&args);
+    assert_eq!(stdout(&args), "46\n");
+    let pipe = wine("cmd", &["/c", "echo abc|cat.exe"]);
+    assert_success(&pipe);
+    assert_eq!(pipe.stdout, b"abc\r\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn build_does_not_need_path_or_cc() {
+    let dir = TempDir::new();
+    dir.write("main.sg", "fn main() i64 { 42 }\n");
+    for output in ["linux", "windows.exe"] {
+        let build = cli_command(&dir.0)
+            .args(["build", "main.sg", "-o", output])
+            .env("PATH", "")
+            .env("CC", "/nonexistent")
+            .output()
+            .unwrap();
+        assert_success(&build);
+    }
+    let linux = fs::read(dir.join("linux")).unwrap();
+    assert_eq!(&linux[..4], b"\x7fELF");
+    let types = elf_program_types(&linux);
+    assert!(types.contains(&1));
+    assert!(types.contains(&0x6474_e551));
+    assert!(!types.contains(&2));
+    assert!(!types.contains(&3));
+    let run = run_binary(&dir.join("linux"));
+    assert_success(&run);
+    assert_eq!(stdout(&run), "42\n");
+    let windows = fs::read(dir.join("windows.exe")).unwrap();
+    assert_eq!(pe_machine_and_subsystem(&windows), (0x8664, 3));
 }
 
 #[test]

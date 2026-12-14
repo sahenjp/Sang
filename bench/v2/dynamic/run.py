@@ -16,9 +16,8 @@ Every implementation is built once and must print exactly the value produced by
 the independent Python oracle below, so a fast number cannot come from a program
 that quietly does less work.
 
-The suite requires `g++`, `rustc` and a linker driver (`cc`, or `CC`) on PATH,
-because it builds the reference C++ and Rust programs from the same sources as
-the Sang one, and refuses to run when one of them is missing.
+The suite requires `g++` and `rustc` on PATH to build the reference programs.
+Each needs its usual host linker. Sang links its own executable in process.
 
 Usage, from the repository root:
 
@@ -512,9 +511,9 @@ def main():
                 if args.rust_native
                 else None
             ),
-            "linker": tool_record(os.environ.get("CC") or "cc"),
             "sang_build": "sangc v2 build FILE -o OUT (Cranelift native lowering, "
-            "verified MIR optimization, linked against src/v2/runtime_native.c)",
+            "verified MIR optimization, in-process linking with the embedded "
+            "freestanding runtime for x86-64 Linux ELF)",
         },
         "cases": [],
         "limits": {"max_ratio": args.max_ratio, "violations": []},

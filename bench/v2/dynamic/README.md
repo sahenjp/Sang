@@ -27,11 +27,11 @@ The suite builds the reference implementations itself, so it needs:
 | `python3` (3.8 or newer) | Runs `run.py`; the oracle is plain Python |
 | `g++` with C++20 | Builds every `.cpp` case, located on `PATH` |
 | `rustc` | Builds every `.rs` case, located on `PATH` |
-| `cc`, or `$CC` | Links the object `sangc v2 build` emits |
 | `taskset` | Only when `--cpu` is given |
 | `target/release/sangc`, or `--sangc` | The compiler under test |
 
-A missing `g++`, `rustc` or `taskset` stops the run before anything is timed, with
+Both reference compilers need their usual host linkers. A missing `g++`, `rustc`
+or requested `taskset` stops the run before anything is timed, with
 a message naming the tool; nothing is silently skipped. `tests/v2_dynamic_bench.rs`
 cannot stop `cargo test`, so it names a missing compiler on stderr and skips only
 the comparisons that need it (see [Tests](#tests)).
@@ -97,8 +97,10 @@ run fails with exit status 1 and one `limits.violations` entry per breach, and
 | `Rust rustc -O -C target-cpu=native` | `rustc -O -C target-cpu=native bench/v2/dynamic/CASE.rs -o OUT`, only with `--rust-native` |
 
 `v2 build` lowers the optimized, re-verified MIR with Cranelift to an object file
-and links it against the fixed runtime in `src/v2/runtime_native.c`; the linker
-driver is `cc`, or `CC` when set. The MIR passes are the same ones `v2 run` uses:
+and links it in process with the embedded freestanding runtime. The suite uses
+`.out` output paths, so it runs standalone x86-64 Linux ELF executables.
+An output name ending in `.exe` selects Windows x64 console PE by default.
+The MIR passes are the same ones `v2 run` uses:
 constant folding, constant-branch and dead-block removal, unused pure-instruction
 removal, and inlining of small non-recursive functions that touch only scalars.
 Nothing in this suite disables them, and no case is handed a hint that the parent
@@ -196,8 +198,8 @@ toolchain       per compiler: resolved path, sha256 of the binary, version line,
                 `baseline_sangc` carry the line `sangc --version` prints
                 (`sangc 1.0.0`), or a null version plus a `version_note` when the
                 probe prints nothing, because the sha256 is what identifies a
-                build either way; the linker driver (`cc`, or `$CC`) and both
-                Rust variants are here too
+                build either way. `sang_build` describes the Sang build command
+                and its embedded runtime
 cases[]         case, arguments {n, seed}, expected (decimal string),
                 sources {CASE.sg/CASE.cpp/CASE.rs sha256},
                 implementations[label] {wall_*, cpu_*}, ratios[label]

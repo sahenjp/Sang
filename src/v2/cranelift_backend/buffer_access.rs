@@ -2,9 +2,9 @@
 //!
 //! A buffer is one `i64` length word followed by the element payload, in both
 //! the JIT runtime (`src/v2/jit.rs`, `buffer_data`) and the AOT runtime
-//! (`src/v2/runtime_native.c`, `sang_buffer`), and every buffer value in a
-//! generated program originates from `sangc_v2_rt_buffer_alloc`, which
-//! guarantees a non-negative length word.
+//! (`src/v2/runtime_freestanding.rs`, `sangc_v2_rt_buffer_alloc`), and every
+//! buffer value in a generated program originates from
+//! `sangc_v2_rt_buffer_alloc`, which guarantees a non-negative length word.
 //!
 //! `buffer_load`, `buffer_store` and `buffer_len` in the runtimes check, in
 //! order, a null pointer ("null buffer") and then the index bounds

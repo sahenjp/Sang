@@ -4,6 +4,7 @@ use super::error::{Diagnostic, Error, Result};
 use super::hir::{self, HirProgram};
 use super::jit;
 use super::json;
+use super::linker;
 use super::mir::{self, MirProgram};
 use super::modules::{self, Project};
 use super::syntax::{self, Parsed};
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const USAGE: &str = "usage: sangc v2 run [--json] FILE [-- PROGRAM_ARGS...] | check [--json] FILE [--canonical] | build [--json] [-g|--debug] FILE -o OUTPUT [--canonical] | fmt FILE | inspect FILE | patch [--json] [--write] FILE ID REV REPLACEMENT | patch [--json] [--write] FILE --batch JSON_OR_PATH";
+pub const USAGE: &str = "usage: sangc v2 run [--json] FILE [-- PROGRAM_ARGS...] | check [--json] FILE [--canonical] | build [--json] [-g|--debug] [--target linux-x86_64|windows-x86_64] FILE -o OUTPUT [--canonical] | fmt FILE | inspect FILE | patch [--json] [--write] FILE ID REV REPLACEMENT | patch [--json] [--write] FILE --batch JSON_OR_PATH";
 
 type CliResult<T> = std::result::Result<T, Diagnostic>;
 
@@ -141,16 +142,25 @@ fn unique_staging_dir(parent: &Path) -> std::result::Result<PathBuf, String> {
     Err("could not create a unique build directory".into())
 }
 
-fn build(file: &str, output: &str, canonical: bool, json: bool, debug: bool) -> CliResult<()> {
+fn build(
+    file: &str,
+    output: &str,
+    canonical: bool,
+    debug: bool,
+    explicit_target: Option<aot_native::BuildTarget>,
+) -> CliResult<()> {
     let analysis = analyze_with_debug(file, debug)?;
     if canonical {
         require_canonical(file, &analysis)?;
     }
-    jit::check_imports(&analysis.mir.externs)
-        .map_err(|e| Diagnostic::new(file, &analysis.source, e))?;
     let requested_output = PathBuf::from(output);
     if requested_output.as_os_str().is_empty() {
         return Err("output path is empty".into());
+    }
+    let target =
+        explicit_target.unwrap_or_else(|| aot_native::BuildTarget::infer(&requested_output));
+    if debug && target == aot_native::BuildTarget::WindowsX86_64 {
+        return Err("DWARF debug info is not supported for windows-x86_64".into());
     }
     let output = resolved_output(&requested_output)?;
     if analysis
@@ -164,45 +174,20 @@ fn build(file: &str, output: &str, canonical: bool, json: bool, debug: bool) -> 
         .parent()
         .ok_or_else(|| "output path must have a parent directory".to_owned())?;
     let temp = Temp(unique_staging_dir(parent)?);
-    let object_file = temp.0.join("program.o");
-    let runtime_file = temp.0.join("runtime.c");
     let staged_output = temp.0.join("output");
-    let object = aot_native::compile_with_sources(&analysis.mir, &analysis.debug_sources)
+    let object = aot_native::compile_with_sources(&analysis.mir, &analysis.debug_sources, target)
         .map_err(|e| Diagnostic::new(file, &analysis.source, e))?;
-    fs::write(&object_file, object).map_err(|e| format!("{}: {e}", object_file.display()))?;
-    fs::write(&runtime_file, aot_native::RUNTIME_SOURCE)
-        .map_err(|e| format!("{}: {e}", runtime_file.display()))?;
-    let print_result = format!(
-        "-D{}={}",
-        aot_native::PRINT_RESULT_DEFINE,
-        u8::from(!analysis.hir.writes_bytes)
-    );
-    let linker = || std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-    // A static link skips the dynamic loader's relocation work at startup,
-    // which every AOT binary pays on every run. Hosts without a static libc
-    // fall back to the default dynamic link, so a missing libc.a is not an
-    // error; a genuine failure is reported by the second attempt.
-    let link = |extra: &[&str]| {
-        let mut command = Command::new(linker());
-        if json {
-            command.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-        command
-            .args(["-std=c11", "-O2"])
-            .args(extra)
-            .arg(&print_result)
-            .arg(&runtime_file)
-            .arg(&object_file)
-            .arg("-o")
-            .arg(&staged_output)
-            .status()
-    };
-    let status = match link(&["-static"]) {
-        Ok(status) if status.success() => status,
-        _ => link(&[]).map_err(|e| format!("native linker: {e}"))?,
-    };
-    if !status.success() {
-        return Err("native link failed".into());
+    let print_result = !analysis.hir.writes_bytes;
+    let runtime = aot_native::runtime_object(target, print_result);
+    let executable = linker::link(&object, runtime, target.object_format())
+        .map_err(|e| Diagnostic::new(file, &analysis.source, e))?;
+    fs::write(&staged_output, executable)
+        .map_err(|e| format!("{}: {e}", staged_output.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged_output, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("{}: {e}", staged_output.display()))?;
     }
     fs::rename(&staged_output, &output).map_err(|e| format!("{}: {e}", output.display()))?;
     Ok(())
@@ -361,6 +346,7 @@ fn dispatch(
     json: bool,
     write: bool,
     debug: bool,
+    target: Option<aot_native::BuildTarget>,
 ) -> CliResult<i32> {
     match args {
         [command, file] if command == "run" => run_file(file, &[], json)?,
@@ -376,7 +362,7 @@ fn dispatch(
                 .map_err(|e| Diagnostic::new(file, &analysis.source, e))?;
         }
         [command, file, flag, output] if command == "build" && flag == "-o" => {
-            build(file, output, canonical, json, debug)?;
+            build(file, output, canonical, debug, target)?;
         }
         [command, file] if command == "fmt" && !json => {
             let analysis = analyze_file(file)?;
@@ -431,10 +417,11 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
     let mut json = false;
     let mut write = false;
     let mut debug = false;
+    let mut target: CliResult<Option<aot_native::BuildTarget>> = Ok(None);
     let mut rest = Vec::new();
     let mut compiler_args = true;
     let patch = args.first().is_some_and(|cmd| cmd == "patch");
-    let mut args = args.iter();
+    let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-o" if compiler_args && rest.first().is_some_and(|cmd| cmd == "build") => {
@@ -443,6 +430,24 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
             }
             "-g" | "--debug" if compiler_args && rest.first().is_some_and(|cmd| cmd == "build") => {
                 debug = true
+            }
+            _ if compiler_args
+                && rest.first().is_some_and(|cmd| cmd == "build")
+                && (arg == "--target" || arg.starts_with("--target=")) =>
+            {
+                let value = arg.strip_prefix("--target=").or_else(|| {
+                    args.next_if(|next| !next.starts_with('-'))
+                        .map(String::as_str)
+                });
+                // Finish parsing so a later --json also formats target errors.
+                target = target.and_then(|_| {
+                    let value = value
+                        .filter(|v| !v.is_empty())
+                        .ok_or("missing value for --target")?;
+                    aot_native::BuildTarget::parse(value)
+                        .map(Some)
+                        .ok_or_else(|| format!("unsupported target {value}").into())
+                });
             }
             "--json" if compiler_args => json = true,
             "--write" if compiler_args && patch => write = true,
@@ -461,7 +466,7 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
         [_, file, ..] => file.as_str(),
         _ => "",
     };
-    match dispatch(&rest, canonical, json, write, debug) {
+    match target.and_then(|target| dispatch(&rest, canonical, json, write, debug, target)) {
         Err(e) if json || batch => {
             println!(
                 r#"{{"ok":false,"diagnostics":[{{{}}}]}}"#,
