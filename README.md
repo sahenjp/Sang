@@ -1,7 +1,7 @@
 # Sang
 
 Sang is a small statically typed language with its own compiler, written in Rust
-with no dependencies beyond the Cranelift crates. A program goes through a
+with Cranelift for code generation and gimli for debug information. A program goes through a
 lossless token CST, typed HIR and CFG MIR, and the same verified MIR is lowered
 straight to machine code: `run` and `check` use the Cranelift JIT, `build` emits
 an ELF object and links it against a fixed runtime shim. No translation unit is
@@ -33,6 +33,12 @@ cargo test --locked
 result; runtime failures print a diagnostic and exit with status 1. `check` is
 quiet on success. Programs that read input take their integers from the command
 line after `--` under the JIT, as in `v2 run examples/v2/dot_product.sg -- 1000`.
+
+On 64-bit little-endian ELF hosts, use `sangc v2 build -g app.sg -o app`
+(or `--debug`) to include DWARF line tables for Sang sources and imports.
+Use `addr2line -e app ADDRESS` with a linked code address. Debug builds skip
+MIR optimization passes to preserve statement locations. Cranelift can still
+combine or remove instructions. Local variable information is not emitted.
 
 ## Core design
 

@@ -3,6 +3,8 @@
 //! links that object against the fixed runtime shim in `runtime_native.c`;
 //! no part of the Sang program is turned into C.
 
+mod dwarf;
+
 use super::cranelift_backend::{self, Backend};
 use super::error::{Error, Result};
 use super::mir::MirProgram;
@@ -52,6 +54,13 @@ fn object_symbol(name: &str) -> (String, Linkage) {
 
 /// Lowers the whole program into a relocatable object image.
 pub fn compile_object(program: &MirProgram) -> Result<Vec<u8>> {
+    compile_with_sources(program, &[])
+}
+
+pub(super) fn compile_with_sources(
+    program: &MirProgram,
+    sources: &[super::modules::DebugSource],
+) -> Result<Vec<u8>> {
     let mut flags = settings::builder();
     for (name, value) in [
         ("use_colocated_libcalls", "false"),
@@ -78,9 +87,12 @@ pub fn compile_object(program: &MirProgram) -> Result<Vec<u8>> {
     cranelift_backend::declare_externs(&mut module, &program.externs, &mut ids, Linkage::Import)?;
     let signatures =
         cranelift_backend::declare_program(&mut module, program, &mut ids, object_symbol)?;
-    cranelift_backend::compile_program(&mut module, program, &ids, &signatures)?;
-    module
-        .finish()
+    let lines = cranelift_backend::compile_program(&mut module, program, &ids, &signatures)?;
+    let mut product = module.finish();
+    if !sources.is_empty() {
+        dwarf::emit(&mut product, sources, &lines)?;
+    }
+    product
         .emit()
         .map_err(|e| Error::new(format!("native object emission failed: {e}")))
 }

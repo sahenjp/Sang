@@ -191,14 +191,20 @@ fn float_binary(
     }
 }
 
-pub fn compile_function<M: Backend>(
+pub struct FunctionLines {
+    pub id: FuncId,
+    /// Machine code offsets paired with byte offsets in the source.
+    pub rows: Vec<(u32, u32)>,
+}
+
+fn compile_function<M: Backend>(
     module: &mut M,
     function: &MirFunction,
     program: &MirProgram,
     func_id: FuncId,
     ids: &HashMap<String, FuncId>,
     sig: ir::Signature,
-) -> Result<()> {
+) -> Result<Option<FunctionLines>> {
     let structs = &program.structs;
     let mut ctx = module.make_context();
     ctx.func.signature = sig;
@@ -259,6 +265,9 @@ pub fn compile_function<M: Backend>(
             types::I64,
         );
 
+        if let Some(debug) = &function.debug {
+            builder.set_srcloc(ir::SourceLoc::new(debug.entry));
+        }
         builder.switch_to_block(prologue);
         for (&variable, &ty) in locals.iter().zip(&function.locals) {
             if ty.is_aggregate() {
@@ -291,7 +300,10 @@ pub fn compile_function<M: Backend>(
 
         for (block_index, mir_block) in function.blocks.iter().enumerate() {
             builder.switch_to_block(blocks[block_index]);
-            for inst in &mir_block.instructions {
+            for (index, inst) in mir_block.instructions.iter().enumerate() {
+                if let Some(debug) = &function.debug {
+                    builder.set_srcloc(ir::SourceLoc::new(debug.instructions[block_index][index]));
+                }
                 match inst {
                     MirInst::Struct { dst, fields } | MirInst::Variant { dst, fields, .. } => {
                         let words = structs.words(function.values[*dst]);
@@ -844,6 +856,9 @@ pub fn compile_function<M: Backend>(
                     prepared.insert(operand, divisor.clone());
                 }
             }
+            if let Some(debug) = &function.debug {
+                builder.set_srcloc(ir::SourceLoc::new(debug.terminators[block_index]));
+            }
             match mir_block
                 .terminator
                 .as_ref()
@@ -949,8 +964,28 @@ pub fn compile_function<M: Backend>(
     module
         .define_function(func_id, &mut ctx)
         .map_err(|e| Error::new(format!("Cranelift definition failed: {e}")))?;
+    let lines = if let Some(debug) = &function.debug {
+        let code = ctx
+            .compiled_code()
+            .ok_or_else(|| Error::new("missing compiled debug code"))?;
+        let mut rows = vec![(0, debug.entry)];
+        for loc in code.buffer.get_srclocs_sorted() {
+            let source = loc.loc.as_abs();
+            if source.is_default() || loc.start == loc.end {
+                continue;
+            }
+            if loc.start == 0 {
+                rows[0].1 = source.bits();
+            } else {
+                rows.push((loc.start, source.bits()));
+            }
+        }
+        Some(FunctionLines { id: func_id, rows })
+    } else {
+        None
+    };
     module.clear_context(&mut ctx);
-    Ok(())
+    Ok(lines)
 }
 
 /// Declares the runtime helpers every backend links against.
@@ -1056,13 +1091,16 @@ pub fn compile_program<M: Backend>(
     program: &MirProgram,
     ids: &HashMap<String, FuncId>,
     signatures: &[ir::Signature],
-) -> Result<()> {
+) -> Result<Vec<FunctionLines>> {
+    let mut lines = Vec::new();
     for (function, sig) in program.functions.iter().zip(signatures) {
         let id = ids
             .get(&function.name)
             .copied()
             .ok_or_else(|| Error::new("internal missing function declaration"))?;
-        compile_function(module, function, program, id, ids, sig.clone())?;
+        if let Some(info) = compile_function(module, function, program, id, ids, sig.clone())? {
+            lines.push(info);
+        }
     }
-    Ok(())
+    Ok(lines)
 }

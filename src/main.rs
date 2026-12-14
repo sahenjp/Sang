@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     process::{self, Command},
 };
-const USAGE: &str = "usage: sangc build FILE -o OUTPUT [--fast-math] | run FILE [--fast-math] | check [--json] FILE | patch FILE --fn NAME --code CODE | v2 run FILE | v2 check FILE [--canonical] | v2 build FILE -o OUTPUT [--canonical] | v2 fmt FILE | v2 inspect FILE | v2 patch FILE ID REV EXPR | v2 patch FILE --batch JSON_OR_PATH | --version";
+const USAGE: &str = "usage: sangc build FILE -o OUTPUT [--fast-math] | run FILE [--fast-math] | check [--json] FILE | patch FILE --fn NAME --code CODE | v2 run FILE | v2 check FILE [--canonical] | v2 build [-g|--debug] FILE -o OUTPUT [--canonical] | v2 fmt FILE | v2 inspect FILE | v2 patch FILE ID REV EXPR | v2 patch FILE --batch JSON_OR_PATH | --version";
 struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {

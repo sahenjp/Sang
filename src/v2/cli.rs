@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const USAGE: &str = "usage: sangc v2 run [--json] FILE [-- PROGRAM_ARGS...] | check [--json] FILE [--canonical] | build [--json] FILE -o OUTPUT [--canonical] | fmt FILE | inspect FILE | patch [--json] [--write] FILE ID REV REPLACEMENT | patch [--json] [--write] FILE --batch JSON_OR_PATH";
+pub const USAGE: &str = "usage: sangc v2 run [--json] FILE [-- PROGRAM_ARGS...] | check [--json] FILE [--canonical] | build [--json] [-g|--debug] FILE -o OUTPUT [--canonical] | fmt FILE | inspect FILE | patch [--json] [--write] FILE ID REV REPLACEMENT | patch [--json] [--write] FILE --batch JSON_OR_PATH";
 
 type CliResult<T> = std::result::Result<T, Diagnostic>;
 
@@ -34,9 +34,13 @@ pub fn analyze(source: &str) -> Result<Analysis> {
 }
 
 fn analyze_file(file: &str) -> CliResult<Project> {
+    analyze_with_debug(file, false)
+}
+
+fn analyze_with_debug(file: &str, debug: bool) -> CliResult<Project> {
     let source = fs::read_to_string(file)
         .map_err(|e| Diagnostic::new(file, "", Error::new(e.to_string())))?;
-    modules::load(file, source)
+    modules::load_for_build(file, source, debug)
 }
 
 struct Temp(PathBuf);
@@ -137,8 +141,8 @@ fn unique_staging_dir(parent: &Path) -> std::result::Result<PathBuf, String> {
     Err("could not create a unique build directory".into())
 }
 
-fn build(file: &str, output: &str, canonical: bool, json: bool) -> CliResult<()> {
-    let analysis = analyze_file(file)?;
+fn build(file: &str, output: &str, canonical: bool, json: bool, debug: bool) -> CliResult<()> {
+    let analysis = analyze_with_debug(file, debug)?;
     if canonical {
         require_canonical(file, &analysis)?;
     }
@@ -163,7 +167,7 @@ fn build(file: &str, output: &str, canonical: bool, json: bool) -> CliResult<()>
     let object_file = temp.0.join("program.o");
     let runtime_file = temp.0.join("runtime.c");
     let staged_output = temp.0.join("output");
-    let object = aot_native::compile_object(&analysis.mir)
+    let object = aot_native::compile_with_sources(&analysis.mir, &analysis.debug_sources)
         .map_err(|e| Diagnostic::new(file, &analysis.source, e))?;
     fs::write(&object_file, object).map_err(|e| format!("{}: {e}", object_file.display()))?;
     fs::write(&runtime_file, aot_native::RUNTIME_SOURCE)
@@ -351,7 +355,13 @@ fn patch(file: &str, requests: &[edit::BatchEdit], json: bool, write: bool) -> C
     Ok(0)
 }
 
-fn dispatch(args: &[String], canonical: bool, json: bool, write: bool) -> CliResult<i32> {
+fn dispatch(
+    args: &[String],
+    canonical: bool,
+    json: bool,
+    write: bool,
+    debug: bool,
+) -> CliResult<i32> {
     match args {
         [command, file] if command == "run" => run_file(file, &[], json)?,
         [command, file, sep, program_args @ ..] if command == "run" && sep == "--" => {
@@ -366,7 +376,7 @@ fn dispatch(args: &[String], canonical: bool, json: bool, write: bool) -> CliRes
                 .map_err(|e| Diagnostic::new(file, &analysis.source, e))?;
         }
         [command, file, flag, output] if command == "build" && flag == "-o" => {
-            build(file, output, canonical, json)?;
+            build(file, output, canonical, json, debug)?;
         }
         [command, file] if command == "fmt" && !json => {
             let analysis = analyze_file(file)?;
@@ -420,11 +430,20 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
     let mut canonical = false;
     let mut json = false;
     let mut write = false;
+    let mut debug = false;
     let mut rest = Vec::new();
     let mut compiler_args = true;
     let patch = args.first().is_some_and(|cmd| cmd == "patch");
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
+            "-o" if compiler_args && rest.first().is_some_and(|cmd| cmd == "build") => {
+                rest.push(arg.clone());
+                rest.extend(args.next().cloned());
+            }
+            "-g" | "--debug" if compiler_args && rest.first().is_some_and(|cmd| cmd == "build") => {
+                debug = true
+            }
             "--json" if compiler_args => json = true,
             "--write" if compiler_args && patch => write = true,
             "--canonical" if compiler_args => canonical = true,
@@ -442,7 +461,7 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
         [_, file, ..] => file.as_str(),
         _ => "",
     };
-    match dispatch(&rest, canonical, json, write) {
+    match dispatch(&rest, canonical, json, write, debug) {
         Err(e) if json || batch => {
             println!(
                 r#"{{"ok":false,"diagnostics":[{{{}}}]}}"#,

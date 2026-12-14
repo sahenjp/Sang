@@ -12,7 +12,14 @@ pub(super) struct Project {
     pub parsed: Parsed,
     pub hir: HirProgram,
     pub mir: MirProgram,
+    pub debug_sources: Vec<DebugSource>,
     pub inputs: Vec<PathBuf>,
+}
+
+pub(super) struct DebugSource {
+    pub path: PathBuf,
+    pub base: usize,
+    pub newlines: Vec<usize>,
 }
 
 struct Source {
@@ -50,6 +57,10 @@ struct Module {
 
 /// The entry text can be a format or patch preview. Never reload it from disk.
 pub(super) fn load(file: &str, text: String) -> Result<Project, Diagnostic> {
+    load_for_build(file, text, false)
+}
+
+pub(super) fn load_for_build(file: &str, text: String, debug: bool) -> Result<Project, Diagnostic> {
     let (entry, cst) = Source {
         path: file.into(),
         text,
@@ -115,7 +126,22 @@ pub(super) fn load(file: &str, text: String) -> Result<Project, Diagnostic> {
         modules[index].source.diagnostic(error)
     };
     let hir = hir::lower_modules(&programs).map_err(diagnose)?;
-    let mir = mir::build(&hir).map_err(diagnose)?;
+    let mir = mir::build_with_debug(&hir, debug).map_err(diagnose)?;
+    let mut debug_sources = Vec::new();
+    if debug {
+        for module in &modules {
+            let source = &module.source;
+            debug_sources.push(DebugSource {
+                path: fs::canonicalize(&source.path).map_err(|e| e.to_string())?,
+                base: source.base,
+                newlines: source
+                    .text
+                    .match_indices('\n')
+                    .map(|(i, _)| source.base + i)
+                    .collect(),
+            });
+        }
+    }
     let revision = super::edit::project_revision(modules.iter().map(|m| m.source.text.as_str()));
     let inputs = modules
         .iter()
@@ -123,6 +149,7 @@ pub(super) fn load(file: &str, text: String) -> Result<Project, Diagnostic> {
         .collect();
     let Module { source, program } = modules.swap_remove(0);
     Ok(Project {
+        debug_sources,
         revision,
         source: source.text,
         parsed: Parsed { program, cst },

@@ -916,6 +916,7 @@ mod tests {
 
     fn function(blocks: Vec<MirBlock>, values: Vec<Type>, locals: Vec<Type>) -> MirFunction {
         MirFunction {
+            debug: None,
             name: "main".to_owned(),
             params: Vec::new(),
             return_type: Type::I64,

@@ -28,6 +28,7 @@ pub struct MirProgram {
 
 #[derive(Clone, Debug)]
 pub struct MirFunction {
+    pub(crate) debug: Option<DebugLocations>,
     pub name: String,
     pub params: Vec<Type>,
     pub return_type: Type,
@@ -290,7 +291,17 @@ enum VarLoc {
     Local(LocalId),
 }
 
+/// Byte offsets in the combined module source space, indexed like the MIR.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DebugLocations {
+    pub entry: u32,
+    pub instructions: Vec<Vec<u32>>,
+    pub terminators: Vec<u32>,
+}
+
 struct Builder<'a> {
+    debug: Option<DebugLocations>,
+    location: u32,
     values: Vec<Type>,
     locals: Vec<Type>,
     blocks: Vec<MirBlock>,
@@ -312,6 +323,8 @@ impl Builder<'_> {
         effects: &'a [EffectInfo],
     ) -> Builder<'a> {
         Builder {
+            debug: None,
+            location: 0,
             values: Vec::new(),
             locals: Vec::new(),
             blocks: Vec::new(),
@@ -363,6 +376,10 @@ impl Builder<'_> {
     }
 
     fn block(&mut self) -> BlockId {
+        if let Some(debug) = &mut self.debug {
+            debug.instructions.push(Vec::new());
+            debug.terminators.push(self.location);
+        }
         self.blocks.push(MirBlock {
             params: Vec::new(),
             instructions: Vec::new(),
@@ -372,12 +389,18 @@ impl Builder<'_> {
     }
 
     fn inst(&mut self, block: BlockId, inst: MirInst) {
+        if let Some(debug) = &mut self.debug {
+            debug.instructions[block].push(self.location);
+        }
         if let Some(block) = self.blocks.get_mut(block) {
             block.instructions.push(inst);
         }
     }
 
     fn terminate(&mut self, block: BlockId, terminator: Terminator) -> Result<()> {
+        if let Some(debug) = &mut self.debug {
+            debug.terminators[block] = self.location;
+        }
         let block = self
             .blocks
             .get_mut(block)
@@ -503,9 +526,9 @@ impl Builder<'_> {
 
     // An early return must leave the success continuation's stack intact.
     fn emit_cleanups(&mut self, block: BlockId, start: usize) {
-        self.blocks[block]
-            .instructions
-            .extend(self.cleanups[start..].iter().rev().cloned());
+        for index in (start..self.cleanups.len()).rev() {
+            self.inst(block, self.cleanups[index].clone());
+        }
     }
 
     fn lower_block(
@@ -516,11 +539,22 @@ impl Builder<'_> {
     ) -> Result<(Option<ValueId>, BlockId)> {
         let mut introduced = Vec::new();
         let scope = self.cleanups.len();
+        let outer = self.location;
         for statement in &block.statements {
+            self.location = match statement {
+                HirStmt::Let(s) => s.span.start,
+                HirStmt::Assign(s) => s.span.start,
+                HirStmt::IndexAssign(s) => s.span.start,
+                HirStmt::For(s) => s.span.start,
+                HirStmt::While(e, _) | HirStmt::Eval(e) | HirStmt::FrameStore { value: e, .. } => {
+                    e.span.start
+                }
+            } as u32;
             current = self.lower_stmt(statement, current, env, &mut introduced)?;
         }
         let (tail, mut end) = match &block.tail {
             Some(tail) => {
+                self.location = tail.span.start as u32;
                 let (value, end) = self.lower_expr(tail, current, env)?;
                 (Some(value), end)
             }
@@ -532,6 +566,7 @@ impl Builder<'_> {
             env.remove(&name);
         }
         end = self.ensure_open(end)?;
+        self.location = outer;
         Ok((tail, end))
     }
 
@@ -1478,6 +1513,10 @@ fn keep_name(ty: Type) -> String {
 }
 
 pub fn build(hir: &HirProgram) -> Result<MirProgram> {
+    build_with_debug(hir, false)
+}
+
+pub(super) fn build_with_debug(hir: &HirProgram, debug: bool) -> Result<MirProgram> {
     let abortable: std::collections::HashSet<String> = hir
         .functions
         .iter()
@@ -1508,7 +1547,7 @@ pub fn build(hir: &HirProgram) -> Result<MirProgram> {
     }
     let mut functions = Vec::new();
     for function in &hir.functions {
-        let mir = build_function(function, &abortable, &hir.effects, regions)?;
+        let mir = lower_function(function, &abortable, &hir.effects, regions, debug)?;
         if regions {
             for &ty in &mir.locals {
                 if ty == Type::CStr || ty.is_aggregate() {
@@ -1531,6 +1570,10 @@ pub fn build(hir: &HirProgram) -> Result<MirProgram> {
         structs,
     };
     validate(&program)?;
+    // Fusion and SSA rewrites discard instruction identity and source offsets.
+    if debug {
+        return Ok(program);
+    }
     // First check ownership and SSA on the source program, including uses
     // that element forwarding can subsequently eliminate.
     let recursive = opt::recursive_functions(&program);
@@ -1558,7 +1601,24 @@ fn build_function(
     effects: &[EffectInfo],
     regions: bool,
 ) -> Result<MirFunction> {
+    lower_function(function, abortable, effects, regions, false)
+}
+
+fn lower_function(
+    function: &HirFunction,
+    abortable: &std::collections::HashSet<String>,
+    effects: &[EffectInfo],
+    regions: bool,
+    debug: bool,
+) -> Result<MirFunction> {
     let mut builder = Builder::new(abortable, effects);
+    builder.location = function.span.start as u32;
+    if debug && !function.span.is_empty() {
+        builder.debug = Some(DebugLocations {
+            entry: builder.location,
+            ..Default::default()
+        });
+    }
     builder.string_regions = regions;
     let entry = builder.block();
     // Every function can be left by an unwinding handler abort; only calls to
@@ -1578,8 +1638,12 @@ fn build_function(
     }
     let (result, end) = builder.lower_block(&function.body, entry, &mut env)?;
     let result = result.ok_or_else(|| Error::new("internal function body without result"))?;
+    if let Some(tail) = &function.body.tail {
+        builder.location = tail.span.start as u32;
+    }
     builder.terminate(end, Terminator::Return { value: result })?;
     Ok(MirFunction {
+        debug: builder.debug,
         name: function.name.clone(),
         params,
         return_type: function.return_type,

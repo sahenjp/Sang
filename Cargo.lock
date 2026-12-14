@@ -418,6 +418,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
+ "gimli",
 ]
 
 [[package]]
