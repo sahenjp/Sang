@@ -97,6 +97,15 @@ pub enum MirInst {
         left: ValueId,
         right: ValueId,
     },
+    FuncAddr {
+        dst: ValueId,
+        function: String,
+    },
+    CallIndirect {
+        dst: ValueId,
+        callee: ValueId,
+        args: Vec<ValueId>,
+    },
     Call {
         dst: ValueId,
         function: String,
@@ -208,6 +217,8 @@ impl MirInst {
             | MirInst::CStr { dst, .. }
             | MirInst::Unary { dst, .. }
             | MirInst::Binary { dst, .. }
+            | MirInst::FuncAddr { dst, .. }
+            | MirInst::CallIndirect { dst, .. }
             | MirInst::Call { dst, .. }
             | MirInst::LocalGet { dst, .. }
             | MirInst::BufferAlloc { dst, .. }
@@ -1047,6 +1058,21 @@ impl Builder<'_> {
             .map(|op| op.dispatch.clone()))
     }
 
+    fn lower_call_args(
+        &mut self,
+        args: &[HirExpr],
+        mut end: BlockId,
+        env: &mut HashMap<String, VarLoc>,
+    ) -> Result<(Vec<ValueId>, BlockId)> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            let (value, next) = self.lower_expr(arg, end, env)?;
+            values.push(value);
+            end = next;
+        }
+        Ok((values, end))
+    }
+
     fn lower_expr(
         &mut self,
         expr: &HirExpr,
@@ -1265,14 +1291,26 @@ impl Builder<'_> {
                     Ok((dst, end))
                 }
             }
+            HirExprKind::FuncAddr(function) => {
+                let dst = self.value(expr.ty);
+                self.inst(
+                    current,
+                    MirInst::FuncAddr {
+                        dst,
+                        function: function.clone(),
+                    },
+                );
+                Ok((dst, current))
+            }
+            HirExprKind::CallIndirect(callee, args) => {
+                let (callee, end) = self.lower_expr(callee, current, env)?;
+                let (args, end) = self.lower_call_args(args, end, env)?;
+                let dst = self.value(expr.ty);
+                self.inst(end, MirInst::CallIndirect { dst, callee, args });
+                Ok((dst, end))
+            }
             HirExprKind::Call(function, args) => {
-                let mut values = Vec::new();
-                let mut end = current;
-                for arg in args {
-                    let (value, next) = self.lower_expr(arg, end, env)?;
-                    values.push(value);
-                    end = next;
-                }
+                let (values, end) = self.lower_call_args(args, current, env)?;
                 let dst = self.value(expr.ty);
                 self.inst(
                     end,
@@ -1766,14 +1804,43 @@ fn validate(program: &MirProgram) -> Result<()> {
                             return Err(Error::new("internal MIR binary type mismatch"));
                         }
                     }
-                    MirInst::Call {
-                        function: callee,
-                        args,
+                    MirInst::FuncAddr {
+                        function: name,
                         dst,
                     } => {
-                        let signature = signatures
-                            .get(callee.as_str())
-                            .ok_or_else(|| Error::new("internal MIR call to missing function"))?;
+                        let signature = program
+                            .structs
+                            .function_signature(value_type(*dst)?)
+                            .ok_or_else(|| {
+                                Error::new("internal MIR invalid function pointer type")
+                            })?;
+                        if program.externs.contains_key(name)
+                            || program.structs.runtime.contains_key(name)
+                            || signatures.get(name.as_str()) != Some(signature)
+                        {
+                            return Err(Error::new(
+                                "internal MIR function address signature mismatch",
+                            ));
+                        }
+                    }
+                    MirInst::Call { args, dst, .. } | MirInst::CallIndirect { args, dst, .. } => {
+                        let signature = match inst {
+                            MirInst::Call {
+                                function: callee, ..
+                            } => signatures.get(callee.as_str()).ok_or_else(|| {
+                                Error::new("internal MIR call to missing function")
+                            })?,
+                            MirInst::CallIndirect { callee, .. } => {
+                                check_use(*callee)?;
+                                program
+                                    .structs
+                                    .function_signature(value_type(*callee)?)
+                                    .ok_or_else(|| {
+                                        Error::new("internal MIR call through non-function")
+                                    })?
+                            }
+                            _ => unreachable!(),
+                        };
                         if value_type(*dst)? != signature.result {
                             return Err(Error::new("internal MIR call return type mismatch"));
                         }

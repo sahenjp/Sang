@@ -1,0 +1,10 @@
+fn inc(x i64) i64 { x + 1 }
+
+fn apply<T>(f fn(T) T, x T) T { f(x) }
+
+fn main() i64 {
+    let add = |x i64, y i64| x + y
+    let step fn(i64) i64 = inc
+    let twice = fn(x i64) i64 { x * 2 }
+    add(apply(step, 19), apply(twice, 11))
+}

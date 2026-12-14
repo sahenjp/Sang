@@ -55,7 +55,8 @@ pub trait Backend: Module {
 
 pub fn cl_type(ty: Type) -> ir::Type {
     match ty {
-        Type::Struct(_)
+        Type::Fn(_)
+        | Type::Struct(_)
         | Type::Enum(_)
         | Type::I64
         | Type::Buffer
@@ -68,17 +69,20 @@ pub fn cl_type(ty: Type) -> ir::Type {
 }
 
 pub fn signature<M: Module>(module: &M, function: &MirFunction) -> ir::Signature {
+    sang_signature(module, &function.params, function.return_type)
+}
+
+fn sang_signature<M: Module>(module: &M, params: &[Type], result: Type) -> ir::Signature {
     let mut sig = module.make_signature();
-    for ty in &function.params {
+    for ty in params {
         sig.params.push(AbiParam::new(cl_type(*ty)));
     }
     sig.params.push(AbiParam::new(types::I64));
-    if function.return_type.is_aggregate() {
+    if result.is_aggregate() {
         // The caller owns the result slot. No address into a callee frame escapes.
         sig.params.push(AbiParam::new(types::I64));
     } else {
-        sig.returns
-            .push(AbiParam::new(cl_type(function.return_type)));
+        sig.returns.push(AbiParam::new(cl_type(result)));
     }
     sig
 }
@@ -89,7 +93,7 @@ fn frame_cost(function: &MirFunction, structs: &Structs) -> i64 {
         .iter()
         .flat_map(|block| block.instructions.iter())
         .map(|inst| match inst {
-            MirInst::Call { args, dst, .. } => {
+            MirInst::Call { args, dst, .. } | MirInst::CallIndirect { args, dst, .. } => {
                 args.len() + 1 + usize::from(function.values[*dst].is_aggregate())
             }
             MirInst::EffectDispatch { args, .. } => args.len() + 2,
@@ -445,6 +449,39 @@ pub fn compile_function<M: Backend>(
                             BinOp::Ge => builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, a, b),
                         };
                         values.insert(*dst, v);
+                    }
+                    MirInst::FuncAddr {
+                        dst,
+                        function: name,
+                    } => {
+                        let id = ids
+                            .get(name)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unknown function address"))?;
+                        let reference = module.declare_func_in_func(id, builder.func);
+                        values.insert(*dst, builder.ins().func_addr(types::I64, reference));
+                    }
+                    MirInst::CallIndirect { dst, callee, args } => {
+                        let signature = structs
+                            .function_signature(function.values[*callee])
+                            .ok_or_else(|| {
+                                Error::new("internal invalid indirect call signature")
+                            })?;
+                        let sig = builder.import_signature(sang_signature(
+                            module,
+                            &signature.params,
+                            signature.result,
+                        ));
+                        let mut call_args = args.iter().map(|arg| values[arg]).collect::<Vec<_>>();
+                        call_args.push(fuel);
+                        let slot = signature.result.is_aggregate().then(|| {
+                            let slot =
+                                aggregate_slot(&mut builder, structs.words(signature.result));
+                            call_args.push(slot);
+                            slot
+                        });
+                        let call = builder.ins().call_indirect(sig, values[callee], &call_args);
+                        values.insert(*dst, slot.unwrap_or_else(|| builder.inst_results(call)[0]));
                     }
                     MirInst::Call {
                         dst,

@@ -556,6 +556,12 @@ fn inst_uses(inst: &MirInst, reads: &mut impl FnMut(ValueId)) {
             reads(*left);
             reads(*right);
         }
+        MirInst::CallIndirect { callee, args, .. } => {
+            reads(*callee);
+            for arg in args {
+                reads(*arg);
+            }
+        }
         MirInst::Call { args, .. } => {
             for arg in args {
                 reads(*arg);
@@ -598,7 +604,8 @@ fn inst_uses(inst: &MirInst, reads: &mut impl FnMut(ValueId)) {
             reads(*frame);
             reads(*value);
         }
-        MirInst::CStr { .. }
+        MirInst::FuncAddr { .. }
+        | MirInst::CStr { .. }
         | MirInst::Const { .. }
         | MirInst::FloatConst { .. }
         | MirInst::LocalGet { .. }

@@ -154,7 +154,14 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
             collect_expr_semicolons(left, insert);
             collect_expr_semicolons(right, insert);
         }
-        ExprKind::Call(_, _, args) | ExprKind::Variant(_, _, _, args) => {
+        ExprKind::Lambda(_, _, body) => collect_block_semicolons(body, insert),
+        ExprKind::Invoke(callee, args) => {
+            collect_expr_semicolons(callee, insert);
+            for arg in args {
+                collect_expr_semicolons(arg, insert);
+            }
+        }
+        ExprKind::Call(_, _, args, _) | ExprKind::Variant(_, _, _, args) => {
             for arg in args {
                 collect_expr_semicolons(arg, insert);
             }
@@ -226,7 +233,15 @@ fn generic_angles(tokens: &[Token]) -> std::collections::HashSet<usize> {
                         break;
                     }
                 }
-                TokenKind::Ident | TokenKind::I64Ty | TokenKind::F64Ty | TokenKind::Comma => {}
+                TokenKind::Ident
+                | TokenKind::I64Ty
+                | TokenKind::F64Ty
+                | TokenKind::Comma
+                | TokenKind::Fn
+                | TokenKind::LParen
+                | TokenKind::RParen
+                | TokenKind::LBracket
+                | TokenKind::RBracket => {}
                 kind if kind.is_trivia() => {}
                 _ => break,
             }
@@ -250,6 +265,7 @@ fn generic_angles(tokens: &[Token]) -> std::collections::HashSet<usize> {
                     | TokenKind::Gt
                     | TokenKind::RBrace
                     | TokenKind::LBracket
+                    | TokenKind::Pipe
                     | TokenKind::Semicolon
             )
         ) {
@@ -399,6 +415,7 @@ pub fn format(parsed: &Parsed) -> String {
     let mut depth = 0usize;
     let mut previous: Option<TokenKind> = None;
     let mut newline_before = false;
+    let mut in_lambda_params = false;
     let tokens = &cst.tokens;
     for (index, token) in tokens.iter().enumerate() {
         if token.kind == TokenKind::Whitespace {
@@ -472,6 +489,14 @@ pub fn format(parsed: &Parsed) -> String {
                 out.push_str(&token.text);
                 out.push(' ');
             }
+            TokenKind::Pipe => {
+                indent(&mut out, depth);
+                out.push('|');
+                if in_lambda_params {
+                    out.push(' ');
+                }
+                in_lambda_params = !in_lambda_params;
+            }
             TokenKind::LParen | TokenKind::RParen | TokenKind::RBracket => {
                 indent(&mut out, depth);
                 out.push_str(&token.text);
@@ -513,6 +538,7 @@ pub fn format(parsed: &Parsed) -> String {
                         previous,
                         None | Some(
                             TokenKind::LParen
+                                | TokenKind::Pipe
                                 | TokenKind::LBrace
                                 | TokenKind::LBracket
                                 | TokenKind::Comma
@@ -587,6 +613,7 @@ pub fn format(parsed: &Parsed) -> String {
                         | Some(TokenKind::Comma)
                         | Some(TokenKind::Dot)
                         | Some(TokenKind::Question)
+                        | Some(TokenKind::LParen)
                         | Some(TokenKind::RParen)
                         | Some(TokenKind::RBracket)
                         | Some(TokenKind::Plus)

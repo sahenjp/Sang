@@ -99,6 +99,7 @@ pub enum ParamType {
     I64,
     F64,
     SliceI64,
+    Fn(Vec<ParamType>, Box<ParamType>),
     /// A plain name: a declared type, or a generic parameter in scope.
     Named(String),
     /// A generic instantiation such as `Box<i64>` or `Maybe<T>`.
@@ -224,8 +225,11 @@ pub enum ExprKind {
     Var(String),
     Unary(UnaryOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
-    /// A call, optionally preceded by explicit type arguments.
-    Call(String, Vec<ParamType>, Vec<Expr>),
+    /// For a receiver call, the first argument is the receiver and the
+    /// final span identifies the possible function-valued field.
+    Call(String, Vec<ParamType>, Vec<Expr>, Option<Range<usize>>),
+    Invoke(Box<Expr>, Vec<Expr>),
+    Lambda(Vec<Param>, Option<ParamType>, Box<Block>),
     If(Box<Expr>, Box<Block>, Box<Block>),
     Index(Box<Expr>, Box<Expr>),
     /// `perform Fail::fail(code)`.
@@ -310,6 +314,7 @@ pub enum NodeKind {
     UnaryExpr,
     BinaryExpr,
     CallExpr,
+    LambdaExpr,
     IfExpr,
     IndexExpr,
     ParenExpr,
@@ -527,7 +532,12 @@ fn missing_semicolons_in_expr(expr: &Expr) -> usize {
         ExprKind::Binary(_, left, right) => {
             missing_semicolons_in_expr(left).saturating_add(missing_semicolons_in_expr(right))
         }
-        ExprKind::Call(_, _, args) | ExprKind::Variant(_, _, _, args) => {
+        ExprKind::Lambda(_, _, body) => missing_semicolons_in_block(body),
+        ExprKind::Invoke(callee, args) => {
+            missing_semicolons_in_expr(callee)
+                + args.iter().map(missing_semicolons_in_expr).sum::<usize>()
+        }
+        ExprKind::Call(_, _, args, _) | ExprKind::Variant(_, _, _, args) => {
             args.iter().map(missing_semicolons_in_expr).sum()
         }
         ExprKind::Match(value, arms) => {
@@ -737,6 +747,28 @@ impl<'a> Parser<'a> {
     }
 
     fn param_type(&mut self) -> Result<(ParamType, Range<usize>)> {
+        if self.depth > 256 {
+            return Err(Error::new("type nesting exceeds 256 levels"));
+        }
+        self.depth += 1;
+        let result = self.parse_type();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_type(&mut self) -> Result<(ParamType, Range<usize>)> {
+        if self.at(TokenKind::Fn) {
+            let start = self.expect(TokenKind::Fn, "fn")?.span.start;
+            if !self.at(TokenKind::LParen) {
+                return Err(Error::at(
+                    "expected ( after fn",
+                    start..self.last_significant_end,
+                ));
+            }
+            let params = self.paren_items(|p| Ok(p.param_type()?.0))?;
+            let (result, span) = self.param_type()?;
+            return Ok((ParamType::Fn(params, Box::new(result)), start..span.end));
+        }
         if self.at(TokenKind::Ident) {
             let (name, span) = self.expect_ident()?;
             if self.at(TokenKind::Lt) {
@@ -953,9 +985,13 @@ impl<'a> Parser<'a> {
     /// `(a, b i64)` shared by function declarations and effect operations.
     fn parameter_list(&mut self) -> Result<Vec<Param>> {
         self.expect(TokenKind::LParen, "(")?;
+        self.parameters_until(TokenKind::RParen, ")")
+    }
+
+    fn parameters_until(&mut self, close: TokenKind, label: &str) -> Result<Vec<Param>> {
         self.start(NodeKind::ParamList);
         let mut params = Vec::new();
-        if !self.at(TokenKind::RParen) {
+        if !self.at(close) {
             loop {
                 self.start(NodeKind::Param);
                 let (first_name, first_span) = self.expect_ident()?;
@@ -977,14 +1013,14 @@ impl<'a> Parser<'a> {
                 if !self.eat(TokenKind::Comma) {
                     break;
                 }
-                if self.at(TokenKind::RParen) {
+                if self.at(close) {
                     let span = self.significant_span().unwrap_or_else(|| type_span.clone());
                     return Err(Error::at("trailing comma in parameter list", span));
                 }
             }
         }
         self.complete();
-        self.expect(TokenKind::RParen, ")")?;
+        self.expect(close, label)?;
         Ok(params)
     }
 
@@ -1482,12 +1518,29 @@ impl<'a> Parser<'a> {
         let mut depth = self.depth;
         while matches!(
             self.significant_kind(0),
-            Some(TokenKind::Question | TokenKind::Dot | TokenKind::LBracket)
+            Some(TokenKind::Question | TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen)
         ) {
             if depth > 256 {
                 return Err(Error::new("expression nesting exceeds 256 levels"));
             }
             depth += 1;
+            if self.at(TokenKind::LParen) {
+                // Preserve a parenthesized expression starting the next statement.
+                if self.tokens[self.pos..self.significant_index(0).unwrap()]
+                    .iter()
+                    .any(|t| t.text.contains(['\n', '\r']))
+                {
+                    break;
+                }
+                self.start_at(base_checkpoint, NodeKind::CallExpr);
+                let args = self.call_args()?;
+                expr = Expr {
+                    span: expr.span.start..self.last_significant_end,
+                    kind: ExprKind::Invoke(Box::new(expr), args),
+                };
+                self.complete();
+                continue;
+            }
             if self.eat(TokenKind::Question) {
                 self.start_at(base_checkpoint, NodeKind::TryExpr);
                 expr = Expr {
@@ -1500,9 +1553,16 @@ impl<'a> Parser<'a> {
             if self.eat(TokenKind::Dot) {
                 let (name, field_span) = self.expect_ident()?;
                 let span = expr.span.start..field_span.end;
-                // Receiver calls are ordinary calls with the receiver evaluated first.
+                // Resolve field calls and receiver sugar after type checking the receiver.
                 if self.at(TokenKind::LParen) {
-                    expr = self.call_body(base_checkpoint, name, span, Vec::new(), vec![expr])?;
+                    self.start_at(base_checkpoint, NodeKind::CallExpr);
+                    let mut args = vec![expr];
+                    args.extend(self.call_args()?);
+                    expr = Expr {
+                        span: span.start..self.last_significant_end,
+                        kind: ExprKind::Call(name, Vec::new(), args, Some(field_span)),
+                    };
+                    self.complete();
                     continue;
                 }
                 self.start_at(base_checkpoint, NodeKind::FieldExpr);
@@ -1563,7 +1623,15 @@ impl<'a> Parser<'a> {
                                 });
                         }
                     }
-                    TokenKind::Ident | TokenKind::I64Ty | TokenKind::F64Ty | TokenKind::Comma => {}
+                    TokenKind::Ident
+                    | TokenKind::I64Ty
+                    | TokenKind::F64Ty
+                    | TokenKind::Comma
+                    | TokenKind::Fn
+                    | TokenKind::LParen
+                    | TokenKind::RParen
+                    | TokenKind::LBracket
+                    | TokenKind::RBracket => {}
                     _ => return false,
                 }
             }
@@ -1616,20 +1684,25 @@ impl<'a> Parser<'a> {
         name: String,
         name_span: Range<usize>,
         type_args: Vec<ParamType>,
-        mut args: Vec<Expr>,
     ) -> Result<Expr> {
         self.start_at(checkpoint, NodeKind::CallExpr);
+        let args = self.call_args()?;
+        self.complete();
+        Ok(Expr {
+            kind: ExprKind::Call(name, type_args, args, None),
+            span: name_span.start..self.last_significant_end,
+        })
+    }
+
+    fn call_args(&mut self) -> Result<Vec<Expr>> {
+        let mut args = Vec::new();
         self.expect(TokenKind::LParen, "(")?;
         if !self.at(TokenKind::RParen) {
             loop {
                 args.push(self.expr(0, false)?);
                 if self.eat(TokenKind::Comma) {
                     if self.at(TokenKind::RParen) {
-                        let span = self.significant_span().unwrap_or(
-                            args.last()
-                                .map(|e| e.span.clone())
-                                .unwrap_or(name_span.clone()),
-                        );
+                        let span = self.significant_span().unwrap();
                         return Err(Error::at("trailing comma in call", span));
                     }
                 } else {
@@ -1637,13 +1710,8 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let close = self.expect(TokenKind::RParen, ")")?.clone();
-        let span = name_span.start..close.span.end;
-        self.complete();
-        Ok(Expr {
-            kind: ExprKind::Call(name, type_args, args),
-            span,
-        })
+        self.expect(TokenKind::RParen, ")")?;
+        Ok(args)
     }
 
     fn variant_body(
@@ -1661,6 +1729,31 @@ impl<'a> Parser<'a> {
         Ok(Expr {
             kind: ExprKind::Variant(name, type_args, variant, args),
             span: name_span.start..self.last_significant_end,
+        })
+    }
+
+    fn lambda(&mut self, before_block: bool) -> Result<Expr> {
+        self.start(NodeKind::LambdaExpr);
+        let start = self.significant_span().unwrap().start;
+        let (params, result, body) = if self.eat(TokenKind::Fn) {
+            let params = self.parameter_list()?;
+            let result = self.param_type()?.0;
+            (params, Some(result), self.block()?)
+        } else {
+            self.expect(TokenKind::Pipe, "|")?;
+            let params = self.parameters_until(TokenKind::Pipe, "|")?;
+            let tail = self.expr(0, before_block)?;
+            let body = Block {
+                statements: Vec::new(),
+                span: tail.span.clone(),
+                tail: Some(tail),
+            };
+            (params, None, body)
+        };
+        self.complete();
+        Ok(Expr {
+            kind: ExprKind::Lambda(params, result, Box::new(body)),
+            span: start..self.last_significant_end,
         })
     }
 
@@ -1710,7 +1803,7 @@ impl<'a> Parser<'a> {
                         return self.struct_body(checkpoint, name, name_span, type_args);
                     }
                     if self.at(TokenKind::LParen) {
-                        return self.call_body(checkpoint, name, name_span, type_args, Vec::new());
+                        return self.call_body(checkpoint, name, name_span, type_args);
                     }
                     let span = self
                         .significant_span()
@@ -1733,7 +1826,7 @@ impl<'a> Parser<'a> {
                 }
                 if self.significant_kind(1) == Some(TokenKind::LParen) {
                     let (name, name_span) = self.expect_ident()?;
-                    return self.call_body(checkpoint, name, name_span, Vec::new(), Vec::new());
+                    return self.call_body(checkpoint, name, name_span, Vec::new());
                 }
                 self.start(NodeKind::Variable);
                 let (name, span) = self.expect_ident()?;
@@ -1754,6 +1847,7 @@ impl<'a> Parser<'a> {
                     span: open.span.start..close.span.end,
                 })
             }
+            Some(TokenKind::Pipe | TokenKind::Fn) => self.lambda(before_block),
             Some(TokenKind::If) => self.if_expr(),
             Some(TokenKind::Match) => self.match_expr(),
             Some(TokenKind::Perform) => self.perform_expr(),

@@ -9,6 +9,7 @@ pub enum TokenKind {
     Float,
     Quoted,
     Fn,
+    Pipe,
     Struct,
     Enum,
     Match,
@@ -244,6 +245,7 @@ pub fn lex(source: &str) -> Vec<Token> {
                     TokenKind::PercentEq
                 }
                 '%' => TokenKind::Percent,
+                '|' => TokenKind::Pipe,
                 '=' if rest.starts_with("=>") => {
                     end += 1;
                     TokenKind::FatArrow

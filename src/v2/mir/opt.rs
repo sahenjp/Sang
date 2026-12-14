@@ -743,6 +743,7 @@ fn has_side_effect(inst: &MirInst) -> bool {
         inst,
         MirInst::Const { .. }
             | MirInst::FloatConst { .. }
+            | MirInst::FuncAddr { .. }
             | MirInst::CStr { .. }
             | MirInst::Unary { .. }
             | MirInst::Binary { .. }
@@ -815,6 +816,12 @@ fn inst_uses(inst: &MirInst, f: &mut impl FnMut(ValueId)) {
             f(*left);
             f(*right);
         }
+        MirInst::CallIndirect { callee, args, .. } => {
+            f(*callee);
+            for arg in args {
+                f(*arg);
+            }
+        }
         MirInst::Call { args, .. } => {
             for arg in args {
                 f(*arg);
@@ -865,6 +872,7 @@ fn inst_uses(inst: &MirInst, f: &mut impl FnMut(ValueId)) {
         }
         MirInst::Const { .. }
         | MirInst::FloatConst { .. }
+        | MirInst::FuncAddr { .. }
         | MirInst::CStr { .. }
         | MirInst::LocalGet { .. }
         | MirInst::EffectFind { .. }
@@ -886,6 +894,8 @@ fn for_each_destination(inst: &mut MirInst, f: &mut impl FnMut(&mut ValueId)) {
         | MirInst::FloatConst { dst, .. }
         | MirInst::Unary { dst, .. }
         | MirInst::Binary { dst, .. }
+        | MirInst::FuncAddr { dst, .. }
+        | MirInst::CallIndirect { dst, .. }
         | MirInst::Call { dst, .. }
         | MirInst::LocalGet { dst, .. }
         | MirInst::BufferAlloc { dst, .. }
@@ -925,6 +935,12 @@ fn for_each_use(inst: &mut MirInst, f: &mut impl FnMut(&mut ValueId)) {
         MirInst::Binary { left, right, .. } => {
             f(left);
             f(right);
+        }
+        MirInst::CallIndirect { callee, args, .. } => {
+            f(callee);
+            for arg in args {
+                f(arg);
+            }
         }
         MirInst::Call { args, .. } => {
             for arg in args.iter_mut() {
@@ -975,6 +991,7 @@ fn for_each_use(inst: &mut MirInst, f: &mut impl FnMut(&mut ValueId)) {
         }
         MirInst::Const { .. }
         | MirInst::FloatConst { .. }
+        | MirInst::FuncAddr { .. }
         | MirInst::CStr { .. }
         | MirInst::LocalGet { .. }
         | MirInst::EffectFind { .. }
@@ -994,11 +1011,13 @@ fn for_each_local(inst: &mut MirInst, f: &mut impl FnMut(&mut super::LocalId)) {
         | MirInst::Payload { .. }
         | MirInst::Struct { .. }
         | MirInst::FieldGet { .. }
+        | MirInst::FuncAddr { .. }
         | MirInst::CStr { .. }
         | MirInst::Const { .. }
         | MirInst::FloatConst { .. }
         | MirInst::Unary { .. }
         | MirInst::Binary { .. }
+        | MirInst::CallIndirect { .. }
         | MirInst::Call { .. }
         | MirInst::BufferAlloc { .. }
         | MirInst::BufferLen { .. }

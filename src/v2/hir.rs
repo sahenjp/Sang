@@ -10,6 +10,8 @@ use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
+    /// Index into the program's interned function signatures.
+    Fn(usize),
     Struct(usize),
     Enum(usize),
     I64,
@@ -49,6 +51,7 @@ impl Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Type::Fn(id) => write!(f, "fn #{id}"),
             Type::Enum(id) => write!(f, "enum #{id}"),
             Type::Struct(id) => write!(f, "struct #{id}"),
             Type::I64 => f.write_str("i64"),
@@ -102,6 +105,7 @@ const MAX_FUNCTION_INSTANCES: usize = 256;
 #[derive(Clone, Debug, Default)]
 pub struct Structs {
     pub layouts: Vec<Layout>,
+    fn_types: Vec<Signature>,
     // Runtime calls use ordinary HIR/MIR calls, with concrete result layouts.
     pub(crate) runtime: BTreeMap<String, Signature>,
     builtin_result: bool,
@@ -251,8 +255,30 @@ impl Structs {
         }
     }
 
+    fn function_type(&mut self, signature: Signature) -> Type {
+        if let Some(index) = self.fn_types.iter().position(|sig| *sig == signature) {
+            return Type::Fn(index);
+        }
+        self.fn_types.push(signature);
+        Type::Fn(self.fn_types.len() - 1)
+    }
+
+    pub(super) fn function_signature(&self, ty: Type) -> Option<&Signature> {
+        let Type::Fn(index) = ty else { return None };
+        self.fn_types.get(index)
+    }
+
     pub fn type_name(&self, ty: Type) -> String {
         match ty {
+            Type::Fn(index) => {
+                let sig = &self.fn_types[index];
+                let params = sig
+                    .params
+                    .iter()
+                    .map(|ty| self.type_name(*ty))
+                    .collect::<Vec<_>>();
+                format!("fn({}) {}", params.join(", "), self.type_name(sig.result))
+            }
             Type::Struct(id) | Type::Enum(id) => self.layouts[id].name.clone(),
             Type::CStr => "str".to_owned(),
             _ => ty.to_string(),
@@ -291,6 +317,17 @@ impl Structs {
         span: Range<usize>,
     ) -> Result<Type> {
         match ty {
+            ParamType::Fn(params, result) => {
+                let params = params
+                    .iter()
+                    .map(|ty| self.resolve(ty, subst, span.clone()))
+                    .collect::<Result<Vec<_>>>()?;
+                let result = self.resolve(result, subst, span.clone())?;
+                if result == Type::Slice {
+                    return Err(Error::at("cannot return a borrowed slice", span));
+                }
+                Ok(self.function_type(Signature { params, result }))
+            }
             ParamType::I64 => Ok(Type::I64),
             ParamType::F64 => Ok(Type::F64),
             ParamType::SliceI64 => Ok(Type::Slice),
@@ -616,6 +653,10 @@ impl Structs {
     /// A member still waiting on a declaration that has no layout yet.
     fn mentions_unresolved(&self, ty: &ParamType, names: &HashSet<String>) -> bool {
         match ty {
+            ParamType::Fn(params, result) => params
+                .iter()
+                .chain([result.as_ref()])
+                .any(|ty| self.mentions_unresolved(ty, names)),
             ParamType::Named(name) => names.contains(name.as_str()) && !self.ids.contains_key(name),
             ParamType::Apply(_, args) => {
                 args.iter().any(|arg| self.mentions_unresolved(arg, names))
@@ -897,6 +938,8 @@ pub enum HirExprKind {
     Var(String),
     Unary(UnaryOp, Box<HirExpr>),
     Binary(BinOp, Box<HirExpr>, Box<HirExpr>),
+    FuncAddr(String),
+    CallIndirect(Box<HirExpr>, Vec<HirExpr>),
     Call(String, Vec<HirExpr>),
     If(Box<HirExpr>, Box<HirBlock>, Box<HirBlock>),
     Index(Box<HirExpr>, Box<HirExpr>),
@@ -938,7 +981,7 @@ fn builtin(name: &str) -> bool {
     matches!(name, "buffer" | "len" | "arg" | "read_byte" | "write_byte") || LIBRARY.contains(&name)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Signature {
     pub result: Type,
     pub params: Vec<Type>,
@@ -1053,6 +1096,7 @@ fn type_tag(ty: Type) -> String {
         Type::Buffer => "buffer".to_owned(),
         Type::Slice => "slice".to_owned(),
         Type::Unit => "unit".to_owned(),
+        Type::Fn(id) => format!("fn{id}"),
         Type::Struct(id) => format!("s{id}"),
         Type::Enum(id) => format!("e{id}"),
     }
@@ -1067,6 +1111,10 @@ fn mangle(name: &str, type_args: &[Type]) -> String {
 
 fn mentions_generic(ty: &ParamType, generics: &[String]) -> bool {
     match ty {
+        ParamType::Fn(params, result) => params
+            .iter()
+            .chain([result.as_ref()])
+            .any(|ty| mentions_generic(ty, generics)),
         ParamType::Named(name) => generics.iter().any(|generic| generic == name),
         ParamType::Apply(_, args) => args.iter().any(|arg| mentions_generic(arg, generics)),
         ParamType::I64 | ParamType::F64 | ParamType::SliceI64 => false,
@@ -1087,6 +1135,8 @@ struct Lowering<'a, 'm> {
     arm_effects: Vec<usize>,
     /// Whether the enclosing declaration can reach a `perform`.
     enclosing_may_abort: bool,
+    /// Outer locals are visible only for diagnostics, never as lambda bindings.
+    outer_locals: HashSet<String>,
 }
 
 impl Lowering<'_, '_> {
@@ -1142,7 +1192,13 @@ impl Lowering<'_, '_> {
             .rev()
             .find_map(|scope| scope.get(name))
             .copied()
-            .ok_or_else(|| Error::at(format!("unknown variable {name}"), span))
+            .ok_or_else(|| {
+                if self.outer_locals.contains(name) {
+                    Error::at(format!("lambda cannot capture outer local {name}"), span)
+                } else {
+                    Error::at(format!("unknown variable {name}"), span)
+                }
+            })
     }
 
     fn lower_block(
@@ -1527,6 +1583,134 @@ impl Lowering<'_, '_> {
         }))
     }
 
+    fn lower_lambda(
+        &mut self,
+        parameters: &[Param],
+        annotation: Option<&ParamType>,
+        block: &Block,
+        outer: &[HashMap<String, Binding>],
+        span: Range<usize>,
+    ) -> Result<(Type, HirExprKind)> {
+        let mut scopes = vec![HashMap::new()];
+        let mut params = Vec::new();
+        for param in parameters {
+            let ty = self
+                .mono
+                .structs
+                .resolve(&param.ty, &self.subst, param.ty_span.clone())?;
+            self.bind(&mut scopes, &param.name, ty, false, param.span.clone())?;
+            params.push((param.name.clone(), ty));
+        }
+        let expected = annotation
+            .map(|ty| self.mono.structs.resolve(ty, &self.subst, span.clone()))
+            .transpose()?;
+        // A lambda has its own return target and does not inherit handlers
+        // from the expression that creates it.
+        let mut outer_locals = self.outer_locals.clone();
+        outer_locals.extend(outer.iter().flat_map(|scope| scope.keys().cloned()));
+        let mut lowering = Lowering {
+            mono: self.mono,
+            return_type: expected.unwrap_or(Type::Unit),
+            subst: self.subst.clone(),
+            declared_effects: BTreeSet::new(),
+            handled: Vec::new(),
+            arm_effects: Vec::new(),
+            enclosing_may_abort: false,
+            outer_locals,
+        };
+        let (body, result) = lowering.lower_block(block, &mut scopes, "")?;
+        if let Some(expected) = expected {
+            if result != expected {
+                return Err(Error::at(
+                    format!(
+                        "lambda returns {}, got {}",
+                        self.type_name(expected),
+                        self.type_name(result)
+                    ),
+                    block.span.clone(),
+                ));
+            }
+        }
+        if matches!(result, Type::Unit | Type::Slice | Type::Buffer) {
+            return Err(Error::at(
+                format!("lambda cannot return {}", self.type_name(result)),
+                block.span.clone(),
+            ));
+        }
+        let name = format!("$lambda{}", self.mono.functions.len());
+        let ty = self.mono.structs.function_type(Signature {
+            params: params.iter().map(|(_, ty)| *ty).collect(),
+            result,
+        });
+        self.mono.functions.push(HirFunction {
+            name: name.clone(),
+            params,
+            return_type: result,
+            body,
+            span,
+            may_abort: false,
+        });
+        Ok((ty, HirExprKind::FuncAddr(name)))
+    }
+
+    fn lower_name(
+        &mut self,
+        name: &str,
+        scopes: &[HashMap<String, Binding>],
+        span: Range<usize>,
+    ) -> Result<(Type, HirExprKind)> {
+        if scopes.iter().any(|scope| scope.contains_key(name)) || self.outer_locals.contains(name) {
+            let binding = self.lookup(scopes, name, span)?;
+            return Ok(match binding.capture {
+                Some(offset) => (binding.ty, HirExprKind::FrameLoad(offset)),
+                None => (binding.ty, HirExprKind::Var(name.to_owned())),
+            });
+        }
+        let Some(decl) = self.mono.decls.iter().find(|f| f.name == name) else {
+            return Err(Error::at(format!("unknown variable {name}"), span));
+        };
+        // Only ordinary Sang functions have the hidden fuel argument and
+        // no effect obligations at an indirect call site.
+        if decl.body.is_none() || !decl.effects.is_empty() || !decl.generics.is_empty() {
+            let reason = if decl.body.is_none() {
+                "extern functions use the C ABI"
+            } else if !decl.effects.is_empty() {
+                "function types cannot carry declared effects"
+            } else {
+                "generic functions require a concrete wrapper"
+            };
+            return Err(Error::at(
+                format!("cannot use {name} as a function value: {reason}"),
+                span,
+            ));
+        }
+        let signature = self.mono.signature(name)?;
+        Ok((
+            self.mono.structs.function_type(signature),
+            HirExprKind::FuncAddr(name.to_owned()),
+        ))
+    }
+
+    fn indirect_call(
+        &self,
+        name: &str,
+        callee: HirExpr,
+        args: Vec<HirExpr>,
+        span: Range<usize>,
+    ) -> Result<(Type, HirExprKind)> {
+        let Some(signature) = self.mono.structs.function_signature(callee.ty) else {
+            return Err(Error::at(
+                format!("{name} is not callable: got {}", self.type_name(callee.ty)),
+                callee.span,
+            ));
+        };
+        self.check_arguments(name, signature, &args, span)?;
+        Ok((
+            signature.result,
+            HirExprKind::CallIndirect(Box::new(callee), args),
+        ))
+    }
+
     fn lower_expr(
         &mut self,
         expr: &Expr,
@@ -1574,12 +1758,14 @@ impl Lowering<'_, '_> {
                 (Type::F64, HirExprKind::Float(value))
             }
             ExprKind::Bool(value) => (Type::Bool, HirExprKind::Bool(*value)),
-            ExprKind::Var(name) => {
-                let binding = self.lookup(scopes, name, span.clone())?;
-                match binding.capture {
-                    Some(offset) => (binding.ty, HirExprKind::FrameLoad(offset)),
-                    None => (binding.ty, HirExprKind::Var(name.clone())),
-                }
+            ExprKind::Var(name) => self.lower_name(name, scopes, span.clone())?,
+            ExprKind::Lambda(params, result, body) => {
+                self.lower_lambda(params, result.as_ref(), body, scopes, span.clone())?
+            }
+            ExprKind::Invoke(callee, args) => {
+                let callee = self.lower_expr(callee, scopes, format!("{id}.callee"), false)?;
+                let args = self.lower_args(args, scopes, &id)?;
+                self.indirect_call("function value", callee, args, span.clone())?
             }
             ExprKind::Perform(effect, op, args) => {
                 self.lower_perform(effect, op, args, scopes, &id, span.clone())?
@@ -1664,8 +1850,9 @@ impl Lowering<'_, '_> {
                     HirExprKind::Binary(*op, Box::new(left), Box::new(right)),
                 )
             }
-            ExprKind::Call(name, type_args, args) => self.lower_call(
+            ExprKind::Call(name, type_args, args, field) => self.lower_call(
                 name,
+                field.as_ref(),
                 type_args,
                 args,
                 scopes,
@@ -1932,6 +2119,28 @@ impl Lowering<'_, '_> {
             return Ok(());
         }
         match declared {
+            ParamType::Fn(params, result) => {
+                let Some(sig) = self
+                    .mono
+                    .structs
+                    .function_signature(actual)
+                    .cloned()
+                    .filter(|sig| sig.params.len() == params.len())
+                else {
+                    return Err(Error::at(
+                        format!(
+                            "expected function with {} parameters, got {}",
+                            params.len(),
+                            self.type_name(actual)
+                        ),
+                        span.clone(),
+                    ));
+                };
+                for (declared, concrete) in params.iter().zip(sig.params) {
+                    self.unify(declared, concrete, generics, bindings, span)?;
+                }
+                self.unify(result, sig.result, generics, bindings, span)
+            }
             ParamType::Named(name) => match bindings.get(name).copied() {
                 Some(bound) if bound != actual => Err(Error::at(
                     format!(
@@ -2322,6 +2531,7 @@ impl Lowering<'_, '_> {
     fn lower_call(
         &mut self,
         name: &str,
+        field: Option<&Range<usize>>,
         type_args: &[ParamType],
         args: &[Expr],
         scopes: &mut Vec<HashMap<String, Binding>>,
@@ -2329,6 +2539,43 @@ impl Lowering<'_, '_> {
         span: Range<usize>,
         allow_buffer_alloc: bool,
     ) -> Result<(Type, HirExprKind)> {
+        let mut lowered = self.lower_args(args, scopes, &id)?;
+        if let Some(field_span) = field {
+            let receiver = &lowered[0];
+            if let Ok(field) = self
+                .mono
+                .structs
+                .field(receiver.ty, name, field_span.clone())
+            {
+                if matches!(field.ty, Type::Fn(_)) {
+                    let callee = HirExpr {
+                        id: format!("{id}.callee"),
+                        ty: field.ty,
+                        span: receiver.span.start..field_span.end,
+                        kind: HirExprKind::Field(Box::new(lowered.remove(0)), field.offset),
+                    };
+                    return self.indirect_call(name, callee, lowered, span);
+                }
+            }
+        } else if scopes.iter().any(|scope| scope.contains_key(name))
+            || self.outer_locals.contains(name)
+        {
+            if !type_args.is_empty() {
+                return Err(Error::at(
+                    format!("function value {name} is not generic"),
+                    span,
+                ));
+            }
+            let name_span = span.start..span.start + name.len();
+            let (ty, kind) = self.lower_name(name, scopes, name_span.clone())?;
+            let callee = HirExpr {
+                id: format!("{id}.callee"),
+                ty,
+                kind,
+                span: name_span,
+            };
+            return self.indirect_call(name, callee, lowered, span);
+        }
         match name {
             "buffer" => {
                 if !allow_buffer_alloc {
@@ -2343,7 +2590,6 @@ impl Lowering<'_, '_> {
                         span,
                     ));
                 }
-                let lowered = self.lower_args(args, scopes, &id)?;
                 for (label, arg) in ["length", "fill"].iter().zip(&lowered) {
                     if arg.ty != Type::I64 {
                         return Err(Error::at(
@@ -2367,7 +2613,6 @@ impl Lowering<'_, '_> {
                         span,
                     ));
                 }
-                let lowered = self.lower_args(args, scopes, &id)?;
                 let value = lowered.into_iter().next().expect("length checked above");
                 if !matches!(value.ty, Type::Buffer | Type::Slice) {
                     return Err(Error::at(
@@ -2396,7 +2641,6 @@ impl Lowering<'_, '_> {
                         span,
                     ));
                 }
-                let lowered = self.lower_args(args, scopes, &id)?;
                 let value = lowered.into_iter().next().expect("length checked above");
                 if value.ty != Type::I64 {
                     return Err(Error::at(
@@ -2417,9 +2661,8 @@ impl Lowering<'_, '_> {
             }
             _ => {
                 if let Some((index, generics)) = self.mono.template(name) {
-                    return self.lower_generic_call(
-                        name, index, &generics, type_args, args, scopes, &id, span,
-                    );
+                    return self
+                        .lower_generic_call(name, index, &generics, type_args, lowered, span);
                 }
                 if !type_args.is_empty() {
                     return Err(Error::at(format!("function {name} is not generic"), span));
@@ -2431,7 +2674,6 @@ impl Lowering<'_, '_> {
                     return Err(Error::at(format!("unknown function {name}"), span));
                 };
                 self.check_callee_effects(name, &span)?;
-                let lowered = self.lower_args(args, scopes, &id)?;
                 self.check_arguments(name, &signature, &lowered, span)?;
                 Ok((
                     signature.result,
@@ -2575,6 +2817,11 @@ impl Lowering<'_, '_> {
             },
         );
         for name in &free {
+            if !scopes.iter().any(|scope| scope.contains_key(name))
+                && !self.outer_locals.contains(name)
+            {
+                continue;
+            }
             let binding = self.lookup(scopes, name, arm.span.clone())?;
             if binding.ty != Type::I64 {
                 return Err(Error::at(
@@ -2776,23 +3023,20 @@ impl Lowering<'_, '_> {
         index: usize,
         generics: &[String],
         type_args: &[ParamType],
-        args: &[Expr],
-        scopes: &mut Vec<HashMap<String, Binding>>,
-        id: &str,
+        lowered: Vec<HirExpr>,
         span: Range<usize>,
     ) -> Result<(Type, HirExprKind)> {
         let decl = self.mono.decls[index];
-        if args.len() != decl.params.len() {
+        if lowered.len() != decl.params.len() {
             return Err(Error::at(
                 format!(
                     "{name} expects {} arguments, got {}",
                     decl.params.len(),
-                    args.len()
+                    lowered.len()
                 ),
                 span,
             ));
         }
-        let lowered = self.lower_args(args, scopes, id)?;
         let concrete = if !type_args.is_empty() {
             if type_args.len() != generics.len() {
                 return Err(Error::at(
@@ -2934,7 +3178,17 @@ fn free_expr(
                 free_expr(arg, bound, names, span, false)?;
             }
         }
-        ExprKind::Call(_, _, args) => {
+        ExprKind::Lambda(..) => {}
+        ExprKind::Invoke(callee, args) => {
+            free_expr(callee, bound, names, span, false)?;
+            for arg in args {
+                free_expr(arg, bound, names, span, false)?;
+            }
+        }
+        ExprKind::Call(name, _, args, field) => {
+            if field.is_none() && !free_bound(bound, name) && !names.contains(name) {
+                names.push(name.clone());
+            }
             for arg in args {
                 free_expr(arg, bound, names, span, false)?;
             }
@@ -3042,7 +3296,14 @@ fn scan_block<'a>(block: &'a Block, scan: &mut SyntaxScan<'a>) {
 
 fn scan_expr<'a>(expr: &'a Expr, scan: &mut SyntaxScan<'a>) {
     match &expr.kind {
-        ExprKind::Call(name, _, args) => {
+        ExprKind::Lambda(..) => {}
+        ExprKind::Invoke(callee, args) => {
+            scan_expr(callee, scan);
+            for arg in args {
+                scan_expr(arg, scan);
+            }
+        }
+        ExprKind::Call(name, _, args, _) => {
             // Only declaration names matter; a call to an unknown name keeps
             // its own diagnostic and cannot reach a handler.
             scan.calls.push(name.as_str());
@@ -3448,6 +3709,7 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
                 handled: Vec::new(),
                 arm_effects: Vec::new(),
                 enclosing_may_abort,
+                outer_locals: HashSet::new(),
             };
             lower_function(function, &mut lowering, &signature, &function.name)?
         };
@@ -3478,6 +3740,7 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
                 handled: Vec::new(),
                 arm_effects: Vec::new(),
                 enclosing_may_abort,
+                outer_locals: HashSet::new(),
             };
             lower_function(function, &mut lowering, &signature, &name)?
         }
@@ -3550,6 +3813,8 @@ fn lower_function(
 #[derive(Default)]
 struct Effects {
     calls: HashSet<String>,
+    addresses: HashSet<(Type, String)>,
+    invoked: HashSet<Type>,
     writes_bytes: bool,
 }
 
@@ -3582,6 +3847,16 @@ fn block_effects(block: &HirBlock, effects: &mut Effects) {
 
 fn expr_effects(expr: &HirExpr, effects: &mut Effects) {
     match &expr.kind {
+        HirExprKind::FuncAddr(name) => {
+            effects.addresses.insert((expr.ty, name.clone()));
+        }
+        HirExprKind::CallIndirect(callee, args) => {
+            effects.invoked.insert(callee.ty);
+            expr_effects(callee, effects);
+            for arg in args {
+                expr_effects(arg, effects);
+            }
+        }
         HirExprKind::Call(name, args) => {
             effects.calls.insert(name.clone());
             for arg in args {
@@ -3656,6 +3931,10 @@ fn function_effects(functions: &[HirFunction]) -> HashMap<&str, Effects> {
 /// so a library helper nobody calls cannot silence the program's own output.
 fn reachable_writes_bytes(functions: &[HirFunction]) -> bool {
     let effects = function_effects(functions);
+    // Taking an address alone cannot write bytes. Follow possible targets
+    // once both their address and a call of that type are reachable.
+    let mut addresses: HashMap<Type, Vec<&str>> = HashMap::new();
+    let mut invoked = HashSet::new();
     let mut pending = vec!["main"];
     let mut seen = HashSet::new();
     while let Some(name) = pending.pop() {
@@ -3669,6 +3948,18 @@ fn reachable_writes_bytes(functions: &[HirFunction]) -> bool {
             return true;
         }
         pending.extend(effect.calls.iter().map(String::as_str));
+        for &(ty, ref target) in &effect.addresses {
+            if invoked.contains(&ty) {
+                pending.push(target);
+            } else {
+                addresses.entry(ty).or_default().push(target);
+            }
+        }
+        for &ty in &effect.invoked {
+            if invoked.insert(ty) {
+                pending.extend(addresses.remove(&ty).unwrap_or_default());
+            }
+        }
     }
     false
 }

@@ -312,6 +312,18 @@ fn transfer_inst(
                 move_or_free(state, allocation);
             }
         }
+        MirInst::CallIndirect { args, .. } => {
+            // Function types can borrow a buffer as a slice, never take ownership.
+            for arg in args {
+                live_ref(
+                    state,
+                    function,
+                    *arg,
+                    "borrowed call argument use",
+                    validate,
+                )?;
+            }
+        }
         MirInst::Call {
             function: callee,
             args,
@@ -373,6 +385,7 @@ fn transfer_inst(
         | MirInst::FieldSet { .. }
         | MirInst::Const { .. }
         | MirInst::FloatConst { .. }
+        | MirInst::FuncAddr { .. }
         | MirInst::CStr { .. }
         | MirInst::Unary { .. }
         | MirInst::Binary { .. }
@@ -677,7 +690,7 @@ fn note_use(
 ) {
     if matches!(
         value_type(function, value),
-        Some(Type::Buffer | Type::CStr | Type::Struct(_) | Type::Enum(_))
+        Some(Type::Buffer | Type::CStr | Type::Fn(_) | Type::Struct(_) | Type::Enum(_))
     ) {
         uses.push((value, position));
     }
@@ -709,7 +722,10 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
                     note_use(function, &mut uses, *left, position);
                     note_use(function, &mut uses, *right, position);
                 }
-                MirInst::Call { args, .. } => {
+                MirInst::Call { args, .. } | MirInst::CallIndirect { args, .. } => {
+                    if let MirInst::CallIndirect { callee, .. } = inst {
+                        note_use(function, &mut uses, *callee, position);
+                    }
                     for arg in args {
                         note_use(function, &mut uses, *arg, position);
                     }
@@ -727,6 +743,7 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
                 MirInst::BufferFree { buffer } => note_use(function, &mut uses, *buffer, position),
                 MirInst::Const { .. }
                 | MirInst::FloatConst { .. }
+                | MirInst::FuncAddr { .. }
                 | MirInst::CStr { .. }
                 | MirInst::LocalGet { .. }
                 | MirInst::BufferAlloc { .. }
@@ -784,6 +801,7 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
             let subject = match value_type(function, value) {
                 Some(Type::Buffer) => "owned buffer allocation or definition",
                 Some(Type::CStr) => "cstr definition",
+                Some(Type::Fn(_)) => "function pointer definition",
                 Some(Type::Struct(_)) => "struct definition",
                 Some(Type::Enum(_)) => "enum definition",
                 _ => "field value definition",

@@ -51,7 +51,8 @@ fn kind(expr: &HirExpr) -> &'static str {
         HirExprKind::Var(_) => "variable",
         HirExprKind::Unary(_, _) => "unary",
         HirExprKind::Binary(_, _, _) => "binary",
-        HirExprKind::Call(_, _) => "call",
+        HirExprKind::FuncAddr(_) => "function",
+        HirExprKind::CallIndirect(..) | HirExprKind::Call(_, _) => "call",
         HirExprKind::If(_, _, _) => "if",
         HirExprKind::Index(_, _) => "index",
         HirExprKind::Len(_) => "len",
@@ -147,7 +148,10 @@ fn collect_expr(function: &str, expr: &HirExpr, source: &str, out: &mut Vec<Expr
             collect_expr(function, left, source, out);
             collect_expr(function, right, source, out);
         }
-        HirExprKind::Call(_, args) => {
+        HirExprKind::Call(_, args) | HirExprKind::CallIndirect(_, args) => {
+            if let HirExprKind::CallIndirect(callee, _) = &expr.kind {
+                collect_expr(function, callee, source, out);
+            }
             for arg in args {
                 collect_expr(function, arg, source, out);
             }
@@ -181,6 +185,7 @@ fn collect_expr(function: &str, expr: &HirExpr, source: &str, out: &mut Vec<Expr
         | HirExprKind::Float(_)
         | HirExprKind::Bool(_)
         | HirExprKind::CStr(_)
+        | HirExprKind::FuncAddr(_)
         | HirExprKind::Var(_) => {}
     }
 }
@@ -407,6 +412,12 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
                 find_in_expr(left, local, OperandContext::BinaryLeft(*op))
                     .or_else(|| find_in_expr(right, local, OperandContext::BinaryRight(*op)))
             }
+            HirExprKind::CallIndirect(callee, args) => {
+                find_in_expr(callee, local, OperandContext::Unary).or_else(|| {
+                    args.iter()
+                        .find_map(|arg| find_in_expr(arg, local, OperandContext::None))
+                })
+            }
             HirExprKind::Call(_, args) => args
                 .iter()
                 .find_map(|arg| find_in_expr(arg, local, OperandContext::None)),
@@ -433,6 +444,7 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
             | HirExprKind::Float(_)
             | HirExprKind::Bool(_)
             | HirExprKind::CStr(_)
+            | HirExprKind::FuncAddr(_)
             | HirExprKind::Var(_) => None,
         }
     }
@@ -481,6 +493,9 @@ fn replacement_needs_parentheses(
         ExprKind::Unary(UnaryOp::ToF64 | UnaryOp::ToI64, _)
     ) {
         return context == OperandContext::Unary;
+    }
+    if matches!(replacement.kind, ExprKind::Lambda(_, None, _)) {
+        return context != OperandContext::None;
     }
     let ExprKind::Binary(op, _, _) = &replacement.kind else {
         return false;
