@@ -283,6 +283,8 @@ struct Builder<'a> {
     values: Vec<Type>,
     locals: Vec<Type>,
     blocks: Vec<MirBlock>,
+    /// Lexically live buffer frees and handler exits, in acquisition order.
+    cleanups: Vec<MirInst>,
     /// Where an aborting call or `perform` jumps: the innermost enclosing
     /// `handle` unwind block, then the function's propagate epilogue.
     propagate: Vec<BlockId>,
@@ -302,6 +304,7 @@ impl Builder<'_> {
             values: Vec::new(),
             locals: Vec::new(),
             blocks: Vec::new(),
+            cleanups: Vec::new(),
             propagate: Vec::new(),
             abortable,
             effects,
@@ -487,6 +490,13 @@ impl Builder<'_> {
         Ok((result, merge))
     }
 
+    // An early return must leave the success continuation's stack intact.
+    fn emit_cleanups(&mut self, block: BlockId, start: usize) {
+        self.blocks[block]
+            .instructions
+            .extend(self.cleanups[start..].iter().rev().cloned());
+    }
+
     fn lower_block(
         &mut self,
         block: &HirBlock,
@@ -494,10 +504,9 @@ impl Builder<'_> {
         env: &mut HashMap<String, VarLoc>,
     ) -> Result<(Option<ValueId>, BlockId)> {
         let mut introduced = Vec::new();
-        let mut owned_buffers = Vec::new();
+        let scope = self.cleanups.len();
         for statement in &block.statements {
-            current =
-                self.lower_stmt(statement, current, env, &mut introduced, &mut owned_buffers)?;
+            current = self.lower_stmt(statement, current, env, &mut introduced)?;
         }
         let (tail, mut end) = match &block.tail {
             Some(tail) => {
@@ -506,9 +515,8 @@ impl Builder<'_> {
             }
             None => (None, current),
         };
-        for buffer in owned_buffers.iter().rev() {
-            self.inst(end, MirInst::BufferFree { buffer: *buffer });
-        }
+        self.emit_cleanups(end, scope);
+        self.cleanups.truncate(scope);
         for name in introduced {
             env.remove(&name);
         }
@@ -578,12 +586,9 @@ impl Builder<'_> {
         current: BlockId,
         env: &mut HashMap<String, VarLoc>,
         introduced: &mut Vec<String>,
-        owned_buffers: &mut Vec<ValueId>,
     ) -> Result<BlockId> {
         match statement {
-            HirStmt::Let(binding) => {
-                self.lower_let(binding, current, env, introduced, owned_buffers)
-            }
+            HirStmt::Let(binding) => self.lower_let(binding, current, env, introduced),
             HirStmt::Assign(assign) => {
                 let (value, end) = self.lower_expr(&assign.value, current, env)?;
                 let Some(VarLoc::Local(local)) = env.get(&assign.name).copied() else {
@@ -667,7 +672,6 @@ impl Builder<'_> {
         current: BlockId,
         env: &mut HashMap<String, VarLoc>,
         introduced: &mut Vec<String>,
-        owned_buffers: &mut Vec<ValueId>,
     ) -> Result<BlockId> {
         let (value, end) = self.lower_expr(&binding.value, current, env)?;
         let location = if binding.mutable {
@@ -678,7 +682,7 @@ impl Builder<'_> {
             VarLoc::Ssa(value)
         };
         if binding.value.ty == Type::Buffer {
-            owned_buffers.push(value);
+            self.cleanups.push(MirInst::BufferFree { buffer: value });
         }
         env.insert(binding.name.clone(), location);
         introduced.push(binding.name.clone());
@@ -949,7 +953,9 @@ impl Builder<'_> {
             },
         );
         self.propagate.push(unwind);
+        self.cleanups.push(MirInst::HandlerExit { frame });
         let lowered = self.lower_block(&handle.body, current, env);
+        self.cleanups.pop();
         self.propagate.pop();
         let (body_value, body_end) = lowered?;
         let body_value =
@@ -1071,6 +1077,72 @@ impl Builder<'_> {
                 };
                 self.inst(end, inst);
                 Ok((dst, end))
+            }
+            HirExprKind::Try {
+                value,
+                success_tag,
+                failure_tag,
+                error_type,
+                return_tag,
+                return_type,
+            } => {
+                let (base, test) = self.lower_expr(value, current, env)?;
+                let tag = self.value(Type::I64);
+                self.inst(test, MirInst::Tag { dst: tag, base });
+                let expected = self.const_int(test, *success_tag as i64);
+                let condition = self.binary_inst(test, Type::Bool, BinOp::Eq, tag, expected);
+                let success = self.block();
+                let failure = self.block();
+                self.terminate(
+                    test,
+                    Terminator::Branch {
+                        condition,
+                        then_target: success,
+                        then_args: Vec::new(),
+                        else_target: failure,
+                        else_args: Vec::new(),
+                    },
+                )?;
+
+                // The sole payload follows the tag. Build the caller's variant
+                // because its tag order and success payload size may differ.
+                let mut fields = Vec::new();
+                if let Some(ty) = error_type {
+                    let dst = self.value(*ty);
+                    self.inst(
+                        failure,
+                        MirInst::Payload {
+                            dst,
+                            base,
+                            tag: *failure_tag,
+                            offset: 1,
+                        },
+                    );
+                    fields.push((1, dst));
+                }
+                let result = self.value(*return_type);
+                self.inst(
+                    failure,
+                    MirInst::Variant {
+                        dst: result,
+                        tag: *return_tag,
+                        fields,
+                    },
+                );
+                self.emit_cleanups(failure, 0);
+                self.terminate(failure, Terminator::Return { value: result })?;
+
+                let dst = self.value(expr.ty);
+                self.inst(
+                    success,
+                    MirInst::Payload {
+                        dst,
+                        base,
+                        tag: *success_tag,
+                        offset: 1,
+                    },
+                );
+                Ok((dst, success))
             }
             HirExprKind::Match(value, arms) => {
                 let (base, mut test) = self.lower_expr(value, current, env)?;

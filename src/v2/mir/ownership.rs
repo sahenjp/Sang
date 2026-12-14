@@ -1171,6 +1171,34 @@ mod tests {
     }
 
     #[test]
+    fn rejects_missing_cleanup_on_try_failure() {
+        let mut mir = build_source(
+            "enum Opt { Some(i64), None }
+             fn read(x Opt) Opt {
+                 let a = buffer(1, 2)
+                 Opt::Some(a[0] + x?)
+             }
+             fn main() i64 { match read(Opt::None) { _ => 0 } }",
+        );
+        let read = mir.functions.iter_mut().find(|f| f.name == "read").unwrap();
+        let failure = read
+            .blocks
+            .iter_mut()
+            .find(|block| {
+                block
+                    .instructions
+                    .iter()
+                    .any(|inst| matches!(inst, MirInst::Variant { tag: 1, .. }))
+            })
+            .unwrap();
+        failure
+            .instructions
+            .retain(|inst| !matches!(inst, MirInst::BufferFree { .. }));
+        let err = validate(&mir).unwrap_err();
+        assert!(err.message.contains("leaks on return"), "{err}");
+    }
+
+    #[test]
     fn extern_c_string_must_be_defined_before_the_call() {
         let mut mir = build_source(
             r#"extern "C" fn strlen(s cstr) i64

@@ -42,6 +42,7 @@ pub enum TokenKind {
     Colon,
     ColonColon,
     Bang,
+    Question,
     FatArrow,
     Eq,
     Plus,
@@ -222,6 +223,7 @@ pub fn lex(source: &str) -> Vec<Token> {
                     TokenKind::PlusEq
                 }
                 '+' => TokenKind::Plus,
+                '?' => TokenKind::Question,
                 '-' if rest.starts_with("-=") => {
                     end += 1;
                     TokenKind::MinusEq

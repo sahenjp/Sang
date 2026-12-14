@@ -147,7 +147,7 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
                 collect_expr_semicolons(&field.value, insert);
             }
         }
-        ExprKind::Field(value, ..) | ExprKind::Unary(_, value) => {
+        ExprKind::Try(value) | ExprKind::Field(value, ..) | ExprKind::Unary(_, value) => {
             collect_expr_semicolons(value, insert)
         }
         ExprKind::Binary(_, left, right) => {
@@ -487,7 +487,7 @@ pub fn format(parsed: &Parsed) -> String {
                 }
                 out.push('[');
             }
-            TokenKind::DotDot | TokenKind::Dot | TokenKind::ColonColon => {
+            TokenKind::Question | TokenKind::DotDot | TokenKind::Dot | TokenKind::ColonColon => {
                 indent(&mut out, depth);
                 out.push_str(&token.text);
             }
@@ -545,7 +545,10 @@ pub fn format(parsed: &Parsed) -> String {
             kind if is_word(kind) => {
                 indent(&mut out, depth);
                 let separated = previous.is_some_and(is_word)
-                    || matches!(previous, Some(TokenKind::RParen | TokenKind::RBracket));
+                    || matches!(
+                        previous,
+                        Some(TokenKind::RParen | TokenKind::RBracket | TokenKind::Question)
+                    );
                 if separated && !out.ends_with(' ') && !out.ends_with('\n') {
                     out.push(' ');
                 }
@@ -583,6 +586,7 @@ pub fn format(parsed: &Parsed) -> String {
                         | Some(TokenKind::With)
                         | Some(TokenKind::Comma)
                         | Some(TokenKind::Dot)
+                        | Some(TokenKind::Question)
                         | Some(TokenKind::RParen)
                         | Some(TokenKind::RBracket)
                         | Some(TokenKind::Plus)

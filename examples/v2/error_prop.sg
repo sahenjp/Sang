@@ -1,0 +1,34 @@
+// parse_int returns the built-in Result<i64, str>.
+fn sum(a, b str) Result<i64, str> {
+    let left = parse_int(a)?;
+    let right = parse_int(b)?;
+    Result<i64, str>::Ok(left + right)
+}
+
+enum Option<T> {
+    Some(T),
+    None,
+}
+
+fn positive(n i64) Option<i64> {
+    if n > 0 {
+        Option::Some(n)
+    } else {
+        Option<i64>::None
+    }
+}
+
+fn product(a, b i64) Option<i64> {
+    Option::Some(positive(a)? * positive(b)?)
+}
+
+fn main() i64 {
+    let total = match sum("20", "16") {
+        Result::Ok(n) => n,
+        Result::Err(_) => 0,
+    };
+    match product(2, 3) {
+        Option::Some(n) => total + n,
+        Option::None => total,
+    }
+}

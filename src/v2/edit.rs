@@ -31,6 +31,7 @@ fn kind(expr: &HirExpr) -> &'static str {
         HirExprKind::Struct(_) => "struct",
         HirExprKind::Variant(..) => "variant",
         HirExprKind::Match(..) => "match",
+        HirExprKind::Try { .. } => "try",
         HirExprKind::Field(..) => "field",
         HirExprKind::Int(_) => "int",
         HirExprKind::Float(_) => "float",
@@ -128,9 +129,9 @@ fn collect_expr(function: &str, expr: &HirExpr, source: &str, out: &mut Vec<Expr
                 collect_expr(function, value, source, out);
             }
         }
-        HirExprKind::Field(value, _) | HirExprKind::Unary(_, value) => {
-            collect_expr(function, value, source, out)
-        }
+        HirExprKind::Try { value, .. }
+        | HirExprKind::Field(value, _)
+        | HirExprKind::Unary(_, value) => collect_expr(function, value, source, out),
         HirExprKind::Binary(_, left, right) => {
             collect_expr(function, left, source, out);
             collect_expr(function, right, source, out);
@@ -284,6 +285,7 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
                 .iter()
                 .find_map(|(_, value)| find_in_expr(value, local, OperandContext::None)),
             HirExprKind::Field(base, _) => find_in_expr(base, local, OperandContext::None),
+            HirExprKind::Try { value, .. } => find_in_expr(value, local, OperandContext::Unary),
             HirExprKind::Unary(_, value) => find_in_expr(value, local, OperandContext::Unary),
             HirExprKind::Binary(op, left, right) => {
                 find_in_expr(left, local, OperandContext::BinaryLeft(*op))

@@ -213,6 +213,7 @@ pub enum ExprKind {
     /// `Enum::Variant(payload)`, optionally preceded by explicit type arguments.
     Variant(String, Vec<ParamType>, String, Vec<Expr>),
     Match(Box<Expr>, Vec<MatchArm>),
+    Try(Box<Expr>),
     /// `Struct { field: value }`, optionally preceded by explicit type arguments.
     Struct(String, Vec<ParamType>, Vec<FieldInit>),
     Field(Box<Expr>, String, Range<usize>),
@@ -289,6 +290,7 @@ pub enum NodeKind {
     VariantDef,
     VariantExpr,
     MatchExpr,
+    TryExpr,
     MatchArm,
     StructExpr,
     FieldExpr,
@@ -519,7 +521,9 @@ fn missing_semicolons_in_expr(expr: &Expr) -> usize {
             .iter()
             .map(|field| missing_semicolons_in_expr(&field.value))
             .sum(),
-        ExprKind::Field(value, ..) | ExprKind::Unary(_, value) => missing_semicolons_in_expr(value),
+        ExprKind::Try(value) | ExprKind::Field(value, ..) | ExprKind::Unary(_, value) => {
+            missing_semicolons_in_expr(value)
+        }
         ExprKind::Binary(_, left, right) => {
             missing_semicolons_in_expr(left).saturating_add(missing_semicolons_in_expr(right))
         }
@@ -1475,20 +1479,39 @@ impl<'a> Parser<'a> {
     fn primary(&mut self, before_block: bool) -> Result<Expr> {
         let base_checkpoint = self.checkpoint();
         let mut expr = self.atom(before_block)?;
-        loop {
+        let mut depth = self.depth;
+        while matches!(
+            self.significant_kind(0),
+            Some(TokenKind::Question | TokenKind::Dot | TokenKind::LBracket)
+        ) {
+            if depth > 256 {
+                return Err(Error::new("expression nesting exceeds 256 levels"));
+            }
+            depth += 1;
+            if self.eat(TokenKind::Question) {
+                self.start_at(base_checkpoint, NodeKind::TryExpr);
+                expr = Expr {
+                    span: expr.span.start..self.last_significant_end,
+                    kind: ExprKind::Try(Box::new(expr)),
+                };
+                self.complete();
+                continue;
+            }
             if self.eat(TokenKind::Dot) {
-                self.start_at(base_checkpoint, NodeKind::FieldExpr);
                 let (name, field_span) = self.expect_ident()?;
                 let span = expr.span.start..field_span.end;
+                // Receiver calls are ordinary calls with the receiver evaluated first.
+                if self.at(TokenKind::LParen) {
+                    expr = self.call_body(base_checkpoint, name, span, Vec::new(), vec![expr])?;
+                    continue;
+                }
+                self.start_at(base_checkpoint, NodeKind::FieldExpr);
                 expr = Expr {
                     kind: ExprKind::Field(Box::new(expr), name, field_span),
                     span,
                 };
                 self.complete();
                 continue;
-            }
-            if !self.at(TokenKind::LBracket) {
-                break;
             }
             self.start_at(base_checkpoint, NodeKind::IndexExpr);
             self.expect(TokenKind::LBracket, "[")?;
@@ -1593,10 +1616,10 @@ impl<'a> Parser<'a> {
         name: String,
         name_span: Range<usize>,
         type_args: Vec<ParamType>,
+        mut args: Vec<Expr>,
     ) -> Result<Expr> {
         self.start_at(checkpoint, NodeKind::CallExpr);
         self.expect(TokenKind::LParen, "(")?;
-        let mut args = Vec::new();
         if !self.at(TokenKind::RParen) {
             loop {
                 args.push(self.expr(0, false)?);
@@ -1687,7 +1710,7 @@ impl<'a> Parser<'a> {
                         return self.struct_body(checkpoint, name, name_span, type_args);
                     }
                     if self.at(TokenKind::LParen) {
-                        return self.call_body(checkpoint, name, name_span, type_args);
+                        return self.call_body(checkpoint, name, name_span, type_args, Vec::new());
                     }
                     let span = self
                         .significant_span()
@@ -1710,7 +1733,7 @@ impl<'a> Parser<'a> {
                 }
                 if self.significant_kind(1) == Some(TokenKind::LParen) {
                     let (name, name_span) = self.expect_ident()?;
-                    return self.call_body(checkpoint, name, name_span, Vec::new());
+                    return self.call_body(checkpoint, name, name_span, Vec::new(), Vec::new());
                 }
                 self.start(NodeKind::Variable);
                 let (name, span) = self.expect_ident()?;

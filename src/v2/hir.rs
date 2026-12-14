@@ -130,6 +130,44 @@ pub struct Variant {
     pub payload: Vec<(usize, Type)>,
 }
 
+struct TryShape {
+    success_tag: usize,
+    success_type: Type,
+    failure_tag: usize,
+    error_type: Option<Type>,
+}
+
+impl Structs {
+    fn try_shape(&self, ty: Type) -> Option<TryShape> {
+        let Type::Enum(index) = ty else { return None };
+        let [first, second] = self.layouts[index].variants.as_slice() else {
+            return None;
+        };
+        let (success, success_tag, failure, failure_tag) = match first.name.as_str() {
+            "Ok" | "Some" => (first, 0, second, 1),
+            _ => (second, 1, first, 0),
+        };
+        let &[(_, success_type)] = success.payload.as_slice() else {
+            return None;
+        };
+        let error_type = match (
+            success.name.as_str(),
+            failure.name.as_str(),
+            failure.payload.as_slice(),
+        ) {
+            ("Ok", "Err", &[(_, ty)]) => Some(ty),
+            ("Some", "None", &[]) => None,
+            _ => return None,
+        };
+        Some(TryShape {
+            success_tag,
+            success_type,
+            failure_tag,
+            error_type,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Field {
     pub name: String,
@@ -841,6 +879,14 @@ pub struct HirMatchArm {
 pub enum HirExprKind {
     Variant(usize, Vec<(usize, HirExpr)>),
     Match(Box<HirExpr>, Vec<HirMatchArm>),
+    Try {
+        value: Box<HirExpr>,
+        success_tag: usize,
+        failure_tag: usize,
+        error_type: Option<Type>,
+        return_tag: usize,
+        return_type: Type,
+    },
     /// Keep initializer evaluation in source order, paired with layout offsets.
     Struct(Vec<(usize, HirExpr)>),
     Field(Box<HirExpr>, usize),
@@ -1029,6 +1075,7 @@ fn mentions_generic(ty: &ParamType, generics: &[String]) -> bool {
 
 struct Lowering<'a, 'm> {
     mono: &'m mut Mono<'a>,
+    return_type: Type,
     /// Type arguments of the instantiation being lowered, empty otherwise.
     subst: HashMap<String, Type>,
     /// Effects the enclosing declaration promises to perform.
@@ -1494,6 +1541,10 @@ impl Lowering<'_, '_> {
             }
             ExprKind::Match(value, arms) => {
                 self.lower_match(value, arms, scopes, &id, span.clone())?
+            }
+            ExprKind::Try(value) => {
+                let value = self.lower_expr(value, scopes, format!("{id}.value"), false)?;
+                self.lower_try(value, span.clone())?
             }
             ExprKind::Struct(name, type_args, fields) => {
                 self.lower_struct(name, type_args, fields, scopes, &id, span.clone())?
@@ -2012,6 +2063,50 @@ impl Lowering<'_, '_> {
             signature,
         });
         Ok(mangled)
+    }
+
+    fn lower_try(&self, value: HirExpr, span: Range<usize>) -> Result<(Type, HirExprKind)> {
+        let Some(input) = self.mono.structs.try_shape(value.ty) else {
+            let actual = self.type_name(value.ty);
+            return Err(Error::at(
+                format!(
+                    "operator ? expects a two-variant enum with Ok(T)/Err(E) or Some(T)/None, got {actual}"
+                ),
+                span,
+            ));
+        };
+        // Handler arms lower to separate functions with a unit return type.
+        if !self.arm_effects.is_empty() {
+            return Err(Error::at(
+                "operator ? cannot return from a handler arm",
+                span,
+            ));
+        }
+        let output = self.mono.structs.try_shape(self.return_type);
+        let Some(output) = output.filter(|out| out.error_type == input.error_type) else {
+            let required = match input.error_type {
+                Some(ty) => format!("Ok(T)/Err({})", self.type_name(ty)),
+                None => "Some(T)/None".to_owned(),
+            };
+            return Err(Error::at(
+                format!(
+                    "operator ? requires a function returning a matching {required} enum, got {}",
+                    self.type_name(self.return_type)
+                ),
+                span,
+            ));
+        };
+        Ok((
+            input.success_type,
+            HirExprKind::Try {
+                value: Box::new(value),
+                success_tag: input.success_tag,
+                failure_tag: input.failure_tag,
+                error_type: input.error_type,
+                return_tag: output.failure_tag,
+                return_type: self.return_type,
+            },
+        ))
     }
 
     fn lower_match(
@@ -2858,7 +2953,7 @@ fn free_expr(
                 result?;
             }
         }
-        ExprKind::Field(value, _, _) | ExprKind::Unary(_, value) => {
+        ExprKind::Try(value) | ExprKind::Field(value, _, _) | ExprKind::Unary(_, value) => {
             free_expr(value, bound, names, span, false)?;
         }
         ExprKind::Binary(_, left, right) | ExprKind::Index(left, right) => {
@@ -2967,9 +3062,10 @@ fn scan_expr<'a>(expr: &'a Expr, scan: &mut SyntaxScan<'a>) {
                 scan_block(&arm.body, scan);
             }
         }
-        ExprKind::Resume(value) | ExprKind::Field(value, _, _) | ExprKind::Unary(_, value) => {
-            scan_expr(value, scan)
-        }
+        ExprKind::Try(value)
+        | ExprKind::Resume(value)
+        | ExprKind::Field(value, _, _)
+        | ExprKind::Unary(_, value) => scan_expr(value, scan),
         ExprKind::Variant(_, _, _, args) => {
             for arg in args {
                 scan_expr(arg, scan);
@@ -3346,6 +3442,7 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
         let lowered = {
             let mut lowering = Lowering {
                 mono: &mut mono,
+                return_type: signature.result,
                 subst: HashMap::new(),
                 declared_effects,
                 handled: Vec::new(),
@@ -3375,6 +3472,7 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
         let lowered = {
             let mut lowering = Lowering {
                 mono: &mut mono,
+                return_type: signature.result,
                 subst,
                 declared_effects,
                 handled: Vec::new(),
@@ -3505,7 +3603,8 @@ fn expr_effects(expr: &HirExpr, effects: &mut Effects) {
                 block_effects(&arm.body, effects);
             }
         }
-        HirExprKind::Field(value, _)
+        HirExprKind::Try { value, .. }
+        | HirExprKind::Field(value, _)
         | HirExprKind::Unary(_, value)
         | HirExprKind::Len(value)
         | HirExprKind::Arg(value) => expr_effects(value, effects),
