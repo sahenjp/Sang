@@ -1,4 +1,4 @@
-//! Dynamic CUDA Driver API backend for GPU-offloaded Myers Levenshtein.
+//! Dynamic CUDA Driver API backend for GPU-offloaded Turbo Hybrid Myers Levenshtein.
 //! Loads `libcuda.so.1` at run time and executes the embedded PTX kernel.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
@@ -44,7 +44,7 @@ type CuCtxSynchronizeFn = unsafe extern "C" fn() -> CuResult;
 struct CudaRuntime {
     ctx: CuContext,
     fn_build_peq: CuFunction,
-    fn_myers_warp: CuFunction,
+    fn_myers_turbo: CuFunction,
     cu_ctx_set_current: CuCtxSetCurrentFn,
     cu_mem_alloc: CuMemAllocFn,
     cu_mem_free: CuMemFreeFn,
@@ -118,20 +118,20 @@ fn init_cuda() -> Result<Mutex<CudaRuntime>, String> {
             return Err(format!("cuModuleLoadData failed with {rc}"));
         }
         let mut fn_build_peq: CuFunction = ptr::null_mut();
-        let name_peq = CString::new("build_peq_kernel").unwrap();
+        let name_peq = CString::new("build_peq_u32").unwrap();
         if cu_module_get_function(&mut fn_build_peq, module, name_peq.as_ptr()) != 0 {
-            return Err("cuModuleGetFunction(build_peq_kernel) failed".to_string());
+            return Err("cuModuleGetFunction(build_peq_u32) failed".to_string());
         }
-        let mut fn_myers_warp: CuFunction = ptr::null_mut();
-        let name_myers = CString::new("myers_warp_kernel").unwrap();
-        if cu_module_get_function(&mut fn_myers_warp, module, name_myers.as_ptr()) != 0 {
-            return Err("cuModuleGetFunction(myers_warp_kernel) failed".to_string());
+        let mut fn_myers_turbo: CuFunction = ptr::null_mut();
+        let name_myers = CString::new("myers_turbo_kernel").unwrap();
+        if cu_module_get_function(&mut fn_myers_turbo, module, name_myers.as_ptr()) != 0 {
+            return Err("cuModuleGetFunction(myers_turbo_kernel) failed".to_string());
         }
 
         Ok(Mutex::new(CudaRuntime {
             ctx,
             fn_build_peq,
-            fn_myers_warp,
+            fn_myers_turbo,
             cu_ctx_set_current,
             cu_mem_alloc,
             cu_mem_free,
@@ -173,15 +173,35 @@ pub fn gpu_levenshtein_sum(text: &[u8], iters: i64) -> Result<i64, String> {
     if count < 2 {
         return Ok(0);
     }
-    let mut pair_i: Vec<i32> = Vec::new();
-    let mut pair_j: Vec<i32> = Vec::new();
+
+    let mut short_pairs: Vec<(i32, i32, i32)> = Vec::new();
+    let mut long_pairs: Vec<(i32, i32, i32)> = Vec::new();
     for i in 0..count {
         for j in (i + 1)..count {
-            pair_i.push(i);
-            pair_j.push(j);
+            let (pat, txt) = if lens[i as usize] <= lens[j as usize] {
+                (i, j)
+            } else {
+                (j, i)
+            };
+            let m = lens[pat as usize];
+            let n = lens[txt as usize];
+            if m <= 64 {
+                short_pairs.push((pat, txt, n));
+            } else {
+                long_pairs.push((pat, txt, n));
+            }
         }
     }
-    let num_pairs = pair_i.len() as i32;
+    // Sort descending by text length so warps execute uniform loop bounds.
+    short_pairs.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+    long_pairs.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+
+    let s_pat: Vec<i32> = short_pairs.iter().map(|x| x.0).collect();
+    let s_txt: Vec<i32> = short_pairs.iter().map(|x| x.1).collect();
+    let l_pat: Vec<i32> = long_pairs.iter().map(|x| x.0).collect();
+    let l_txt: Vec<i32> = long_pairs.iter().map(|x| x.1).collect();
+    let ns = s_pat.len() as i32;
+    let nl = l_pat.len() as i32;
 
     let rt_lock = CUDA_RT.get_or_init(init_cuda).as_ref().map_err(|e| e.clone())?;
     let rt = rt_lock.lock().map_err(|_| "CUDA mutex poisoned".to_string())?;
@@ -191,27 +211,40 @@ pub fn gpu_levenshtein_sum(text: &[u8], iters: i64) -> Result<i64, String> {
         let mut d_bytes: CuDevicePtr = 0;
         let mut d_offs: CuDevicePtr = 0;
         let mut d_lens: CuDevicePtr = 0;
-        let mut d_pi: CuDevicePtr = 0;
-        let mut d_pj: CuDevicePtr = 0;
+        let mut d_sp: CuDevicePtr = 0;
+        let mut d_st: CuDevicePtr = 0;
+        let mut d_lp: CuDevicePtr = 0;
+        let mut d_lt: CuDevicePtr = 0;
         let mut d_peq: CuDevicePtr = 0;
         let mut d_sum: CuDevicePtr = 0;
 
-        let peq_bytes = (count as usize) * 12 * 128 * 8;
+        let peq_bytes = (count as usize) * 24 * 128 * 4;
         (rt.cu_mem_alloc)(&mut d_bytes, text.len().max(1));
         (rt.cu_mem_alloc)(&mut d_offs, offs.len() * 4);
         (rt.cu_mem_alloc)(&mut d_lens, lens.len() * 4);
-        (rt.cu_mem_alloc)(&mut d_pi, pair_i.len() * 4);
-        (rt.cu_mem_alloc)(&mut d_pj, pair_j.len() * 4);
+        (rt.cu_mem_alloc)(&mut d_sp, (s_pat.len() * 4).max(4));
+        (rt.cu_mem_alloc)(&mut d_st, (s_txt.len() * 4).max(4));
+        (rt.cu_mem_alloc)(&mut d_lp, (l_pat.len() * 4).max(4));
+        (rt.cu_mem_alloc)(&mut d_lt, (l_txt.len() * 4).max(4));
         (rt.cu_mem_alloc)(&mut d_peq, peq_bytes);
         (rt.cu_mem_alloc)(&mut d_sum, 8);
 
         (rt.cu_memcpy_htod)(d_bytes, text.as_ptr() as *const c_void, text.len());
         (rt.cu_memcpy_htod)(d_offs, offs.as_ptr() as *const c_void, offs.len() * 4);
         (rt.cu_memcpy_htod)(d_lens, lens.as_ptr() as *const c_void, lens.len() * 4);
-        (rt.cu_memcpy_htod)(d_pi, pair_i.as_ptr() as *const c_void, pair_i.len() * 4);
-        (rt.cu_memcpy_htod)(d_pj, pair_j.as_ptr() as *const c_void, pair_j.len() * 4);
+        if !s_pat.is_empty() {
+            (rt.cu_memcpy_htod)(d_sp, s_pat.as_ptr() as *const c_void, s_pat.len() * 4);
+            (rt.cu_memcpy_htod)(d_st, s_txt.as_ptr() as *const c_void, s_txt.len() * 4);
+        }
+        if !l_pat.is_empty() {
+            (rt.cu_memcpy_htod)(d_lp, l_pat.as_ptr() as *const c_void, l_pat.len() * 4);
+            (rt.cu_memcpy_htod)(d_lt, l_txt.as_ptr() as *const c_void, l_txt.len() * 4);
+        }
 
-        let blocks = ((num_pairs + 15) / 16) as c_uint;
+        let long_blocks = (nl + 1) / 2;
+        let short_blocks = (ns + 63) / 64;
+        let total_blocks = (long_blocks + short_blocks) as c_uint;
+
         for _ in 0..iters {
             (rt.cu_memset_d8)(d_sum, 0, 8);
             let mut count_arg = count;
@@ -225,7 +258,7 @@ pub fn gpu_levenshtein_sum(text: &[u8], iters: i64) -> Result<i64, String> {
             (rt.cu_launch_kernel)(
                 rt.fn_build_peq,
                 count as c_uint,
-                12,
+                24,
                 1,
                 128,
                 1,
@@ -236,23 +269,29 @@ pub fn gpu_levenshtein_sum(text: &[u8], iters: i64) -> Result<i64, String> {
                 ptr::null_mut(),
             );
 
-            let mut np_arg = num_pairs;
-            let mut myers_params: [*mut c_void; 8] = [
+            let mut nl_arg = nl;
+            let mut lb_arg = long_blocks;
+            let mut ns_arg = ns;
+            let mut myers_params: [*mut c_void; 12] = [
                 &mut d_bytes as *mut _ as *mut c_void,
                 &mut d_offs as *mut _ as *mut c_void,
                 &mut d_lens as *mut _ as *mut c_void,
                 &mut d_peq as *mut _ as *mut c_void,
-                &mut d_pi as *mut _ as *mut c_void,
-                &mut d_pj as *mut _ as *mut c_void,
-                &mut np_arg as *mut _ as *mut c_void,
+                &mut d_lp as *mut _ as *mut c_void,
+                &mut d_lt as *mut _ as *mut c_void,
+                &mut nl_arg as *mut _ as *mut c_void,
+                &mut lb_arg as *mut _ as *mut c_void,
+                &mut d_sp as *mut _ as *mut c_void,
+                &mut d_st as *mut _ as *mut c_void,
+                &mut ns_arg as *mut _ as *mut c_void,
                 &mut d_sum as *mut _ as *mut c_void,
             ];
             (rt.cu_launch_kernel)(
-                rt.fn_myers_warp,
-                blocks,
+                rt.fn_myers_turbo,
+                total_blocks,
                 1,
                 1,
-                256,
+                64,
                 1,
                 1,
                 0,
@@ -269,8 +308,10 @@ pub fn gpu_levenshtein_sum(text: &[u8], iters: i64) -> Result<i64, String> {
         (rt.cu_mem_free)(d_bytes);
         (rt.cu_mem_free)(d_offs);
         (rt.cu_mem_free)(d_lens);
-        (rt.cu_mem_free)(d_pi);
-        (rt.cu_mem_free)(d_pj);
+        (rt.cu_mem_free)(d_sp);
+        (rt.cu_mem_free)(d_st);
+        (rt.cu_mem_free)(d_lp);
+        (rt.cu_mem_free)(d_lt);
         (rt.cu_mem_free)(d_peq);
         (rt.cu_mem_free)(d_sum);
 
