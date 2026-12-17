@@ -12,10 +12,11 @@ pub(super) fn callback(worker: &str) -> Option<&str> {
     worker
         .strip_prefix("$par_sum$")
         .or_else(|| worker.strip_prefix("$par_sum_by$"))
+        .or_else(|| worker.strip_prefix("$par_sum_with$"))
 }
 
 pub(super) fn verify(program: &MirProgram, hir: &HirProgram) -> Result<()> {
-    if !["par_sum", "par_sum_by"]
+    if !["par_sum", "par_sum_by", "par_sum_with"]
         .iter()
         .any(|&name| program.structs.runtime.contains_key(name))
     {
@@ -44,18 +45,18 @@ pub(super) fn verify(program: &MirProgram, hir: &HirProgram) -> Result<()> {
             else {
                 continue;
             };
-            if matches!(callee.as_str(), "par_sum" | "par_sum_by") {
+            if matches!(callee.as_str(), "par_sum" | "par_sum_by" | "par_sum_with") {
                 let &target = args.last().and_then(|v| addresses.get(v)).ok_or_else(|| {
                     Error::new("parallel callback must have a known function address")
                 })?;
-                todo.push(target);
+                todo.push((target, callee.as_str() == "par_sum_with"));
             }
         }
     }
 
     let mut visited = HashSet::new();
-    while let Some(name) = todo.pop() {
-        if !visited.insert(name) {
+    while let Some((name, allow_buffers)) = todo.pop() {
+        if !visited.insert((name, allow_buffers)) {
             continue;
         }
         let f = functions
@@ -72,10 +73,15 @@ pub(super) fn verify(program: &MirProgram, hir: &HirProgram) -> Result<()> {
         };
         // The compiler's slice worker may read its immutable input. A source
         // identifier cannot contain '$', and no user callback gets this type.
-        let slice_worker = name.starts_with("$par_sum_by$");
+        let slice_worker = name.starts_with("$par_sum_by$") || name.starts_with("$par_sum_with$");
         for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
             match inst {
-                MirInst::BufferLoad { .. } if slice_worker => {}
+                MirInst::BufferLoad { .. } if slice_worker || allow_buffers => {}
+                MirInst::BufferAlloc { .. }
+                | MirInst::BufferFree { .. }
+                | MirInst::BufferStore { .. }
+                | MirInst::BufferLen { .. }
+                    if allow_buffers => {}
                 MirInst::Const { .. }
                 | MirInst::FloatConst { .. }
                 | MirInst::Unary { .. }
@@ -83,7 +89,7 @@ pub(super) fn verify(program: &MirProgram, hir: &HirProgram) -> Result<()> {
                 | MirInst::LocalGet { .. }
                 | MirInst::LocalSet { .. } => {}
                 MirInst::Call { function, .. } if functions.contains_key(function.as_str()) => {
-                    todo.push(function.as_str());
+                    todo.push((function.as_str(), allow_buffers));
                 }
                 MirInst::Call { function, .. } => return Err(reject(function)),
                 MirInst::CallIndirect { .. } => return Err(reject("an indirect call")),
@@ -95,7 +101,8 @@ pub(super) fn verify(program: &MirProgram, hir: &HirProgram) -> Result<()> {
         }
         if !f.values.iter().chain(&f.locals).all(|ty| {
             matches!(ty, Type::I64 | Type::F64 | Type::Bool | Type::Unit)
-                || (slice_worker && *ty == Type::Slice)
+                || ((slice_worker || allow_buffers) && *ty == Type::Slice)
+                || (allow_buffers && *ty == Type::Buffer)
         }) {
             return Err(reject("a nonnumeric value"));
         }
@@ -109,7 +116,11 @@ pub(super) fn verify(program: &MirProgram, hir: &HirProgram) -> Result<()> {
 pub(super) fn lower(program: &mut MirProgram) -> Result<bool> {
     let mut generated = Vec::new();
     let mut seen = HashSet::new();
-    for (op, input) in [("par_sum", Type::I64), ("par_sum_by", Type::Slice)] {
+    for (op, input) in [
+        ("par_sum", Type::I64),
+        ("par_sum_by", Type::Slice),
+        ("par_sum_with", Type::Slice),
+    ] {
         if !program.structs.runtime.contains_key(op) {
             continue;
         }
@@ -143,7 +154,7 @@ pub(super) fn lower(program: &mut MirProgram) -> Result<bool> {
                 }
                 let name = format!("${op}${function}");
                 if seen.insert(name.clone()) {
-                    generated.push(worker(name.clone(), function, input)?);
+                    generated.push(worker(name.clone(), function, op, input)?);
                 }
                 *function = name;
                 f.values[*dst] = callback;
@@ -155,7 +166,7 @@ pub(super) fn lower(program: &mut MirProgram) -> Result<bool> {
     Ok(changed)
 }
 
-fn worker(name: String, map: &str, input: Type) -> Result<MirFunction> {
+fn worker(name: String, map: &str, op: &str, input: Type) -> Result<MirFunction> {
     let abortable = HashSet::new();
     let mut b = Builder::new(&abortable, &[]);
     let entry = b.block();
@@ -188,7 +199,9 @@ fn worker(name: String, map: &str, input: Type) -> Result<MirFunction> {
             else_args: vec![],
         },
     )?;
-    let item = if input == Type::Slice {
+    let call_args = if op == "par_sum_with" {
+        vec![i, data]
+    } else if input == Type::Slice {
         let dst = b.value(Type::I64);
         b.inst(
             body,
@@ -198,9 +211,9 @@ fn worker(name: String, map: &str, input: Type) -> Result<MirFunction> {
                 index: i,
             },
         );
-        dst
+        vec![dst]
     } else {
-        i
+        vec![i]
     };
     let value = b.value(Type::I64);
     b.inst(
@@ -208,7 +221,7 @@ fn worker(name: String, map: &str, input: Type) -> Result<MirFunction> {
         MirInst::Call {
             dst: value,
             function: map.into(),
-            args: vec![item],
+            args: call_args,
         },
     );
     let sum = b.binary_inst(body, Type::I64, BinOp::Add, total, value);

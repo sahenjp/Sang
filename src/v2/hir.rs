@@ -972,6 +972,8 @@ const LIBRARY: &[&str] = &[
     "clear",
     "par_sum",
     "par_sum_by",
+    "par_sum_with",
+    "gpu_levenshtein_sum",
     "args_len",
     "arg_at",
     "print",
@@ -2524,23 +2526,31 @@ impl Lowering<'_, '_> {
         let (params, result) = match name {
             "push" => (vec![Type::Buffer, I64], I64),
             "pop" | "clear" => (vec![Type::Buffer], I64),
-            "par_sum" | "par_sum_by" => {
-                let callback = self.mono.structs.function_type(Signature {
-                    params: vec![I64],
-                    result: I64,
-                });
-                let params = if name == "par_sum" {
-                    vec![I64, I64, I64, callback]
+            "par_sum" | "par_sum_by" | "par_sum_with" => {
+                if name == "par_sum_with" {
+                    let callback = self.mono.structs.function_type(Signature {
+                        params: vec![I64, Type::Slice],
+                        result: I64,
+                    });
+                    (vec![Type::Slice, I64, I64, I64, callback], I64)
                 } else {
-                    vec![Type::Slice, I64, callback]
-                };
-                (params, I64)
+                    let callback = self.mono.structs.function_type(Signature {
+                        params: vec![I64],
+                        result: I64,
+                    });
+                    let params = if name == "par_sum" {
+                        vec![I64, I64, I64, callback]
+                    } else {
+                        vec![Type::Slice, I64, callback]
+                    };
+                    (params, I64)
+                }
             }
             "args_len" => (vec![], I64),
             "arg_at" => (vec![I64], CStr),
             "print" | "println" | "eprintln" => (vec![CStr], I64),
             "exit" => (vec![I64], I64),
-            "str_count_byte" | "str_byte_at" => (vec![CStr, I64], I64),
+            "str_count_byte" | "str_byte_at" | "gpu_levenshtein_sum" => (vec![CStr, I64], I64),
             "int_to_str" => (vec![I64], CStr),
             "str_len" => (vec![CStr], I64),
             "str_eq" | "str_starts_with" | "str_ends_with" => (vec![CStr, CStr], Bool),
@@ -2786,7 +2796,7 @@ impl Lowering<'_, '_> {
                         ));
                     }
                 }
-                if matches!(name, "par_sum" | "par_sum_by") {
+                if matches!(name, "par_sum" | "par_sum_by" | "par_sum_with") {
                     let map = lowered.last().expect("checked parallel callback");
                     if !matches!(map.kind, HirExprKind::FuncAddr(_)) {
                         return Err(Error::at(

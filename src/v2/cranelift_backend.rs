@@ -704,7 +704,7 @@ fn compile_function<M: Backend>(
                                     };
                                     call_args.push(builder.ins().iconst(types::I64, words as i64));
                                 }
-                                if !library || matches!(callee.as_str(), "par_sum" | "par_sum_by") {
+                                if !library || matches!(callee.as_str(), "par_sum" | "par_sum_by" | "par_sum_with") {
                                     call_args.push(fuel);
                                 }
                                 let ty = function.values[*dst];
@@ -1368,7 +1368,7 @@ pub fn declare_program<M: Module>(
         let mut sig = module.make_signature();
         sig.params
             .resize(signature.params.len(), AbiParam::new(types::I64));
-        if name.starts_with("str_keep.") || matches!(name.as_str(), "par_sum" | "par_sum_by") {
+        if name.starts_with("str_keep.") || matches!(name.as_str(), "par_sum" | "par_sum_by" | "par_sum_with") {
             sig.params.push(AbiParam::new(types::I64));
         }
         // Runtime results use the same caller-owned aggregate slot as Sang calls.

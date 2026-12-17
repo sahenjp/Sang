@@ -18,6 +18,7 @@ mod cranelift_backend;
 pub mod edit;
 pub mod error;
 pub mod format;
+pub mod gpu_cuda;
 pub mod hir;
 pub mod jit;
 pub mod json;

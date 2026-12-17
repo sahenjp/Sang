@@ -1,0 +1,10 @@
+fn main() i64 !io {
+    let iters = match parse_int(arg_at(2)) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 1,
+    }
+    match read_file(arg_at(1)) {
+        Result::Ok(text) => gpu_levenshtein_sum(text, iters),
+        Result::Err(_) => -1,
+    }
+}

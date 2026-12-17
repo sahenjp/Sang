@@ -228,3 +228,17 @@ pub extern "C" fn sangc_v2_rt_par_sum_by(
     let job = unsafe { Job::buffer(data, sangc_v2_rt_buffer_len(data), reduce, fuel) };
     parallel_sum(job, workers)
 }
+
+#[no_mangle]
+pub extern "C" fn sangc_v2_rt_par_sum_with(
+    data: i64,
+    start: i64,
+    end: i64,
+    workers: i64,
+    reduce: Reduce,
+    fuel: i64,
+) -> i64 {
+    // SAFETY: compiler-verified immutable borrow spans the entire operation.
+    let job = unsafe { Job::range_with(start, end, data, reduce, fuel) };
+    parallel_sum(job, workers)
+}

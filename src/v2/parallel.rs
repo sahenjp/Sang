@@ -37,6 +37,24 @@ impl Job {
         }
     }
 
+    /// SAFETY: data is a live buffer whose header and payload stay immutable
+    /// until all pieces have completed.
+    pub(super) unsafe fn range_with(
+        start: i64,
+        end: i64,
+        data: i64,
+        reduce: Reduce,
+        fuel: i64,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            data,
+            reduce,
+            fuel,
+        }
+    }
+
     pub(super) fn parts(self, requested: i64) -> Result<impl Iterator<Item = Self>, &'static str> {
         if !(1..=MAX_WORKERS as i64).contains(&requested) {
             return Err(WORKERS_ERROR);

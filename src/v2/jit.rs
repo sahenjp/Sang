@@ -500,6 +500,26 @@ extern "C" fn par_sum_by(data: i64, workers: i64, reduce: parallel::Reduce, fuel
     parallel_sum(job, workers)
 }
 
+extern "C" fn par_sum_with(
+    data: i64,
+    start: i64,
+    end: i64,
+    workers: i64,
+    reduce: parallel::Reduce,
+    fuel: i64,
+) -> i64 {
+    // SAFETY: MIR verifies this slice borrow. No worker can write to it,
+    // and parallel_sum joins every worker before releasing the borrow.
+    let job = unsafe { parallel::Job::range_with(start, end, data, reduce, fuel) };
+    parallel_sum(job, workers)
+}
+
+extern "C" fn gpu_levenshtein_sum(s: i64, iters: i64) -> i64 {
+    let bytes = unsafe { std::ffi::CStr::from_ptr(s as *const std::ffi::c_char).to_bytes() };
+    crate::v2::gpu_cuda::gpu_levenshtein_sum(bytes, iters)
+        .unwrap_or_else(|e| runtime_exit(&e))
+}
+
 extern "C" fn sangc_arg(index: i64) -> i64 {
     if index < 0 {
         runtime_exit("invalid argument index");
@@ -572,6 +592,8 @@ fn prepare_module(
     jit_builder.symbol("sangc_v2_rt_clear", sangc_v2_rt_clear as *const u8);
     jit_builder.symbol("sangc_v2_rt_par_sum", par_sum as *const u8);
     jit_builder.symbol("sangc_v2_rt_par_sum_by", par_sum_by as *const u8);
+    jit_builder.symbol("sangc_v2_rt_par_sum_with", par_sum_with as *const u8);
+    jit_builder.symbol("sangc_v2_rt_gpu_levenshtein_sum", gpu_levenshtein_sum as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_count_byte", str_count_byte as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_mark", str_mark as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_keep", str_keep as *const u8);

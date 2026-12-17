@@ -1,0 +1,179 @@
+fn score_word(i i64, ctx [i64]) i64 {
+    let count = ctx[0]
+    let lens_base = 1 + count
+    let bytes_base = 1 + count + count
+    let off_i = ctx[1 + i]
+    let m = ctx[lens_base + i]
+    let size = len(ctx) - bytes_base
+
+    mut matches_by_byte = buffer(256, 0)
+    mut sum = 0
+
+    if m <= 60 {
+        mut top = 1
+        for k in 0..m {
+            if k > 0 { top = top + top; 0 } else { 0 }
+            let b = ctx[bytes_base + off_i + k]
+            matches_by_byte[b] = matches_by_byte[b] + top
+        }
+        let mask = top + top - 1
+        for j in (i + 1)..count {
+            mut pv = mask
+            mut mv = 0
+            mut dist = m
+            let begin = bytes_base + ctx[1 + j]
+            let end = begin + ctx[lens_base + j]
+            for p in begin..end {
+                let eq = matches_by_byte[ctx[p]]
+                let xv = bit_or(eq, mv)
+                let xh = bit_and(mask, bit_or(bit_xor(bit_and(eq, pv) + pv, pv), eq))
+                let ph = bit_or(mv, mask - bit_or(xh, pv))
+                let mh = bit_and(pv, xh)
+                if bit_and(ph, top) != 0 { dist = dist + 1; 0 } else { 0 }
+                if bit_and(mh, top) != 0 { dist = dist - 1; 0 } else { 0 }
+                let shifted_p = bit_and(mask, ph + ph + 1)
+                let shifted_m = bit_and(mask, mh + mh)
+                pv = bit_or(shifted_m, mask - bit_or(xv, shifted_p))
+                mv = bit_and(shifted_p, xv)
+            }
+            sum = sum + dist
+        }
+        sum
+    } else {
+        mut delta = buffer(size, 0)
+        mut base = 0
+        while base < m {
+            let remaining = m - base
+            let width = if remaining < 60 { remaining } else { 60 }
+            let start_block = bytes_base + off_i + base
+            mut top = 1
+            for k in 0..width {
+                if k > 0 { top = top + top; 0 } else { 0 }
+                let b = ctx[start_block + k]
+                matches_by_byte[b] = matches_by_byte[b] + top
+            }
+            let mask = top + top - 1
+            for j in (i + 1)..count {
+                mut pv = mask
+                mut mv = 0
+                let begin = ctx[1 + j]
+                let end = begin + ctx[lens_base + j]
+                for p in begin..end {
+                    let hin = if base == 0 { 1 } else { delta[p] }
+                    let neg = if hin < 0 { 1 } else { 0 }
+                    let pos_in = if hin > 0 { 1 } else { 0 }
+                    let eq = matches_by_byte[ctx[bytes_base + p]]
+                    let xv = bit_or(eq, mv)
+                    let seeded = bit_or(eq, neg)
+                    let carry = bit_and(seeded, pv) + pv
+                    let xh = bit_and(mask, bit_or(bit_xor(carry, pv), seeded))
+                    let ph = bit_or(mv, mask - bit_or(xh, pv))
+                    let mh = bit_and(pv, xh)
+                    let plus = if bit_and(ph, top) == 0 { 0 } else { 1 }
+                    let minus = if bit_and(mh, top) == 0 { 0 } else { 1 }
+                    delta[p] = plus - minus
+                    let shifted_p = bit_and(mask, ph + ph + pos_in)
+                    let shifted_m = bit_and(mask, mh + mh + neg)
+                    pv = bit_or(shifted_m, mask - bit_or(xv, shifted_p))
+                    mv = bit_and(shifted_p, xv)
+                }
+            }
+            for k in 0..width {
+                matches_by_byte[ctx[start_block + k]] = 0
+            }
+            base = base + width
+        }
+        for j in (i + 1)..count {
+            sum = sum + m
+            let begin = ctx[1 + j]
+            for p in begin..(begin + ctx[lens_base + j]) {
+                sum = sum + delta[p]
+            }
+        }
+        sum
+    }
+}
+
+fn worker_pair(idx i64, ctx [i64]) i64 {
+    let count = ctx[0]
+    let other = count - 1 - idx
+    if other > idx {
+        score_word(idx, ctx) + score_word(other, ctx)
+    } else {
+        score_word(idx, ctx)
+    }
+}
+
+fn run_bench(text str, iters i64, workers i64) i64 {
+    let size = str_len(text)
+    mut offs = buffer(size + 1, 0)
+    mut lens = buffer(size + 1, 0)
+    mut count = 0
+    mut start = 0
+    mut pos = 0
+
+    while pos < size {
+        let b = str_byte_at(text, pos)
+        if b == 10 {
+            let wlen = pos - start
+            if wlen > 0 {
+                offs[count] = start
+                lens[count] = wlen
+                count = count + 1
+                0
+            } else {
+                0
+            }
+            start = pos + 1
+            0
+        } else {
+            0
+        }
+        pos = pos + 1
+    }
+    if start < size {
+        offs[count] = start
+        lens[count] = size - start
+        count = count + 1
+        0
+    } else {
+        0
+    }
+
+    let bytes_base = 1 + count + count
+    mut ctx = buffer(bytes_base + size, 0)
+    ctx[0] = count
+    for k in 0..count {
+        ctx[1 + k] = offs[k]
+        ctx[1 + count + k] = lens[k]
+    }
+    for p in 0..size {
+        ctx[bytes_base + p] = str_byte_at(text, p)
+    }
+
+    let half = (count + 1) / 2
+    mut last_sum = 0
+    for it in 0..iters {
+        last_sum = par_sum_with(ctx, 0, half, workers, worker_pair)
+    }
+    last_sum
+}
+
+fn main() i64 !io {
+    let iters = match parse_int(arg_at(2)) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 1,
+    }
+    let workers = if args_len() > 3 {
+        match parse_int(arg_at(3)) {
+            Result::Ok(n) => n,
+            Result::Err(_) => 16,
+        }
+    } else {
+        16
+    }
+    match read_file(arg_at(1)) {
+        Result::Ok(text) => run_bench(text, iters, workers),
+        Result::Err(_) => -1,
+    }
+}
