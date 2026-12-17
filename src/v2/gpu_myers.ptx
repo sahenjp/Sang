@@ -7,7 +7,7 @@
 //
 
 .version 9.5
-.target sm_86
+.target sm_75
 .address_size 64
 
 	// .globl	build_peq_u32

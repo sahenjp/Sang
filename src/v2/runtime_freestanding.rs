@@ -1188,6 +1188,11 @@ pub extern "C" fn sangc_v2_rt_str_len(s: *const u8) -> i64 {
 }
 
 #[no_mangle]
+pub extern "C" fn sangc_v2_rt_gpu_levenshtein_sum(_s: *const u8, _iters: i64) -> i64 {
+    simple_error("gpu_levenshtein_sum is only supported under `sangc v2 run` (JIT host CUDA)")
+}
+
+#[no_mangle]
 pub extern "C" fn sangc_v2_rt_str_byte_at(s: *const u8, idx: i64) -> i64 {
     if idx < 0 {
         simple_error("str_byte_at index out of bounds");

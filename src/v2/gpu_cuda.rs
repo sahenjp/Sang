@@ -1,11 +1,14 @@
 //! Dynamic CUDA Driver API backend for GPU-offloaded Turbo Hybrid Myers Levenshtein.
 //! Loads `libcuda.so.1` at run time and executes the embedded PTX kernel.
+//! Falls back to exact CPU Levenshtein for inputs exceeding 768 bytes per word,
+//! containing non-ASCII bytes (>= 128), or when CUDA is unavailable.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 const PTX_SOURCE: &str = include_str!("gpu_myers.ptx");
+const MAX_GPU_WORD_LEN: usize = 768;
 
 type CuResult = c_int;
 type CuDevice = c_int;
@@ -60,6 +63,41 @@ unsafe impl Sync for CudaRuntime {}
 
 static CUDA_RT: OnceLock<Result<Mutex<CudaRuntime>, String>> = OnceLock::new();
 
+fn check_cu(rc: CuResult, op: &str) -> Result<(), String> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("{op} failed with CUDA error {rc}"))
+    }
+}
+
+/// RAII guard for CUDA device allocations so early returns never leak VRAM.
+struct DeviceBuf {
+    ptr: CuDevicePtr,
+    free_fn: CuMemFreeFn,
+}
+
+impl DeviceBuf {
+    unsafe fn alloc(rt: &CudaRuntime, bytes: usize) -> Result<Self, String> {
+        let mut ptr: CuDevicePtr = 0;
+        check_cu((rt.cu_mem_alloc)(&mut ptr, bytes.max(1)), "cuMemAlloc_v2")?;
+        Ok(Self {
+            ptr,
+            free_fn: rt.cu_mem_free,
+        })
+    }
+}
+
+impl Drop for DeviceBuf {
+    fn drop(&mut self) {
+        if self.ptr != 0 {
+            unsafe {
+                let _ = (self.free_fn)(self.ptr);
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
@@ -100,33 +138,29 @@ fn init_cuda() -> Result<Mutex<CudaRuntime>, String> {
         let cu_launch_kernel: CuLaunchKernelFn = load_sym(handle, "cuLaunchKernel")?;
         let cu_ctx_sync: CuCtxSynchronizeFn = load_sym(handle, "cuCtxSynchronize")?;
 
-        if cu_init(0) != 0 {
-            return Err("cuInit failed".to_string());
-        }
+        check_cu(cu_init(0), "cuInit")?;
         let mut dev: CuDevice = 0;
-        if cu_device_get(&mut dev, 0) != 0 {
-            return Err("cuDeviceGet(0) failed".to_string());
-        }
+        check_cu(cu_device_get(&mut dev, 0), "cuDeviceGet")?;
         let mut ctx: CuContext = ptr::null_mut();
-        if cu_ctx_create(&mut ctx, 0, dev) != 0 {
-            return Err("cuCtxCreate_v2 failed".to_string());
-        }
+        check_cu(cu_ctx_create(&mut ctx, 0, dev), "cuCtxCreate_v2")?;
         let ptx_c = CString::new(PTX_SOURCE).map_err(|_| "invalid PTX NUL".to_string())?;
         let mut module: CuModule = ptr::null_mut();
-        let rc = cu_module_load_data(&mut module, ptx_c.as_ptr() as *const c_void);
-        if rc != 0 {
-            return Err(format!("cuModuleLoadData failed with {rc}"));
-        }
+        check_cu(
+            cu_module_load_data(&mut module, ptx_c.as_ptr() as *const c_void),
+            "cuModuleLoadData",
+        )?;
         let mut fn_build_peq: CuFunction = ptr::null_mut();
         let name_peq = CString::new("build_peq_u32").unwrap();
-        if cu_module_get_function(&mut fn_build_peq, module, name_peq.as_ptr()) != 0 {
-            return Err("cuModuleGetFunction(build_peq_u32) failed".to_string());
-        }
+        check_cu(
+            cu_module_get_function(&mut fn_build_peq, module, name_peq.as_ptr()),
+            "cuModuleGetFunction(build_peq_u32)",
+        )?;
         let mut fn_myers_turbo: CuFunction = ptr::null_mut();
         let name_myers = CString::new("myers_turbo_kernel").unwrap();
-        if cu_module_get_function(&mut fn_myers_turbo, module, name_myers.as_ptr()) != 0 {
-            return Err("cuModuleGetFunction(myers_turbo_kernel) failed".to_string());
-        }
+        check_cu(
+            cu_module_get_function(&mut fn_myers_turbo, module, name_myers.as_ptr()),
+            "cuModuleGetFunction(myers_turbo_kernel)",
+        )?;
 
         Ok(Mutex::new(CudaRuntime {
             ctx,
@@ -149,30 +183,89 @@ fn init_cuda() -> Result<Mutex<CudaRuntime>, String> {
     Err("CUDA GPU offload is only supported on Unix hosts".to_string())
 }
 
+/// Exact 1-row Wagner-Fischer CPU fallback for arbitrary byte sequences and lengths.
+fn cpu_levenshtein_sum(words: &[&[u8]], iters: i64) -> i64 {
+    let max_len = words.iter().map(|w| w.len()).max().unwrap_or(0);
+    let mut row = vec![0usize; max_len + 1];
+    let mut last_sum = 0i64;
+    for _ in 0..iters {
+        let mut sum = 0i64;
+        for i in 0..words.len() {
+            for j in (i + 1)..words.len() {
+                let (s1, s2) = if words[i].len() <= words[j].len() {
+                    (words[i], words[j])
+                } else {
+                    (words[j], words[i])
+                };
+                let m = s1.len();
+                for (k, slot) in row.iter_mut().take(m + 1).enumerate() {
+                    *slot = k;
+                }
+                for (r, &c2) in s2.iter().enumerate() {
+                    let mut prev_diag = r;
+                    row[0] = r + 1;
+                    for (c, &c1) in s1.iter().enumerate() {
+                        let up = row[c + 1];
+                        let left = row[c];
+                        let cost = usize::from(c1 != c2);
+                        row[c + 1] = (up + 1).min(left + 1).min(prev_diag + cost);
+                        prev_diag = up;
+                    }
+                }
+                sum = sum.wrapping_add(row[m] as i64);
+            }
+        }
+        last_sum = sum;
+    }
+    last_sum
+}
+
 pub fn gpu_levenshtein_sum(text: &[u8], iters: i64) -> Result<i64, String> {
     if iters <= 0 {
         return Ok(0);
     }
     let mut offs: Vec<i32> = Vec::new();
     let mut lens: Vec<i32> = Vec::new();
+    let mut words: Vec<&[u8]> = Vec::new();
     let mut start = 0usize;
+    let mut max_word_len = 0usize;
+    let mut ascii_only = true;
     for (p, &b) in text.iter().enumerate() {
+        if b >= 128 {
+            ascii_only = false;
+        }
         if b == b'\n' {
             if p > start {
+                let wlen = p - start;
+                max_word_len = max_word_len.max(wlen);
                 offs.push(start as i32);
-                lens.push((p - start) as i32);
+                lens.push(wlen as i32);
+                words.push(&text[start..p]);
             }
             start = p + 1;
         }
     }
     if start < text.len() {
+        let wlen = text.len() - start;
+        max_word_len = max_word_len.max(wlen);
         offs.push(start as i32);
-        lens.push((text.len() - start) as i32);
+        lens.push(wlen as i32);
+        words.push(&text[start..]);
     }
     let count = offs.len() as i32;
     if count < 2 {
         return Ok(0);
     }
+
+    // Fall back to exact CPU implementation for non-ASCII or >768-byte words.
+    if !ascii_only || max_word_len > MAX_GPU_WORD_LEN {
+        return Ok(cpu_levenshtein_sum(&words, iters));
+    }
+
+    let rt_lock = match CUDA_RT.get_or_init(init_cuda) {
+        Ok(lock) => lock,
+        Err(_) => return Ok(cpu_levenshtein_sum(&words, iters)),
+    };
 
     let mut short_pairs: Vec<(i32, i32, i32)> = Vec::new();
     let mut long_pairs: Vec<(i32, i32, i32)> = Vec::new();
@@ -203,117 +296,136 @@ pub fn gpu_levenshtein_sum(text: &[u8], iters: i64) -> Result<i64, String> {
     let ns = s_pat.len() as i32;
     let nl = l_pat.len() as i32;
 
-    let rt_lock = CUDA_RT.get_or_init(init_cuda).as_ref().map_err(|e| e.clone())?;
     let rt = rt_lock.lock().map_err(|_| "CUDA mutex poisoned".to_string())?;
 
     unsafe {
-        (rt.cu_ctx_set_current)(rt.ctx);
-        let mut d_bytes: CuDevicePtr = 0;
-        let mut d_offs: CuDevicePtr = 0;
-        let mut d_lens: CuDevicePtr = 0;
-        let mut d_sp: CuDevicePtr = 0;
-        let mut d_st: CuDevicePtr = 0;
-        let mut d_lp: CuDevicePtr = 0;
-        let mut d_lt: CuDevicePtr = 0;
-        let mut d_peq: CuDevicePtr = 0;
-        let mut d_sum: CuDevicePtr = 0;
-
+        check_cu((rt.cu_ctx_set_current)(rt.ctx), "cuCtxSetCurrent")?;
         let peq_bytes = (count as usize) * 24 * 128 * 4;
-        (rt.cu_mem_alloc)(&mut d_bytes, text.len().max(1));
-        (rt.cu_mem_alloc)(&mut d_offs, offs.len() * 4);
-        (rt.cu_mem_alloc)(&mut d_lens, lens.len() * 4);
-        (rt.cu_mem_alloc)(&mut d_sp, (s_pat.len() * 4).max(4));
-        (rt.cu_mem_alloc)(&mut d_st, (s_txt.len() * 4).max(4));
-        (rt.cu_mem_alloc)(&mut d_lp, (l_pat.len() * 4).max(4));
-        (rt.cu_mem_alloc)(&mut d_lt, (l_txt.len() * 4).max(4));
-        (rt.cu_mem_alloc)(&mut d_peq, peq_bytes);
-        (rt.cu_mem_alloc)(&mut d_sum, 8);
+        let d_bytes = DeviceBuf::alloc(&rt, text.len())?;
+        let d_offs = DeviceBuf::alloc(&rt, offs.len() * 4)?;
+        let d_lens = DeviceBuf::alloc(&rt, lens.len() * 4)?;
+        let d_sp = DeviceBuf::alloc(&rt, (s_pat.len() * 4).max(4))?;
+        let d_st = DeviceBuf::alloc(&rt, (s_txt.len() * 4).max(4))?;
+        let d_lp = DeviceBuf::alloc(&rt, (l_pat.len() * 4).max(4))?;
+        let d_lt = DeviceBuf::alloc(&rt, (l_txt.len() * 4).max(4))?;
+        let d_peq = DeviceBuf::alloc(&rt, peq_bytes)?;
+        let d_sum = DeviceBuf::alloc(&rt, 8)?;
 
-        (rt.cu_memcpy_htod)(d_bytes, text.as_ptr() as *const c_void, text.len());
-        (rt.cu_memcpy_htod)(d_offs, offs.as_ptr() as *const c_void, offs.len() * 4);
-        (rt.cu_memcpy_htod)(d_lens, lens.as_ptr() as *const c_void, lens.len() * 4);
+        check_cu(
+            (rt.cu_memcpy_htod)(d_bytes.ptr, text.as_ptr() as *const c_void, text.len()),
+            "cuMemcpyHtoD(bytes)",
+        )?;
+        check_cu(
+            (rt.cu_memcpy_htod)(d_offs.ptr, offs.as_ptr() as *const c_void, offs.len() * 4),
+            "cuMemcpyHtoD(offs)",
+        )?;
+        check_cu(
+            (rt.cu_memcpy_htod)(d_lens.ptr, lens.as_ptr() as *const c_void, lens.len() * 4),
+            "cuMemcpyHtoD(lens)",
+        )?;
         if !s_pat.is_empty() {
-            (rt.cu_memcpy_htod)(d_sp, s_pat.as_ptr() as *const c_void, s_pat.len() * 4);
-            (rt.cu_memcpy_htod)(d_st, s_txt.as_ptr() as *const c_void, s_txt.len() * 4);
+            check_cu(
+                (rt.cu_memcpy_htod)(d_sp.ptr, s_pat.as_ptr() as *const c_void, s_pat.len() * 4),
+                "cuMemcpyHtoD(s_pat)",
+            )?;
+            check_cu(
+                (rt.cu_memcpy_htod)(d_st.ptr, s_txt.as_ptr() as *const c_void, s_txt.len() * 4),
+                "cuMemcpyHtoD(s_txt)",
+            )?;
         }
         if !l_pat.is_empty() {
-            (rt.cu_memcpy_htod)(d_lp, l_pat.as_ptr() as *const c_void, l_pat.len() * 4);
-            (rt.cu_memcpy_htod)(d_lt, l_txt.as_ptr() as *const c_void, l_txt.len() * 4);
+            check_cu(
+                (rt.cu_memcpy_htod)(d_lp.ptr, l_pat.as_ptr() as *const c_void, l_pat.len() * 4),
+                "cuMemcpyHtoD(l_pat)",
+            )?;
+            check_cu(
+                (rt.cu_memcpy_htod)(d_lt.ptr, l_txt.as_ptr() as *const c_void, l_txt.len() * 4),
+                "cuMemcpyHtoD(l_txt)",
+            )?;
         }
 
         let long_blocks = (nl + 1) / 2;
         let short_blocks = (ns + 63) / 64;
         let total_blocks = (long_blocks + short_blocks) as c_uint;
 
+        let mut p_bytes = d_bytes.ptr;
+        let mut p_offs = d_offs.ptr;
+        let mut p_lens = d_lens.ptr;
+        let mut p_peq = d_peq.ptr;
+        let mut p_lp = d_lp.ptr;
+        let mut p_lt = d_lt.ptr;
+        let mut p_sp = d_sp.ptr;
+        let mut p_st = d_st.ptr;
+        let mut p_sum = d_sum.ptr;
+
         for _ in 0..iters {
-            (rt.cu_memset_d8)(d_sum, 0, 8);
+            check_cu((rt.cu_memset_d8)(d_sum.ptr, 0, 8), "cuMemsetD8(sum)")?;
             let mut count_arg = count;
             let mut peq_params: [*mut c_void; 5] = [
-                &mut d_bytes as *mut _ as *mut c_void,
-                &mut d_offs as *mut _ as *mut c_void,
-                &mut d_lens as *mut _ as *mut c_void,
+                &mut p_bytes as *mut _ as *mut c_void,
+                &mut p_offs as *mut _ as *mut c_void,
+                &mut p_lens as *mut _ as *mut c_void,
                 &mut count_arg as *mut _ as *mut c_void,
-                &mut d_peq as *mut _ as *mut c_void,
+                &mut p_peq as *mut _ as *mut c_void,
             ];
-            (rt.cu_launch_kernel)(
-                rt.fn_build_peq,
-                count as c_uint,
-                24,
-                1,
-                128,
-                1,
-                1,
-                0,
-                ptr::null_mut(),
-                peq_params.as_mut_ptr(),
-                ptr::null_mut(),
-            );
+            check_cu(
+                (rt.cu_launch_kernel)(
+                    rt.fn_build_peq,
+                    count as c_uint,
+                    24,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    peq_params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(build_peq_u32)",
+            )?;
 
             let mut nl_arg = nl;
             let mut lb_arg = long_blocks;
             let mut ns_arg = ns;
             let mut myers_params: [*mut c_void; 12] = [
-                &mut d_bytes as *mut _ as *mut c_void,
-                &mut d_offs as *mut _ as *mut c_void,
-                &mut d_lens as *mut _ as *mut c_void,
-                &mut d_peq as *mut _ as *mut c_void,
-                &mut d_lp as *mut _ as *mut c_void,
-                &mut d_lt as *mut _ as *mut c_void,
+                &mut p_bytes as *mut _ as *mut c_void,
+                &mut p_offs as *mut _ as *mut c_void,
+                &mut p_lens as *mut _ as *mut c_void,
+                &mut p_peq as *mut _ as *mut c_void,
+                &mut p_lp as *mut _ as *mut c_void,
+                &mut p_lt as *mut _ as *mut c_void,
                 &mut nl_arg as *mut _ as *mut c_void,
                 &mut lb_arg as *mut _ as *mut c_void,
-                &mut d_sp as *mut _ as *mut c_void,
-                &mut d_st as *mut _ as *mut c_void,
+                &mut p_sp as *mut _ as *mut c_void,
+                &mut p_st as *mut _ as *mut c_void,
                 &mut ns_arg as *mut _ as *mut c_void,
-                &mut d_sum as *mut _ as *mut c_void,
+                &mut p_sum as *mut _ as *mut c_void,
             ];
-            (rt.cu_launch_kernel)(
-                rt.fn_myers_turbo,
-                total_blocks,
-                1,
-                1,
-                64,
-                1,
-                1,
-                0,
-                ptr::null_mut(),
-                myers_params.as_mut_ptr(),
-                ptr::null_mut(),
-            );
+            check_cu(
+                (rt.cu_launch_kernel)(
+                    rt.fn_myers_turbo,
+                    total_blocks,
+                    1,
+                    1,
+                    64,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    myers_params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(myers_turbo_kernel)",
+            )?;
         }
-        (rt.cu_ctx_sync)();
+        check_cu((rt.cu_ctx_sync)(), "cuCtxSynchronize")?;
 
         let mut h_sum: u64 = 0;
-        (rt.cu_memcpy_dtoh)(&mut h_sum as *mut _ as *mut c_void, d_sum, 8);
-
-        (rt.cu_mem_free)(d_bytes);
-        (rt.cu_mem_free)(d_offs);
-        (rt.cu_mem_free)(d_lens);
-        (rt.cu_mem_free)(d_sp);
-        (rt.cu_mem_free)(d_st);
-        (rt.cu_mem_free)(d_lp);
-        (rt.cu_mem_free)(d_lt);
-        (rt.cu_mem_free)(d_peq);
-        (rt.cu_mem_free)(d_sum);
+        check_cu(
+            (rt.cu_memcpy_dtoh)(&mut h_sum as *mut _ as *mut c_void, d_sum.ptr, 8),
+            "cuMemcpyDtoH(sum)",
+        )?;
 
         Ok(h_sum as i64)
     }

@@ -337,3 +337,27 @@ fn unproven_or_trapping_divides_never_use_unsigned_lane_shifts() {
     let trap = Programs::new("fn main() i64 { par_sum(0, 257, 1, |x i64| 2 / (x - 6)) }");
     trap.check(&[], "", Some("division by zero"));
 }
+
+#[test]
+fn par_sum_with_reads_shared_slice_and_uses_local_buffers_safely() {
+    let p = Programs::new(
+        "fn work(i i64, ctx [i64]) i64 {
+            mut tmp = buffer(4, 0)
+            for k in 0..4 { tmp[k] = ctx[i] + k }
+            tmp[0] + tmp[1] + tmp[2] + tmp[3]
+         }
+         fn main() i64 {
+            let n = arg(0)
+            let workers = arg(1)
+            mut ctx = buffer(n, 0)
+            for i in 0..n { ctx[i] = i * 3 + 1 }
+            par_sum_with(ctx, 0, n, workers, work)
+         }",
+    );
+    for (n, workers) in [(0, 4), (1, 2), (17, 4), (129, 8)] {
+        let expected: i64 = (0..n).map(|i| 4 * (i * 3 + 1) + 6).sum();
+        p.check(&[n, workers], &format!("{expected}\n"), None);
+    }
+    p.check(&[10, 0], "", Some("parallel worker count must be in 1..=64"));
+    p.check(&[10, 65], "", Some("parallel worker count must be in 1..=64"));
+}
