@@ -9,9 +9,17 @@ use std::sync::{Mutex, OnceLock};
 
 const PTX_SOURCE: &str = include_str!("gpu_myers.ptx");
 const MAX_GPU_WORD_LEN: usize = 768;
-// Cap pairs sent to GPU to keep host/device memory bounded (~80 MB host, ~40 MB VRAM)
+// Cap pairs sent to GPU to keep host (~100 MB peak) and device (~79 MB) memory bounded
 // and guarantee all pair/block indices fit safely in i32.
 const MAX_GPU_PAIRS: u64 = 5_000_000;
+
+fn gpu_strict_mode() -> bool {
+    matches!(std::env::var("SANG_GPU_STRICT").as_deref(), Ok("1" | "true"))
+}
+
+fn gpu_trace_mode() -> bool {
+    matches!(std::env::var("SANG_GPU_TRACE").as_deref(), Ok("1" | "true"))
+}
 
 type CuResult = c_int;
 type CuDevice = c_int;
@@ -24,7 +32,8 @@ type CuInitFn = unsafe extern "C" fn(c_uint) -> CuResult;
 type CuDeviceGetFn = unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult;
 type CuCtxCreateFn = unsafe extern "C" fn(*mut CuContext, c_uint, CuDevice) -> CuResult;
 type CuCtxDestroyFn = unsafe extern "C" fn(CuContext) -> CuResult;
-type CuCtxSetCurrentFn = unsafe extern "C" fn(CuContext) -> CuResult;
+type CuCtxPushCurrentFn = unsafe extern "C" fn(CuContext) -> CuResult;
+type CuCtxPopCurrentFn = unsafe extern "C" fn(*mut CuContext) -> CuResult;
 type CuModuleLoadDataFn = unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult;
 type CuModuleGetFunctionFn =
     unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult;
@@ -52,7 +61,8 @@ struct CudaRuntime {
     ctx: CuContext,
     fn_build_peq: CuFunction,
     fn_myers_turbo: CuFunction,
-    cu_ctx_set_current: CuCtxSetCurrentFn,
+    cu_ctx_push_current: CuCtxPushCurrentFn,
+    cu_ctx_pop_current: CuCtxPopCurrentFn,
     cu_mem_alloc: CuMemAllocFn,
     cu_mem_free: CuMemFreeFn,
     cu_memcpy_htod: CuMemcpyHtoDFn,
@@ -60,6 +70,30 @@ struct CudaRuntime {
     cu_memset_d8: CuMemsetD8Fn,
     cu_launch_kernel: CuLaunchKernelFn,
     cu_ctx_sync: CuCtxSynchronizeFn,
+}
+
+/// RAII guard that pushes the Sang CUDA context and pops it on drop,
+/// preserving any pre-existing caller CUDA context on the thread.
+struct ContextGuard {
+    pop_fn: CuCtxPopCurrentFn,
+}
+
+impl ContextGuard {
+    unsafe fn push(rt: &CudaRuntime) -> Result<Self, String> {
+        check_cu((rt.cu_ctx_push_current)(rt.ctx), "cuCtxPushCurrent_v2")?;
+        Ok(Self {
+            pop_fn: rt.cu_ctx_pop_current,
+        })
+    }
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        let mut popped: CuContext = ptr::null_mut();
+        unsafe {
+            let _ = (self.pop_fn)(&mut popped);
+        }
+    }
 }
 
 unsafe impl Send for CudaRuntime {}
@@ -134,7 +168,8 @@ fn init_cuda() -> Result<Mutex<CudaRuntime>, String> {
         let cu_device_get: CuDeviceGetFn = load_sym(handle, "cuDeviceGet")?;
         let cu_ctx_create: CuCtxCreateFn = load_sym(handle, "cuCtxCreate_v2")?;
         let cu_ctx_destroy: CuCtxDestroyFn = load_sym(handle, "cuCtxDestroy_v2")?;
-        let cu_ctx_set_current: CuCtxSetCurrentFn = load_sym(handle, "cuCtxSetCurrent")?;
+        let cu_ctx_push_current: CuCtxPushCurrentFn = load_sym(handle, "cuCtxPushCurrent_v2")?;
+        let cu_ctx_pop_current: CuCtxPopCurrentFn = load_sym(handle, "cuCtxPopCurrent_v2")?;
         let cu_module_load_data: CuModuleLoadDataFn = load_sym(handle, "cuModuleLoadData")?;
         let cu_module_get_function: CuModuleGetFunctionFn =
             load_sym(handle, "cuModuleGetFunction")?;
@@ -173,8 +208,15 @@ fn init_cuda() -> Result<Mutex<CudaRuntime>, String> {
             Ok((fn_build_peq, fn_myers_turbo))
         };
         let (fn_build_peq, fn_myers_turbo) = match init_module() {
-            Ok(fns) => fns,
+            Ok(fns) => {
+                // Restore the caller's previous context after cuCtxCreate_v2 made `ctx` current.
+                let mut popped: CuContext = ptr::null_mut();
+                let _ = cu_ctx_pop_current(&mut popped);
+                fns
+            }
             Err(err) => {
+                let mut popped: CuContext = ptr::null_mut();
+                let _ = cu_ctx_pop_current(&mut popped);
                 let _ = cu_ctx_destroy(ctx);
                 return Err(err);
             }
@@ -184,7 +226,8 @@ fn init_cuda() -> Result<Mutex<CudaRuntime>, String> {
             ctx,
             fn_build_peq,
             fn_myers_turbo,
-            cu_ctx_set_current,
+            cu_ctx_push_current,
+            cu_ctx_pop_current,
             cu_mem_alloc,
             cu_mem_free,
             cu_memcpy_htod,
@@ -270,31 +313,51 @@ pub fn gpu_levenshtein_sum(text: &[u8], iters: i64) -> Result<i64, String> {
         lens.push(wlen as i32);
         words.push(&text[start..]);
     }
+    let fallback = |reason: &str| -> Result<i64, String> {
+        if gpu_strict_mode() {
+            return Err(format!("SANG_GPU_STRICT: GPU execution required ({reason})"));
+        }
+        if gpu_trace_mode() {
+            eprintln!("[sang-gpu] backend=cpu fallback={reason}");
+        }
+        Ok(cpu_levenshtein_sum(&words, iters))
+    };
+
     let count = match i32::try_from(offs.len()) {
         Ok(c) if c >= 2 => c,
         Ok(_) => return Ok(0),
-        Err(_) => return Ok(cpu_levenshtein_sum(&words, iters)),
+        Err(_) => return fallback("word count exceeds i32::MAX"),
     };
     let total_pairs = (count as u64) * ((count as u64) - 1) / 2;
 
     // Fall back to exact CPU implementation when input exceeds GPU/i32 bounds
     // (non-ASCII, >768B word, >2GiB text, or >MAX_GPU_PAIRS).
-    if !ascii_only
-        || max_word_len > MAX_GPU_WORD_LEN
-        || text.len() > i32::MAX as usize
-        || total_pairs > MAX_GPU_PAIRS
-    {
-        return Ok(cpu_levenshtein_sum(&words, iters));
+    if !ascii_only {
+        return fallback("non-ASCII input");
+    }
+    if max_word_len > MAX_GPU_WORD_LEN {
+        return fallback("word length exceeds 768 bytes");
+    }
+    if text.len() > i32::MAX as usize {
+        return fallback("text length exceeds i32::MAX");
+    }
+    if total_pairs > MAX_GPU_PAIRS {
+        return fallback("pair count exceeds MAX_GPU_PAIRS");
     }
 
     let rt_lock = match CUDA_RT.get_or_init(init_cuda) {
         Ok(lock) => lock,
-        Err(_) => return Ok(cpu_levenshtein_sum(&words, iters)),
+        Err(err) => return fallback(err),
     };
 
     match run_cuda_myers(rt_lock, text, &offs, &lens, count, iters) {
-        Ok(sum) => Ok(sum),
-        Err(_) => Ok(cpu_levenshtein_sum(&words, iters)),
+        Ok(sum) => {
+            if gpu_trace_mode() {
+                eprintln!("[sang-gpu] backend=cuda pairs={total_pairs}");
+            }
+            Ok(sum)
+        }
+        Err(err) => fallback(&err),
     }
 }
 
@@ -331,15 +394,17 @@ fn run_cuda_myers(
 
     let s_pat: Vec<i32> = short_pairs.iter().map(|x| x.0).collect();
     let s_txt: Vec<i32> = short_pairs.iter().map(|x| x.1).collect();
+    drop(short_pairs);
     let l_pat: Vec<i32> = long_pairs.iter().map(|x| x.0).collect();
     let l_txt: Vec<i32> = long_pairs.iter().map(|x| x.1).collect();
+    drop(long_pairs);
     let ns = i32::try_from(s_pat.len()).map_err(|_| "short pair count overflow".to_string())?;
     let nl = i32::try_from(l_pat.len()).map_err(|_| "long pair count overflow".to_string())?;
 
     let rt = rt_lock.lock().map_err(|_| "CUDA mutex poisoned".to_string())?;
 
     unsafe {
-        check_cu((rt.cu_ctx_set_current)(rt.ctx), "cuCtxSetCurrent")?;
+        let _ctx_guard = ContextGuard::push(&rt)?;
         let peq_bytes = (count as usize) * 24 * 128 * 4;
         let d_bytes = DeviceBuf::alloc(&rt, text.len())?;
         let d_offs = DeviceBuf::alloc(&rt, offs.len() * 4)?;

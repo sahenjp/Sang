@@ -361,3 +361,25 @@ fn par_sum_with_reads_shared_slice_and_uses_local_buffers_safely() {
     p.check(&[10, 0], "", Some("parallel worker count must be in 1..=64"));
     p.check(&[10, 65], "", Some("parallel worker count must be in 1..=64"));
 }
+
+#[test]
+fn par_sum_with_rejects_forbidden_operations() {
+    for bad in [
+        // Write to borrowed slice
+        "fn w(i i64, ctx [i64]) i64 { ctx[i] = 1; 0 }
+         fn main() i64 { mut b = buffer(4, 0); par_sum_with(b, 0, 4, 2, w) }",
+        // Indirect IO via helper
+        "fn io_helper(x i64) i64 !io { println(\"hi\"); x }
+         fn w(i i64, ctx [i64]) i64 !io { io_helper(ctx[i]) }
+         fn main() i64 !io { mut b = buffer(4, 0); par_sum_with(b, 0, 4, 2, w) }",
+        // Forbidden arg() inside callback
+        "fn w(i i64, ctx [i64]) i64 { arg(0) + ctx[i] }
+         fn main() i64 { mut b = buffer(4, 0); par_sum_with(b, 0, 4, 2, w) }",
+        // Nested par_sum_with
+        "fn inner(i i64, ctx [i64]) i64 { ctx[i] }
+         fn outer(i i64, ctx [i64]) i64 { par_sum_with(ctx, 0, 2, 2, inner) + i }
+         fn main() i64 { mut b = buffer(4, 0); par_sum_with(b, 0, 4, 2, outer) }",
+    ] {
+        assert!(analyze(bad).is_err(), "expected rejection for:\n{bad}");
+    }
+}

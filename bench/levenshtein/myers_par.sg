@@ -160,9 +160,13 @@ fn run_bench(text str, iters i64, workers i64) i64 {
 }
 
 fn main() i64 !io {
-    let iters = match parse_int(arg_at(2)) {
-        Result::Ok(n) => n,
-        Result::Err(_) => 1,
+    let iters = if args_len() > 2 {
+        match parse_int(arg_at(2)) {
+            Result::Ok(n) => n,
+            Result::Err(_) => 1,
+        }
+    } else {
+        1
     }
     let workers = if args_len() > 3 {
         match parse_int(arg_at(3)) {
