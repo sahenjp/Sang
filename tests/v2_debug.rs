@@ -265,3 +265,240 @@ fn debug_build_preserves_buffer_cleanup() {
     );
     assert_eq!(stdout(Command::new(binary).arg("10")), "285\n");
 }
+
+const VARS_SOURCE: &str = "\
+struct Pair {
+    x i64,
+    y i64,
+}
+
+fn compute(a i64, scale f64, flag bool) i64 {
+    let doubled = a * 2;
+    mut acc = doubled;
+    let ratio = scale + 0.5;
+    let p = Pair { x: a, y: doubled };
+    for i in 1..4 {
+        acc = acc + i;
+    }
+    let out = if flag { acc + p.x } else { acc };
+    out
+}
+
+fn main() i64 {
+    compute(10, 1.25, true)
+}
+";
+
+#[test]
+fn dwarf_info_contains_params_locals_types_and_locations() {
+    if let Err(error) = Command::new("readelf").arg("--version").output() {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            eprintln!("skipping DWARF dump check because readelf is unavailable");
+            return;
+        }
+        panic!("failed to start readelf: {error}");
+    }
+    let temp = Temp::new();
+    let source = temp.0.join("vars.sg");
+    fs::write(&source, VARS_SOURCE).unwrap();
+
+    let release_bin = temp.0.join("vars_release");
+    stdout(
+        Command::new(env!("CARGO_BIN_EXE_sangc"))
+            .args(["v2", "build"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&release_bin),
+    );
+    assert_eq!(stdout(&mut Command::new(&release_bin)), "36\n");
+    let release_info = stdout(
+        Command::new("readelf")
+            .env("LC_ALL", "C")
+            .args(["--debug-dump=info"])
+            .arg(&release_bin),
+    );
+    assert!(
+        !release_info.contains("DW_TAG_formal_parameter")
+            && !release_info.contains("DW_TAG_variable"),
+        "non-debug build must not emit DWARF variable metadata: {release_info}"
+    );
+
+    let debug_bin = temp.0.join("vars_debug");
+    stdout(
+        Command::new(env!("CARGO_BIN_EXE_sangc"))
+            .args(["v2", "build", "--debug"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&debug_bin),
+    );
+    assert_eq!(stdout(&mut Command::new(&debug_bin)), "36\n");
+    let info = stdout(
+        Command::new("readelf")
+            .env("LC_ALL", "C")
+            .args(["--debug-dump=info"])
+            .arg(&debug_bin),
+    );
+    for expected in [
+        "DW_TAG_base_type",
+        "DW_AT_name        : i64",
+        "DW_AT_name        : f64",
+        "DW_AT_name        : bool",
+        "DW_TAG_subprogram",
+        "DW_AT_frame_base",
+        "DW_OP_reg6",
+        "DW_TAG_formal_parameter",
+        "DW_TAG_variable",
+        "DW_AT_location",
+        "DW_OP_fbreg:",
+        "DW_AT_name        : a",
+        "DW_AT_name        : scale",
+        "DW_AT_name        : flag",
+        "DW_AT_name        : doubled",
+        "DW_AT_name        : acc",
+        "DW_AT_name        : ratio",
+        "DW_AT_name        : i",
+        "DW_AT_name        : out",
+    ] {
+        assert!(info.contains(expected), "missing {expected:?} in:\n{info}");
+    }
+}
+
+#[test]
+fn gdb_inspects_args_and_locals() {
+    if let Err(error) = Command::new("gdb").arg("--version").output() {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            eprintln!("skipping GDB variable inspection because GDB is unavailable");
+            return;
+        }
+        panic!("failed to start GDB: {error}");
+    }
+    let temp = Temp::new();
+    let source = temp.0.join("vars.sg");
+    fs::write(&source, VARS_SOURCE).unwrap();
+    let binary = temp.0.join("vars");
+    stdout(
+        Command::new(env!("CARGO_BIN_EXE_sangc"))
+            .args(["v2", "build", "-g"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary),
+    );
+    let output = stdout(
+        Command::new("gdb")
+            .env("LC_ALL", "C")
+            .args([
+                "-nx",
+                "-batch",
+                "-iex",
+                "set debuginfod enabled off",
+                "-ex",
+                "break vars.sg:12",
+                "-ex",
+                "run",
+                "-ex",
+                "info args",
+                "-ex",
+                "info locals",
+                "-ex",
+                "print a",
+                "-ex",
+                "print scale",
+                "-ex",
+                "print flag",
+                "-ex",
+                "print doubled",
+                "-ex",
+                "print acc",
+                "-ex",
+                "print ratio",
+                "-ex",
+                "print i",
+                "-ex",
+                "continue",
+                "-ex",
+                "print acc",
+                "-ex",
+                "print i",
+                "-ex",
+                "delete 1",
+                "-ex",
+                "break vars.sg:15",
+                "-ex",
+                "continue",
+                "-ex",
+                "print acc",
+                "-ex",
+                "print out",
+            ])
+            .arg(&binary),
+    );
+    for expected in [
+        "a = 10",
+        "scale = 1.25",
+        "flag = true",
+        "doubled = 20",
+        "acc = 20",
+        "ratio = 1.75",
+        "i = 1",
+        "$1 = 10",
+        "$2 = 1.25",
+        "$3 = true",
+        "$4 = 20",
+        "$5 = 20",
+        "$6 = 1.75",
+        "$7 = 1",
+        "$8 = 21",
+        "$9 = 2",
+        "$10 = 26",
+        "$11 = 36",
+    ] {
+        assert!(
+            output.lines().any(|line| line.trim() == expected),
+            "expected {expected:?} in GDB output:\n{output}"
+        );
+    }
+
+    let div_source = temp.0.join("div.sg");
+    fs::write(&div_source, DIV_SOURCE).unwrap();
+    let div_binary = temp.0.join("div");
+    stdout(
+        Command::new(env!("CARGO_BIN_EXE_sangc"))
+            .args(["v2", "build", "-g"])
+            .arg(&div_source)
+            .arg("-o")
+            .arg(&div_binary),
+    );
+    let div_output = stdout(
+        Command::new("gdb")
+            .env("LC_ALL", "C")
+            .args([
+                "-nx",
+                "-batch",
+                "-iex",
+                "set debuginfod enabled off",
+                "-ex",
+                "break div.sg:5",
+                "-ex",
+                "run",
+                "-ex",
+                "print d",
+                "-ex",
+                "print sum",
+                "-ex",
+                "print i",
+                "-ex",
+                "continue",
+                "-ex",
+                "print sum",
+                "-ex",
+                "print i",
+            ])
+            .arg(&div_binary),
+    );
+    for expected in ["$1 = 3", "$2 = 0", "$3 = 1", "$4 = 33", "$5 = 2"] {
+        assert!(
+            div_output.lines().any(|line| line.trim() == expected),
+            "expected {expected:?} in div GDB output:\n{div_output}"
+        );
+    }
+}

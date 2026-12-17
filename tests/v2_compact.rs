@@ -347,27 +347,24 @@ fn check_and_build_reject_non_canonical_sources_with_a_diagnostic() {
     assert!(stderr.contains("sangc v2 fmt"), "{stderr}");
     assert!(stderr.contains(":1:"), "{stderr}");
 
-    let stderr = assert_failure(&plain.cli(&[
+    let binary = good.0.with_extension("bin");
+    let build = [
         "build",
         "FILE",
         "-o",
-        "/tmp/sang-v2-noncanon.bin",
+        binary.to_str().unwrap(),
         "--canonical",
-    ]));
+    ];
+    let stderr = assert_failure(&plain.cli(&build));
     assert!(stderr.contains("not canonical"), "{stderr}");
+    assert!(!binary.exists());
 
     // A canonical source builds with the flag and the binary runs.
-    let out = good.cli(&[
-        "build",
-        "FILE",
-        "-o",
-        "/tmp/sang-v2-canon-test.bin",
-        "--canonical",
-    ]);
+    let out = good.cli(&build);
     assert_success(&out);
-    let run = Command::new("/tmp/sang-v2-canon-test.bin")
-        .output()
-        .unwrap();
+    let run = Command::new(&binary).output().unwrap();
+    fs::remove_file(binary).unwrap();
+    assert!(run.status.success());
     assert_eq!(run.stdout, b"42\n");
 }
 

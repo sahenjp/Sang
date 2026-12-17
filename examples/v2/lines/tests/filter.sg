@@ -1,0 +1,12 @@
+import "../src/filter.sg"
+fn test_unicode() bool {
+    matches("東京駅", "京")
+}
+
+fn test_empty() bool {
+    matches("abc", "")
+}
+
+fn test_case() bool {
+    !matches("abc", "A")
+}

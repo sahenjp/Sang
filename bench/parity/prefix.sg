@@ -1,0 +1,12 @@
+fn main() i64 {
+    let n = arg(0)
+    mut data = buffer(n, 0)
+    for i in 0..n { data[i] = bit_and(i, 255) }
+    mut prefix = 0
+    mut total = 0
+    for i in 0..len(data) {
+        prefix += data[i]
+        total += prefix
+    }
+    total
+}

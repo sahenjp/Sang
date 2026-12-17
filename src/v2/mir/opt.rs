@@ -14,7 +14,9 @@
 //! 7. static resolution of `perform` sites to their handler arms, in
 //!    `handlers`, which also inlines arms that can only `resume`,
 //! 8. elision of handler frames that no dynamic dispatch can reach, in
-//!    `handlers`, which keeps stateful captures in plain locals.
+//!    `handlers`, which keeps stateful captures in plain locals,
+//! 9. bounded expansion of short counted loops and guarded composition
+//!    of modular affine recurrences.
 //!
 //! Values are SSA ids indexed into `MirFunction::values`, so dropping a
 //! definition also renumbers every use. `compact_values` performs that
@@ -27,9 +29,16 @@ use crate::v2::syntax::{BinOp, UnaryOp};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 mod handlers;
+mod modular;
+mod unroll;
+mod unswitch;
 
 /// Largest callee body, in MIR instructions, that is inlined at a call site.
 const INLINE_INSTRUCTION_LIMIT: usize = 20;
+
+/// The callback is the hot loop of one generated worker per operation.
+/// Allow larger numeric maps there without growing ordinary call sites.
+const WORKER_INLINE_LIMIT: usize = 48;
 
 /// Largest effectful helper body, in MIR instructions, that is inlined at a
 /// call site. One `perform` site costs about thirteen MIR instructions and
@@ -99,6 +108,10 @@ pub(super) fn optimize(program: &mut MirProgram) {
     let dynamic = handlers::dynamic_effect_sets(program, &context);
     for function in &mut program.functions {
         handlers::elide_frames(function, &dynamic);
+        if !recursive.contains(&function.name) {
+            unroll::small_loops(function);
+        }
+        unswitch::unswitch_loops(function);
     }
     for function in &mut program.functions {
         simplify(function);
@@ -175,11 +188,21 @@ fn inline_candidates(
     recursive: &HashSet<String>,
 ) -> HashMap<String, MirFunction> {
     let mut candidates = HashMap::new();
+    let callbacks: HashSet<_> = program
+        .functions
+        .iter()
+        .filter_map(|f| super::parallel::callback(&f.name))
+        .collect();
     for function in &program.functions {
         if function.name == "main" || recursive.contains(&function.name) {
             continue;
         }
-        if function.blocks.is_empty() || instruction_count(function) > INLINE_INSTRUCTION_LIMIT {
+        let limit = if callbacks.contains(function.name.as_str()) {
+            WORKER_INLINE_LIMIT
+        } else {
+            INLINE_INSTRUCTION_LIMIT
+        };
+        if function.blocks.is_empty() || instruction_count(function) > limit {
             continue;
         }
         // A handler frame is bound to the function that allocated it, and an
@@ -230,7 +253,10 @@ fn inline_calls(function: &mut MirFunction, bodies: &HashMap<String, MirFunction
                     continue;
                 };
                 let cost = instruction_count(body);
-                if cost > budget {
+                if cost > budget
+                    || (cost > INLINE_INSTRUCTION_LIMIT
+                        && super::parallel::callback(&function.name) != Some(callee.as_str()))
+                {
                     index += 1;
                     continue;
                 }
@@ -441,6 +467,9 @@ fn fold(function: &mut MirFunction) -> bool {
                     UnaryOp::Neg => known
                         .get(value)
                         .map(|x| Rewrite::Constant(x.wrapping_neg())),
+                    UnaryOp::Not => known
+                        .get(value)
+                        .map(|x| Rewrite::Constant(i64::from(*x == 0))),
                     UnaryOp::ToF64 => known.get(value).map(|x| Rewrite::Float(*x as f64)),
                     UnaryOp::ToI64 => floats.get(value).map(|x| Rewrite::Constant(*x as i64)),
                 },
@@ -552,7 +581,9 @@ fn fold_float(op: BinOp, a: f64, b: f64) -> Rewrite {
         BinOp::Le => Rewrite::Constant(i64::from(a <= b)),
         BinOp::Gt => Rewrite::Constant(i64::from(a > b)),
         BinOp::Ge => Rewrite::Constant(i64::from(a >= b)),
-        BinOp::Rem => unreachable!("validated MIR has no floating-point remainder"),
+        BinOp::And | BinOp::Or | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+            unreachable!("validated MIR has no floating-point remainder or bitwise operation")
+        }
     }
 }
 
@@ -578,6 +609,19 @@ fn simplify_binary(
         // The checked division blocks trap before this instruction is reached,
         // so a literal divisor of one cannot hide a trap here.
         BinOp::Div if right_value == Some(1) => Some(Rewrite::Alias(left)),
+        BinOp::BitAnd if left_value == Some(0) || right_value == Some(0) => {
+            Some(Rewrite::Constant(0))
+        }
+        BinOp::BitAnd if right_value == Some(-1) || left == right => Some(Rewrite::Alias(left)),
+        BinOp::BitAnd if left_value == Some(-1) => Some(Rewrite::Alias(right)),
+        BinOp::BitOr if right_value == Some(0) || left == right => Some(Rewrite::Alias(left)),
+        BinOp::BitOr if left_value == Some(0) => Some(Rewrite::Alias(right)),
+        BinOp::BitOr if left_value == Some(-1) || right_value == Some(-1) => {
+            Some(Rewrite::Constant(-1))
+        }
+        BinOp::BitXor if left == right => Some(Rewrite::Constant(0)),
+        BinOp::BitXor if right_value == Some(0) => Some(Rewrite::Alias(left)),
+        BinOp::BitXor if left_value == Some(0) => Some(Rewrite::Alias(right)),
         _ => None,
     }
 }
@@ -586,12 +630,16 @@ fn simplify_binary(
 /// and traps the generated code has.
 fn fold_binary(op: BinOp, left: i64, right: i64) -> Option<i64> {
     let value = match op {
+        BinOp::And | BinOp::Or => return None,
         BinOp::Add => left.wrapping_add(right),
         BinOp::Sub => left.wrapping_sub(right),
         BinOp::Mul => left.wrapping_mul(right),
         // `checked_*` returns None exactly where the runtime traps.
         BinOp::Div => left.checked_div(right)?,
         BinOp::Rem => left.checked_rem(right)?,
+        BinOp::BitAnd => left & right,
+        BinOp::BitOr => left | right,
+        BinOp::BitXor => left ^ right,
         BinOp::Eq => i64::from(left == right),
         BinOp::Ne => i64::from(left != right),
         BinOp::Lt => i64::from(left < right),
@@ -1407,6 +1455,22 @@ mod tests {
             let program = optimized(source);
             assert_eq!(jit::execute(&program).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn unswitches_loop_invariant_branch() {
+        let source = "fn run(base i64, n i64) i64 {
+            mut delta = buffer(n, 7);
+            mut sum = 0;
+            for p in 0..n {
+                let hin = if base == 0 { 1 } else { delta[p] };
+                sum = sum + hin;
+            }
+            sum
+        }
+        fn main() i64 { run(0, 5) * 100 + run(1, 5) }";
+        let program = optimized(source);
+        assert_eq!(jit::execute(&program).unwrap(), 535);
     }
 
     #[test]

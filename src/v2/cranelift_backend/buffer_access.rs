@@ -1,39 +1,86 @@
 //! Inlined buffer access with the runtime's exact bounds checks.
 //!
-//! A buffer is one `i64` length word followed by the element payload, in both
-//! the JIT runtime (`src/v2/jit.rs`, `buffer_data`) and the AOT runtime
-//! (`src/v2/runtime_freestanding.rs`, `sangc_v2_rt_buffer_alloc`), and every
-//! buffer value in a generated program originates from
-//! `sangc_v2_rt_buffer_alloc`, which guarantees a non-negative length word.
+//! Each buffer value points to a stable descriptor in the owning frame.
+//! Load the payload pointer at the access itself: an intervening push,
+//! including one in the RHS of an assignment, can replace the storage.
 //!
 //! `buffer_load`, `buffer_store` and `buffer_len` in the runtimes check, in
 //! order, a null pointer ("null buffer") and then the index bounds
-//! ("index out of bounds"). The generated fast path applies the identical
-//! condition and only performs the raw memory access once it holds; any
-//! failure is delegated to the unchanged runtime helper on a cold block,
-//! which re-runs the same checks and produces the same diagnostic, so the
-//! observable behaviour is unchanged for every input.
+//! ("index out of bounds"). For a live owned buffer of known length,
+//! range analysis may already have proved the index valid. Otherwise the
+//! generated code checks the condition inline and delegates failures to
+//! the runtime helper on a cold block to preserve diagnostics.
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{self, types, InstBuilder};
 use cranelift_frontend::FunctionBuilder;
 
-/// Byte offset of the buffer length word relative to the buffer pointer.
-const LEN_OFFSET: i32 = 0;
-/// Byte offset of the first payload element relative to `buffer + 8 * index`.
-const DATA_OFFSET: i32 = 8;
+use crate::v2::jit::buffer::Buffer;
 
-/// Address of the payload element `index`, for an index already proven to be
-/// in bounds. The scaling cannot overflow for a live buffer, whose
-/// allocation required `8 * index + 8` valid bytes.
-fn element_address(
+const LEN_OFFSET: i32 = core::mem::offset_of!(Buffer, len) as i32;
+const DATA_OFFSET: i32 = core::mem::offset_of!(Buffer, data) as i32;
+pub(super) const DESCRIPTOR_WORDS: usize = core::mem::size_of::<Buffer>() / 8;
+
+fn descriptor_flags(fixed_storage: bool) -> ir::MemFlagsData {
+    if fixed_storage {
+        ir::MemFlagsData::trusted().with_readonly(true)
+    } else {
+        ir::MemFlagsData::new()
+    }
+}
+
+/// The worker runtime has already validated the borrow and its non-null header.
+pub(super) fn length(builder: &mut FunctionBuilder<'_>, buffer: ir::Value) -> ir::Value {
+    builder.ins().load(
+        types::I64,
+        ir::MemFlagsData::trusted().with_readonly(true),
+        buffer,
+        LEN_OFFSET,
+    )
+}
+
+/// Load the payload pointer from a validated, immutable buffer descriptor.
+pub(super) fn data_ptr(builder: &mut FunctionBuilder<'_>, buffer: ir::Value) -> ir::Value {
+    builder.ins().load(
+        types::I64,
+        ir::MemFlagsData::trusted().with_readonly(true),
+        buffer,
+        DATA_OFFSET,
+    )
+}
+
+/// Used only inside a loop guarded by 0 <= index < index + 2 <= len.
+pub(super) fn load_pair_from_ptr(
     builder: &mut FunctionBuilder<'_>,
-    buffer: ir::Value,
+    data: ir::Value,
     index: ir::Value,
 ) -> ir::Value {
     let scale = builder.ins().iconst(types::I64, 3);
     let scaled = builder.ins().ishl(index, scale);
-    builder.ins().iadd(buffer, scaled)
+    let address = builder.ins().iadd(data, scaled);
+    builder
+        .ins()
+        .load(types::I64X2, ir::MemFlagsData::new(), address, 0)
+}
+
+/// Address of the payload element `index`, for an index already proven to be
+/// in bounds. The scaling cannot overflow for a live buffer, whose
+/// payload contains at least `8 * index + 8` valid bytes.
+fn element_address(
+    builder: &mut FunctionBuilder<'_>,
+    buffer: ir::Value,
+    index: ir::Value,
+    fixed_storage: bool,
+) -> ir::Value {
+    let scale = builder.ins().iconst(types::I64, 3);
+    let scaled = builder.ins().ishl(index, scale);
+    let data = builder.ins().load(
+        types::I64,
+        descriptor_flags(fixed_storage),
+        buffer,
+        DATA_OFFSET,
+    );
+    builder.ins().iadd(data, scaled)
 }
 
 /// `buffer != 0 && index >= 0`: the checks that need no memory access, so
@@ -58,25 +105,43 @@ pub(super) fn lower_load(
     slow_path: ir::FuncRef,
     buffer: ir::Value,
     index: ir::Value,
+    proven: bool,
+    non_null: bool,
+    fixed_storage: bool,
 ) -> ir::Value {
     let flags = ir::MemFlagsData::new();
-    let head = null_and_non_negative(builder, buffer, index);
-    let bounds = builder.create_block();
+    let desc_flags = descriptor_flags(fixed_storage);
+    if proven {
+        let address = element_address(builder, buffer, index, fixed_storage);
+        return builder.ins().load(types::I64, flags, address, 0);
+    }
     let data = builder.create_block();
     let cold = builder.create_block();
     let merge = builder.create_block();
     builder.set_cold_block(cold);
     let result = builder.append_block_param(merge, types::I64);
-    builder.ins().brif(head, bounds, &[], cold, &[]);
+    if non_null {
+        let len = builder
+            .ins()
+            .load(types::I64, desc_flags, buffer, LEN_OFFSET);
+        let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
+        builder.ins().brif(in_bounds, data, &[], cold, &[]);
+    } else {
+        let head = null_and_non_negative(builder, buffer, index);
+        let bounds = builder.create_block();
+        builder.ins().brif(head, bounds, &[], cold, &[]);
 
-    builder.switch_to_block(bounds);
-    let len = builder.ins().load(types::I64, flags, buffer, LEN_OFFSET);
-    let in_bounds = builder.ins().icmp(IntCC::SignedLessThan, index, len);
-    builder.ins().brif(in_bounds, data, &[], cold, &[]);
+        builder.switch_to_block(bounds);
+        let len = builder
+            .ins()
+            .load(types::I64, desc_flags, buffer, LEN_OFFSET);
+        let in_bounds = builder.ins().icmp(IntCC::SignedLessThan, index, len);
+        builder.ins().brif(in_bounds, data, &[], cold, &[]);
+    }
 
     builder.switch_to_block(data);
-    let address = element_address(builder, buffer, index);
-    let fast = builder.ins().load(types::I64, flags, address, DATA_OFFSET);
+    let address = element_address(builder, buffer, index, fixed_storage);
+    let fast = builder.ins().load(types::I64, flags, address, 0);
     builder.ins().jump(merge, &[fast.into()]);
 
     builder.switch_to_block(cold);
@@ -96,24 +161,43 @@ pub(super) fn lower_store(
     buffer: ir::Value,
     index: ir::Value,
     value: ir::Value,
+    proven: bool,
+    non_null: bool,
+    fixed_storage: bool,
 ) {
     let flags = ir::MemFlagsData::new();
-    let head = null_and_non_negative(builder, buffer, index);
-    let bounds = builder.create_block();
+    let desc_flags = descriptor_flags(fixed_storage);
+    if proven {
+        let address = element_address(builder, buffer, index, fixed_storage);
+        builder.ins().store(flags, value, address, 0);
+        return;
+    }
     let data = builder.create_block();
     let cold = builder.create_block();
     let merge = builder.create_block();
     builder.set_cold_block(cold);
-    builder.ins().brif(head, bounds, &[], cold, &[]);
+    if non_null {
+        let len = builder
+            .ins()
+            .load(types::I64, desc_flags, buffer, LEN_OFFSET);
+        let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
+        builder.ins().brif(in_bounds, data, &[], cold, &[]);
+    } else {
+        let head = null_and_non_negative(builder, buffer, index);
+        let bounds = builder.create_block();
+        builder.ins().brif(head, bounds, &[], cold, &[]);
 
-    builder.switch_to_block(bounds);
-    let len = builder.ins().load(types::I64, flags, buffer, LEN_OFFSET);
-    let in_bounds = builder.ins().icmp(IntCC::SignedLessThan, index, len);
-    builder.ins().brif(in_bounds, data, &[], cold, &[]);
+        builder.switch_to_block(bounds);
+        let len = builder
+            .ins()
+            .load(types::I64, desc_flags, buffer, LEN_OFFSET);
+        let in_bounds = builder.ins().icmp(IntCC::SignedLessThan, index, len);
+        builder.ins().brif(in_bounds, data, &[], cold, &[]);
+    }
 
     builder.switch_to_block(data);
-    let address = element_address(builder, buffer, index);
-    builder.ins().store(flags, value, address, DATA_OFFSET);
+    let address = element_address(builder, buffer, index, fixed_storage);
+    builder.ins().store(flags, value, address, 0);
     builder.ins().jump(merge, &[]);
 
     builder.switch_to_block(cold);

@@ -8,8 +8,10 @@ pub enum TokenKind {
     Int,
     Float,
     Quoted,
+    Escaped,
     Fn,
     Pipe,
+    AndAnd,
     Struct,
     Enum,
     Match,
@@ -128,15 +130,26 @@ pub fn lex(source: &str) -> Vec<Token> {
                 end += ch.len_utf8();
             }
             TokenKind::Whitespace
-        } else if first == '"' {
+        } else if first == '"' || rest.starts_with("e\"") {
+            let escapes = first == 'e';
+            end += usize::from(escapes);
             let mut kind = TokenKind::Unknown;
-            for ch in rest[1..].chars() {
+            let mut escaped = false;
+            for ch in source[end..].chars() {
                 if matches!(ch, '\r' | '\n') {
                     break;
                 }
                 end += ch.len_utf8();
-                if ch == '"' {
-                    kind = TokenKind::Quoted;
+                if escaped {
+                    escaped = false;
+                } else if escapes && ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    kind = if escapes {
+                        TokenKind::Escaped
+                    } else {
+                        TokenKind::Quoted
+                    };
                     break;
                 }
             }
@@ -245,6 +258,10 @@ pub fn lex(source: &str) -> Vec<Token> {
                     TokenKind::PercentEq
                 }
                 '%' => TokenKind::Percent,
+                '&' if rest.starts_with("&&") => {
+                    end += 1;
+                    TokenKind::AndAnd
+                }
                 '|' => TokenKind::Pipe,
                 '=' if rest.starts_with("=>") => {
                     end += 1;

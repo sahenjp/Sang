@@ -361,3 +361,22 @@ fn sum_reads_signed_lines_and_reports_invalid_input() {
     }
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn string_search_uses_byte_offsets_and_accepts_partial_utf8() {
+    both(
+        r#"
+fn main() i64 {
+    let s = "🍎ababa"
+    if str_starts_with(s, "🍎a") && str_ends_with(s, "aba") &&
+        str_find(s, "aba") == 4 && str_find(s, "b") == 5 &&
+        str_find(s, str_slice(s, 1, 3)) == 1 &&
+        str_find(s, "xyz") == -1 && str_find("", "longer") == -1 &&
+        !str_starts_with("a", "ab") && !str_ends_with("a", "ba") &&
+        str_starts_with("", "") && str_ends_with(s, "") && str_find("", "") == 0 {
+        1
+    } else { 0 }
+}"#,
+        |out, _| success(out, "1\n"),
+    );
+}

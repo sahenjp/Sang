@@ -162,3 +162,78 @@ fn bool_is_rejected_where_a_value_is_expected() {
         assert!(error.contains(message), "{source}: {error}");
     }
 }
+
+#[test]
+fn logical_operators_skip_traps_and_evaluate_effects_once_in_order() {
+    both(
+        r#"fn mark(n i64, result bool) bool !io {
+    write_byte(n)
+    result
+}
+fn guarded(x i64) bool {
+    x != 0 && 10 / x > 1 || x == 0 && !(false && 1 / x == 0)
+}
+fn main() i64 !io {
+    let a = mark(65, true) || mark(88, false)
+    let b = mark(66, false) && mark(89, true)
+    let c = mark(67, false) || mark(68, true) && mark(69, true)
+    if a && !b && !!c && guarded(0) && guarded(2) && !guarded(12) {
+        println("!")
+    } else { exit(1) }
+}"#,
+        "ABCDE!\n",
+    );
+}
+
+#[test]
+fn logical_types_and_effects_are_checked_even_on_skipped_branches() {
+    for (expr, expected) in [
+        ("!1", "expects bool"),
+        ("1 && 2", "expects bool"),
+        ("1.0 || 2.0", "expects bool"),
+        ("false && 2", "operands differ"),
+        ("true || println(\"bad\") == 0", "!io"),
+        ("true || unknown", "unknown"),
+    ] {
+        let error = rejected(&format!(
+            "fn main() i64 {{ if {expr} {{ 1 }} else {{ 0 }} }}"
+        ));
+        assert!(error.contains(expected), "{expr}: {error}");
+    }
+}
+
+#[test]
+fn logical_format_and_patch_preserve_lambdas_effects_and_precedence() {
+    let dir = Temp::new();
+    let path = dir.join("logic.sg");
+    fs::write(
+        &path,
+        r#"fn ok(a,b bool) bool{a&&!b}
+fn main() i64 !io {
+    let test = || !!true||false&&false
+    if !ok(false,true)&&test(){println("ok")}else{exit(2)}
+}"#,
+    )
+    .unwrap();
+    let formatted = success(cli(&dir.0, &["fmt", "logic.sg"]));
+    for expected in [
+        "a && !b",
+        "i64 !io",
+        "|| !!true || false && false",
+        "if !ok(false, true) && test()",
+    ] {
+        assert!(formatted.contains(expected), "{formatted}");
+    }
+    fs::write(&path, &formatted).unwrap();
+    assert_eq!(success(cli(&dir.0, &["fmt", "logic.sg"])), formatted);
+    assert_eq!(success(cli(&dir.0, &["run", "logic.sg"])), "ok\n");
+    let info = success(cli(&dir.0, &["inspect", "logic.sg", "--fn", "ok"]));
+    let rev = info.split_whitespace().nth(1).unwrap();
+    for (id, expected) in [
+        ("ok:tail.l", "(a || b) && !b"),
+        ("ok:tail.r.x", "a && !(a || b)"),
+    ] {
+        let patch = success(cli(&dir.0, &["patch", "logic.sg", id, rev, "a || b"]));
+        assert!(patch.contains(expected), "{patch}");
+    }
+}

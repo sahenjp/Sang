@@ -2,6 +2,69 @@ use super::error::{Error, Result};
 use super::token::{lex, Token, TokenKind};
 use std::ops::Range;
 
+/// Decode only explicit e"..." expression literals. Ordinary strings,
+/// module paths and ABI names keep their original backslash semantics.
+fn string_literal(token: &Token) -> Result<String> {
+    if token.kind == TokenKind::Quoted {
+        return Ok(token.text[1..token.text.len() - 1].to_owned());
+    }
+    let text = &token.text[2..token.text.len() - 1];
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if ch != '\\' {
+            output.push(ch);
+            continue;
+        }
+        let start = token.span.start + 2 + index;
+        let Some((_, code)) = chars.next() else {
+            return Err(Error::at("unfinished string escape", start..start + 1));
+        };
+        output.push(match code {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            '"' => '"',
+            '\\' => '\\',
+            'u' => {
+                let invalid = || {
+                    Error::at(
+                        "expected a Unicode scalar escape like \\u{1F34E}",
+                        start..start + 2,
+                    )
+                };
+                if !matches!(chars.next(), Some((_, '{'))) {
+                    return Err(invalid());
+                }
+                let mut scalar = 0;
+                let mut digits = 0;
+                loop {
+                    let (_, digit) = chars.next().ok_or_else(invalid)?;
+                    if digit == '}' && digits > 0 {
+                        break;
+                    }
+                    if digits == 6 {
+                        return Err(invalid());
+                    }
+                    scalar = scalar * 16 + digit.to_digit(16).ok_or_else(invalid)?;
+                    digits += 1;
+                }
+                if scalar == 0 {
+                    return Err(Error::at("strings cannot contain NUL", start..start + 2));
+                }
+                char::from_u32(scalar).ok_or_else(invalid)?
+            }
+            _ => {
+                return Err(Error::at(
+                    "unknown string escape",
+                    start..start + 1 + code.len_utf8(),
+                ))
+            }
+        });
+    }
+    Ok(output)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     pub imports: Vec<Import>,
@@ -242,6 +305,7 @@ pub enum ExprKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnaryOp {
+    Not,
     Neg,
     ToF64,
     ToI64,
@@ -249,11 +313,16 @@ pub enum UnaryOp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinOp {
+    Or,
+    And,
     Add,
     Sub,
     Mul,
     Div,
     Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
     Eq,
     Ne,
     Lt,
@@ -265,10 +334,12 @@ pub enum BinOp {
 impl BinOp {
     pub(crate) fn precedence(self) -> u8 {
         match self {
-            BinOp::Eq | BinOp::Ne => 1,
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 2,
-            BinOp::Add | BinOp::Sub => 3,
-            BinOp::Mul | BinOp::Div | BinOp::Rem => 4,
+            BinOp::Or => 1,
+            BinOp::And => 2,
+            BinOp::Eq | BinOp::Ne => 3,
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 4,
+            BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => 5,
+            BinOp::Mul | BinOp::Div | BinOp::Rem => 6,
         }
     }
 
@@ -394,13 +465,21 @@ pub(super) fn parse_at(source: &str, base: usize) -> Result<Parsed> {
         }
     }
     let end = base + source.len();
-    let meaningful_tokens = tokens
+    const FILE_LIMIT: usize = 16 * 1024;
+    const ITEM_LIMIT: usize = 1024;
+    let significant: Vec<_> = tokens
         .iter()
-        .filter(|token| !token.kind.is_trivia())
-        .count();
-    if meaningful_tokens > 1024 {
-        return Err(Error::new("input exceeds 1024 token limit"));
+        .enumerate()
+        .filter_map(|(i, token)| (!token.kind.is_trivia()).then_some(i))
+        .take(FILE_LIMIT + 1)
+        .collect();
+    if significant.len() > FILE_LIMIT {
+        return Err(Error::at(
+            "input exceeds 16384 token limit",
+            tokens[significant[FILE_LIMIT]].span.clone(),
+        ));
     }
+    let mut adjusted_count = significant.len();
     let mut parser = Parser::new(&tokens);
     parser.last_significant_end = base;
     parser.start(NodeKind::Root);
@@ -414,30 +493,67 @@ pub(super) fn parse_at(source: &str, base: usize) -> Result<Parsed> {
         if parser.is_eof() {
             break;
         }
-        if tokens[parser.pos].text == "import" {
-            parser.start(NodeKind::Import);
-            parser.bump();
-            let path = parser.expect(TokenKind::Quoted, "quoted module path")?;
-            imports.push(Import {
-                path: path.text[1..path.text.len() - 1].to_owned(),
-                span: path.span.clone(),
-            });
-            parser.eat(TokenKind::Semicolon);
-            parser.complete();
-        } else if parser.at(TokenKind::Fn) || tokens[parser.pos].text == "extern" {
-            functions.push(parser.function()?);
-        } else if parser.at(TokenKind::Struct) {
-            structs.push(parser.struct_def()?);
-        } else if parser.at(TokenKind::Enum) {
-            enums.push(parser.enum_def()?);
-        } else if parser.at(TokenKind::Effect) {
-            effects.push(parser.effect_def()?);
-        } else {
-            let span = parser.significant_span().unwrap_or(end..end);
+        // Give each declaration its own bounded token window. In particular,
+        // a flat operator chain cannot build a file-sized expression tree.
+        let first = significant.partition_point(|&index| index < parser.pos);
+        let limit = significant
+            .get(first + ITEM_LIMIT)
+            .copied()
+            .unwrap_or(tokens.len());
+        parser.tokens = &tokens[..limit];
+        let item_start = tokens[parser.pos].span.clone();
+        let mut separators = 0;
+        let parsed_item = (|| -> Result<()> {
+            if tokens[parser.pos].text == "import" {
+                parser.start(NodeKind::Import);
+                parser.bump();
+                let path = parser.expect(TokenKind::Quoted, "quoted module path")?;
+                imports.push(Import {
+                    path: path.text[1..path.text.len() - 1].to_owned(),
+                    span: path.span.clone(),
+                });
+                parser.eat(TokenKind::Semicolon);
+                parser.complete();
+            } else if parser.at(TokenKind::Fn) || tokens[parser.pos].text == "extern" {
+                let function = parser.function()?;
+                separators = function
+                    .body
+                    .as_ref()
+                    .map_or(0, missing_semicolons_in_block);
+                functions.push(function);
+            } else if parser.at(TokenKind::Struct) {
+                structs.push(parser.struct_def()?);
+            } else if parser.at(TokenKind::Enum) {
+                enums.push(parser.enum_def()?);
+            } else if parser.at(TokenKind::Effect) {
+                effects.push(parser.effect_def()?);
+            } else {
+                let span = parser.significant_span().unwrap_or(end..end);
+                return Err(Error::at(
+                    "expected import, fn, extern, struct, enum or effect declaration",
+                    span,
+                ));
+            }
+            Ok(())
+        })();
+        if limit < tokens.len() && parsed_item.is_err() && parser.significant_index(0).is_none() {
             return Err(Error::at(
-                "expected import, fn, extern, struct, enum or effect declaration",
-                span,
+                "declaration exceeds 1024 token limit",
+                item_start,
             ));
+        }
+        parsed_item?;
+        parser.tokens = &tokens;
+        let consumed = significant.partition_point(|&index| index < parser.pos) - first;
+        if consumed + separators > ITEM_LIMIT {
+            return Err(Error::at(
+                "declaration exceeds 1024 token limit",
+                item_start,
+            ));
+        }
+        adjusted_count += separators;
+        if adjusted_count > FILE_LIMIT {
+            return Err(Error::at("input exceeds 16384 token limit", item_start));
         }
     }
     parser.complete();
@@ -448,17 +564,6 @@ pub(super) fn parse_at(source: &str, base: usize) -> Result<Parsed> {
         && functions.is_empty()
     {
         return Err(Error::new("expected at least one declaration"));
-    }
-    let separator_adjusted_tokens = functions.iter().fold(meaningful_tokens, |count, function| {
-        count.saturating_add(
-            function
-                .body
-                .as_ref()
-                .map_or(0, missing_semicolons_in_block),
-        )
-    });
-    if separator_adjusted_tokens > 1024 {
-        return Err(Error::new("input exceeds 1024 token limit"));
     }
     if parser.pos != tokens.len() {
         let span = tokens
@@ -1458,6 +1563,9 @@ impl<'a> Parser<'a> {
                 self.start_at(checkpoint, NodeKind::BinaryExpr);
                 self.eat_trivia();
                 self.bump();
+                if op == BinOp::Or {
+                    self.bump();
+                }
                 let right = self.expr(precedence + 1, before_block)?;
                 let span = left.span.start..right.span.end;
                 left = Expr {
@@ -1474,6 +1582,16 @@ impl<'a> Parser<'a> {
 
     fn peek_binary(&self) -> Option<(BinOp, u8)> {
         let op = match self.significant_kind(0)? {
+            TokenKind::AndAnd => BinOp::And,
+            // Keep individual pipes in the lexer for zero-argument and nested lambdas.
+            TokenKind::Pipe
+                if self
+                    .tokens
+                    .get(self.significant_index(0)? + 1)
+                    .is_some_and(|t| t.kind == TokenKind::Pipe) =>
+            {
+                BinOp::Or
+            }
             TokenKind::EqEq => BinOp::Eq,
             TokenKind::BangEq => BinOp::Ne,
             TokenKind::Lt => BinOp::Lt,
@@ -1492,12 +1610,17 @@ impl<'a> Parser<'a> {
 
     fn unary(&mut self, before_block: bool) -> Result<Expr> {
         self.eat_trivia();
-        if self.at(TokenKind::Minus) {
+        if self.at(TokenKind::Minus) || self.at(TokenKind::Bang) {
             if self.depth > 256 {
                 return Err(Error::new("expression nesting exceeds 256 levels"));
             }
             self.start(NodeKind::UnaryExpr);
-            let token = self.expect(TokenKind::Minus, "-")?.clone();
+            let token = self.bump().unwrap();
+            let op = if token.kind == TokenKind::Bang {
+                UnaryOp::Not
+            } else {
+                UnaryOp::Neg
+            };
             self.depth += 1;
             let value = self.unary(before_block);
             self.depth -= 1;
@@ -1505,7 +1628,7 @@ impl<'a> Parser<'a> {
             let span = token.span.start..value.span.end;
             self.complete();
             return Ok(Expr {
-                kind: ExprKind::Unary(UnaryOp::Neg, Box::new(value)),
+                kind: ExprKind::Unary(op, Box::new(value)),
                 span,
             });
         }
@@ -1760,12 +1883,12 @@ impl<'a> Parser<'a> {
     fn atom(&mut self, before_block: bool) -> Result<Expr> {
         self.eat_trivia();
         match self.significant_kind(0) {
-            Some(TokenKind::Quoted) => {
+            Some(kind @ (TokenKind::Quoted | TokenKind::Escaped)) => {
                 self.start(NodeKind::Literal);
-                let token = self.expect(TokenKind::Quoted, "string")?;
+                let token = self.expect(kind, "string")?;
                 self.complete();
                 Ok(Expr {
-                    kind: ExprKind::CStr(token.text[1..token.text.len() - 1].to_owned()),
+                    kind: ExprKind::CStr(string_literal(token)?),
                     span: token.span.clone(),
                 })
             }
@@ -1915,9 +2038,37 @@ impl<'a> Parser<'a> {
         self.start(NodeKind::IfExpr);
         let token = self.expect(TokenKind::If, "if")?.clone();
         let condition = self.expr(0, true)?;
-        let then_block = self.block()?;
-        self.expect(TokenKind::Else, "else")?;
-        let else_block = self.block()?;
+        let mut then_block = self.block()?;
+        let else_block = if !self.eat(TokenKind::Else) {
+            // A one-armed conditional is unit-valued. Keep the tail's effects
+            // and source span without manufacturing an editable expression.
+            if let Some(value) = then_block.tail.take() {
+                then_block.statements.push(Stmt::Eval(Eval {
+                    span: value.span.clone(),
+                    value,
+                }));
+            }
+            let end = then_block.span.end;
+            Block {
+                statements: Vec::new(),
+                tail: None,
+                span: end..end,
+            }
+        } else if self.at(TokenKind::If) {
+            if self.depth > 256 {
+                return Err(Error::new("expression nesting exceeds 256 levels"));
+            }
+            self.depth += 1;
+            let nested = self.if_expr()?;
+            self.depth -= 1;
+            Block {
+                statements: Vec::new(),
+                span: nested.span.clone(),
+                tail: Some(nested),
+            }
+        } else {
+            self.block()?
+        };
         let span = token.span.start..else_block.span.end;
         self.complete();
         Ok(Expr {

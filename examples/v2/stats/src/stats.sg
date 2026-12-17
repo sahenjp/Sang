@@ -1,0 +1,77 @@
+struct Stats {
+    count i64
+    sum i64
+    min i64
+    max i64
+}
+
+fn number(line str) Result<i64, str> {
+    mut end = str_len(line);
+    if end > 0 && str_byte_at(line, end - 1) == 10 {
+        end -= 1;
+        if end > 0 && str_byte_at(line, end - 1) == 13 {
+            end -= 1;
+        };
+    };
+    parse_int(str_slice(line, 0, end))
+}
+// A later value can cancel an earlier overflow. Track the signed number
+// of wraps so only a final sum outside the i64 range is rejected.
+fn wide_sum(xs [i64]) Result<i64, str> {
+    mut sum = 0;
+    mut wraps = 0;
+    for i in 0..len(xs) {
+        let x = xs[i];
+        let next = sum + x;
+        if x > 0 && next < sum {
+            wraps += 1;
+        };
+        if x < 0 && next > sum {
+            wraps -= 1;
+        };
+        sum = next;
+    }
+    if wraps == 0 {
+        Result<i64, str>::Ok(sum)
+    } else {
+        Result<i64, str>::Err("sum exceeds i64 range")
+    }
+}
+
+fn stats(xs [i64], workers i64) Result<Stats, str> {
+    let n = len(xs);
+    if n == 0 {
+        Result<Stats, str>::Err("expected at least one integer")
+    } else {
+        mut lo = xs[0];
+        mut hi = xs[0];
+        for i in 1..n {
+            let x = xs[i];
+            if x < lo {
+                lo = x;
+            };
+            if x > hi {
+                hi = x;
+            }
+        }
+        let sum = if lo >= -9223372036854775808 / n && hi <= 9223372036854775807 / n {
+            par_sum_by(xs, workers, |x i64| x)
+        } else {
+            wide_sum(xs)?
+        };
+        Result<Stats, str>::Ok(Stats {
+            count: n,
+            sum: sum,
+            min: lo,
+            max: hi
+        })
+    }
+}
+
+fn render(s Stats) str {
+    let count = str_concat("count=", int_to_str(s.count));
+    let sum = str_concat(" sum=", int_to_str(s.sum));
+    let lo = str_concat(" min=", int_to_str(s.min));
+    let hi = str_concat(" max=", int_to_str(s.max));
+    str_concat(str_concat(count, sum), str_concat(lo, hi))
+}

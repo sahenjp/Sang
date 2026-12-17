@@ -1,0 +1,50 @@
+import "../src/stats.sg"
+fn test_line_endings() bool {
+    let a = match number(e"+12\r\n") {
+        Result::Ok(x) => x == 12,
+        Result::Err(_) => false,
+    };
+    let b = match number("-23") {
+        Result::Ok(x) => x == -23,
+        Result::Err(_) => false,
+    };
+    a && b
+}
+
+fn test_parallel_stats() bool {
+    mut xs = buffer(0, 0);
+    push(xs, 8);
+    push(xs, -2);
+    push(xs, 3);
+    match stats(xs, 4) {
+        Result::Ok(s) => str_eq(render(s), "count=3 sum=9 min=-2 max=8"),
+        Result::Err(_) => false,
+    }
+}
+
+fn test_empty() bool {
+    let xs = buffer(0, 0);
+    match stats(xs, 1) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    }
+}
+
+fn test_cancellation() bool {
+    mut xs = buffer(0, 0);
+    push(xs, -9223372036854775808);
+    push(xs, -1);
+    push(xs, 1);
+    match stats(xs, 2) {
+        Result::Ok(s) => s.sum == -9223372036854775808,
+        Result::Err(_) => false,
+    }
+}
+
+fn test_overflow() bool {
+    let xs = buffer(2, 9223372036854775807);
+    match stats(xs, 2) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    }
+}

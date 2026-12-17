@@ -1,0 +1,9 @@
+import "greeting.sg"
+fn main() i64 !io {
+    let name = if args_len() > 1 {
+        arg_at(1)
+    } else {
+        "Sang"
+    };
+    println(greeting(name))
+}

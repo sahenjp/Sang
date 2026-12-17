@@ -3,7 +3,9 @@ use super::hir::{
     CType, ExternSignature, Structs, Type, FRAME_CAPTURE_BASE, FRAME_EFFECT_WORD, FRAME_SITE_WORD,
     FRAME_TAG_WORD, FRAME_VALUE_WORD,
 };
-use super::mir::{MirFunction, MirInst, MirProgram, Terminator, ValueId};
+use super::mir::{
+    DebugVarSource, DebugVariable, LocalId, MirFunction, MirInst, MirProgram, Terminator, ValueId,
+};
 use super::syntax::{BinOp, UnaryOp};
 use cranelift_codegen::ir;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -16,6 +18,9 @@ use std::ffi::CString;
 mod buffer_access;
 mod invariant_div;
 mod numeric;
+mod ranges;
+mod reduction;
+mod str_access;
 
 pub const RUNTIME_ERROR_SYMBOL: &str = "sangc_v2_rt_error";
 pub const BUFFER_ALLOC_SYMBOL: &str = "sangc_v2_rt_buffer_alloc";
@@ -101,12 +106,19 @@ fn frame_cost(function: &MirFunction, structs: &Structs) -> i64 {
         })
         .max()
         .unwrap_or(0);
+    let descriptors = function
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::BufferAlloc { .. }))
+        .count();
     let slots = function
         .values
         .iter()
         .chain(&function.locals)
         .map(|&ty| structs.words(ty))
         .sum::<usize>()
+        .saturating_add(descriptors * buffer_access::DESCRIPTOR_WORDS)
         .saturating_add(max_outgoing_args)
         .saturating_add(1);
     FRAME_BASE_BYTES.saturating_add(
@@ -187,8 +199,47 @@ fn float_binary(
         BinOp::Le => builder.ins().fcmp(FloatCC::LessThanOrEqual, a, b),
         BinOp::Gt => builder.ins().fcmp(FloatCC::GreaterThan, a, b),
         BinOp::Ge => builder.ins().fcmp(FloatCC::GreaterThanOrEqual, a, b),
-        BinOp::Rem => unreachable!("validated MIR has no floating-point remainder"),
+        BinOp::And | BinOp::Or | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+            unreachable!("validated MIR has no floating-point remainder or bitwise operation")
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DebugType {
+    I64,
+    F64,
+    Bool,
+    CStr,
+}
+
+impl DebugType {
+    pub fn from_hir(ty: Type) -> Option<Self> {
+        match ty {
+            Type::I64 => Some(Self::I64),
+            Type::F64 => Some(Self::F64),
+            Type::Bool => Some(Self::Bool),
+            Type::CStr => Some(Self::CStr),
+            _ => None,
+        }
+    }
+
+    fn stack_slot_layout(self) -> (u32, u8) {
+        match self {
+            Self::Bool => (1, 0),
+            Self::I64 | Self::F64 | Self::CStr => (8, 3),
+        }
+    }
+}
+
+pub struct FunctionVariable {
+    pub name: String,
+    pub ty: DebugType,
+    pub is_param: bool,
+    /// Signed byte offset from the function's frame pointer (`%rbp`).
+    pub fb_offset: i64,
+    /// Byte offset in the combined module source space.
+    pub decl_source: u32,
 }
 
 pub struct FunctionLine {
@@ -200,8 +251,11 @@ pub struct FunctionLine {
 
 pub struct FunctionLines {
     pub id: FuncId,
+    pub return_type: Option<DebugType>,
     /// Machine code `[start, end)` ranges paired with source byte offsets.
     pub rows: Vec<FunctionLine>,
+    /// Debug stack-slot metadata for parameters and local variables.
+    pub variables: Vec<FunctionVariable>,
 }
 
 fn compile_function<M: Backend>(
@@ -216,9 +270,34 @@ fn compile_function<M: Backend>(
     let mut ctx = module.make_context();
     ctx.func.signature = sig;
     ctx.func.name = UserFuncName::user(0, func_id.as_u32());
+    let mut debug_slots: Vec<(ir::StackSlot, &DebugVariable, DebugType)> = Vec::new();
     let mut func_ctx = cranelift_frontend::FunctionBuilderContext::new();
     {
         let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+        let mut ssa_debug_slots: HashMap<ValueId, Vec<ir::StackSlot>> = HashMap::new();
+        let mut local_debug_slots: HashMap<LocalId, Vec<ir::StackSlot>> = HashMap::new();
+        if let Some(debug) = &function.debug {
+            for var in &debug.variables {
+                let Some(debug_ty) = DebugType::from_hir(var.ty) else {
+                    continue;
+                };
+                let (size, align_shift) = debug_ty.stack_slot_layout();
+                let slot = builder.create_sized_stack_slot(ir::StackSlotData::new(
+                    ir::StackSlotKind::ExplicitSlot,
+                    size,
+                    align_shift,
+                ));
+                match var.source {
+                    DebugVarSource::Ssa(value_id) => {
+                        ssa_debug_slots.entry(value_id).or_default().push(slot);
+                    }
+                    DebugVarSource::Local(local_id) => {
+                        local_debug_slots.entry(local_id).or_default().push(slot);
+                    }
+                }
+                debug_slots.push((slot, var, debug_ty));
+            }
+        }
         let prologue = builder.create_block();
         let depth_error = builder.create_block();
         let mut blocks = Vec::new();
@@ -241,7 +320,9 @@ fn compile_function<M: Backend>(
             .then(|| builder.append_block_param(prologue, types::I64));
         let mut values: HashMap<ValueId, ir::Value> = HashMap::new();
         let constants = numeric::constant_values(function);
+        let ranges = ranges::Ranges::analyze(function, &constants);
         let invariant_divisors = invariant_div::entry_divisors(function);
+        let known_str_lens = str_access::known_lengths(function, program);
         // One preparation per defining block, ahead of every loop that uses
         // the divisor; operations key their lookup by their own operand id.
         let mut divisor_sites: BTreeMap<usize, Vec<(ValueId, ValueId)>> = BTreeMap::new();
@@ -272,10 +353,21 @@ fn compile_function<M: Backend>(
             types::I64,
         );
 
+        builder.switch_to_block(prologue);
+        if !ssa_debug_slots.is_empty() {
+            if let Some(entry_block) = function.blocks.first() {
+                for (&mir_param, &arg_val) in entry_block.params.iter().zip(&prologue_args) {
+                    if let Some(slots) = ssa_debug_slots.get(&mir_param) {
+                        for &slot in slots {
+                            builder.ins().stack_store(types::I64, arg_val, slot, 0);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(debug) = &function.debug {
             builder.set_srcloc(ir::SourceLoc::new(debug.entry));
         }
-        builder.switch_to_block(prologue);
         for (&variable, &ty) in locals.iter().zip(&function.locals) {
             if ty.is_aggregate() {
                 let slot = aggregate_slot(&mut builder, structs.words(ty));
@@ -305,8 +397,37 @@ fn compile_function<M: Backend>(
         builder.ins().call(runtime, &[code]);
         builder.ins().trap(ir::TrapCode::unwrap_user(1));
 
+        let mut pred_count = vec![0usize; function.blocks.len()];
+        if !pred_count.is_empty() {
+            pred_count[0] = 1;
+        }
+        for b in &function.blocks {
+            if let Some(term) = &b.terminator {
+                for (target, _) in term.edges() {
+                    if target < pred_count.len() {
+                        pred_count[target] += 1;
+                    }
+                }
+            }
+        }
+        let mut skipped_blocks = vec![false; function.blocks.len()];
+
         for (block_index, mir_block) in function.blocks.iter().enumerate() {
+            if skipped_blocks[block_index] {
+                continue;
+            }
             builder.switch_to_block(blocks[block_index]);
+            if block_index > 0 && !ssa_debug_slots.is_empty() && !mir_block.params.is_empty() {
+                builder.set_srcloc(ir::SourceLoc::default());
+                for param in &mir_block.params {
+                    if let Some(slots) = ssa_debug_slots.get(param) {
+                        let val = values[param];
+                        for &slot in slots {
+                            builder.ins().stack_store(types::I64, val, slot, 0);
+                        }
+                    }
+                }
+            }
             for (index, inst) in mir_block.instructions.iter().enumerate() {
                 if let Some(debug) = &function.debug {
                     builder.set_srcloc(ir::SourceLoc::new(debug.instructions[block_index][index]));
@@ -422,6 +543,10 @@ fn compile_function<M: Backend>(
                             UnaryOp::Neg if function.values[*value] == Type::F64 => {
                                 builder.ins().fneg(input)
                             }
+                            UnaryOp::Not => {
+                                let zero = builder.ins().iconst(types::I8, 0);
+                                builder.ins().icmp(IntCC::Equal, input, zero)
+                            }
                             UnaryOp::Neg => builder.ins().ineg(input),
                             UnaryOp::ToF64 => builder.ins().fcvt_from_sint(types::F64, input),
                             // Match Rust's constant folding: truncate toward zero,
@@ -448,16 +573,33 @@ fn compile_function<M: Backend>(
                             _ if function.values[*left] == Type::F64 => {
                                 float_binary(&mut builder, *op, a, b)
                             }
-                            BinOp::Add => builder.ins().iadd(a, b),
-                            BinOp::Sub => builder.ins().isub(a, b),
-                            BinOp::Mul => builder.ins().imul(a, b),
+                            BinOp::And | BinOp::Or => {
+                                unreachable!("logical operators lower to branches")
+                            }
+                            BinOp::Add
+                            | BinOp::Sub
+                            | BinOp::Mul
+                            | BinOp::BitAnd
+                            | BinOp::BitOr
+                            | BinOp::BitXor => numeric::lower_int_binary(
+                                &mut builder,
+                                *op,
+                                a,
+                                b,
+                                constants.get(left).copied(),
+                                constants.get(right).copied(),
+                            ),
                             BinOp::Div | BinOp::Rem if prepared.contains_key(right) => {
                                 invariant_div::lower(&mut builder, &prepared[right], *op, a, b)
                             }
                             BinOp::Div | BinOp::Rem => match constants.get(right) {
-                                Some(&c) if c != 0 => {
-                                    numeric::lower_constant(&mut builder, *op, a, c)
-                                }
+                                Some(&c) if c != 0 => numeric::lower_constant(
+                                    &mut builder,
+                                    *op,
+                                    a,
+                                    c,
+                                    ranges.nonnegative(*left),
+                                ),
                                 _ => numeric::lower_dynamic(&mut builder, *op, a, b),
                             },
                             BinOp::Eq => builder.ins().icmp(IntCC::Equal, a, b),
@@ -533,37 +675,56 @@ fn compile_function<M: Backend>(
                                 result = builder.ins().sextend(types::I64, result);
                             }
                             values.insert(*dst, result);
-                            continue;
-                        }
-                        let library = program.structs.runtime.contains_key(callee);
-                        if library && callee.starts_with("str_keep.") {
-                            let ty = function.values[args[1]];
-                            let words = if ty.is_aggregate() {
-                                structs.words(ty)
-                            } else {
-                                0
-                            };
-                            call_args.push(builder.ins().iconst(types::I64, words as i64));
-                        }
-                        if !library {
-                            call_args.push(fuel);
-                        }
-                        let ty = function.values[*dst];
-                        let result = if ty.is_aggregate() {
-                            let slot = aggregate_slot(&mut builder, structs.words(ty));
-                            call_args.push(slot);
-                            builder.ins().call(local_callee, &call_args);
-                            slot
                         } else {
-                            let call = builder.ins().call(local_callee, &call_args);
-                            let value = builder.inst_results(call)[0];
-                            if library && ty == Type::Bool {
-                                builder.ins().ireduce(types::I8, value)
+                            let library = program.structs.runtime.contains_key(callee);
+                            let inlined_str_byte_at = if library && callee == "str_byte_at" {
+                                known_str_lens
+                                    .get(&(block_index, index))
+                                    .and_then(|len_val| values.get(len_val))
+                                    .copied()
                             } else {
-                                value
+                                None
+                            };
+                            if let Some(known_len) = inlined_str_byte_at {
+                                let result = str_access::lower_byte_at(
+                                    &mut builder,
+                                    local_callee,
+                                    call_args[0],
+                                    call_args[1],
+                                    known_len,
+                                );
+                                values.insert(*dst, result);
+                            } else {
+                                if library && callee.starts_with("str_keep.") {
+                                    let ty = function.values[args[1]];
+                                    let words = if ty.is_aggregate() {
+                                        structs.words(ty)
+                                    } else {
+                                        0
+                                    };
+                                    call_args.push(builder.ins().iconst(types::I64, words as i64));
+                                }
+                                if !library || matches!(callee.as_str(), "par_sum" | "par_sum_by") {
+                                    call_args.push(fuel);
+                                }
+                                let ty = function.values[*dst];
+                                let result = if ty.is_aggregate() {
+                                    let slot = aggregate_slot(&mut builder, structs.words(ty));
+                                    call_args.push(slot);
+                                    builder.ins().call(local_callee, &call_args);
+                                    slot
+                                } else {
+                                    let call = builder.ins().call(local_callee, &call_args);
+                                    let value = builder.inst_results(call)[0];
+                                    if library && ty == Type::Bool {
+                                        builder.ins().ireduce(types::I8, value)
+                                    } else {
+                                        value
+                                    }
+                                };
+                                values.insert(*dst, result);
                             }
-                        };
-                        values.insert(*dst, result);
+                        }
                     }
                     MirInst::LocalGet { dst, local } => {
                         let variable = locals
@@ -596,6 +757,11 @@ fn compile_function<M: Backend>(
                             store_value(module, &mut builder, structs, ty, slot, value);
                         } else {
                             builder.def_var(variable, value);
+                            if let Some(slots) = local_debug_slots.get(local) {
+                                for &slot in slots {
+                                    builder.ins().stack_store(types::I64, value, slot, 0);
+                                }
+                            }
                         }
                     }
                     MirInst::BufferAlloc { dst, len, fill } => {
@@ -608,12 +774,12 @@ fn compile_function<M: Backend>(
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
                         let callee = runtime_ref(module, &mut builder, ids, BUFFER_ALLOC_SYMBOL)?;
-                        let call = builder.ins().call(callee, &[len, fill]);
-                        let result =
-                            builder.inst_results(call).first().copied().ok_or_else(|| {
-                                Error::new("internal buffer allocation without result")
-                            })?;
-                        values.insert(*dst, result);
+                        // The ownership verifier excludes overlapping lifetimes
+                        // for two executions of the same allocation site.
+                        let descriptor =
+                            aggregate_slot(&mut builder, buffer_access::DESCRIPTOR_WORDS);
+                        builder.ins().call(callee, &[descriptor, len, fill]);
+                        values.insert(*dst, descriptor);
                     }
                     MirInst::BufferLen { dst, buffer } => {
                         let buffer = values
@@ -625,6 +791,9 @@ fn compile_function<M: Backend>(
                         values.insert(*dst, result);
                     }
                     MirInst::BufferLoad { dst, buffer, index } => {
+                        let proven = ranges.in_bounds(*buffer, *index);
+                        let non_null = ranges.non_null(*buffer);
+                        let fixed_storage = ranges.fixed_storage(*buffer);
                         let buffer = values
                             .get(buffer)
                             .copied()
@@ -634,7 +803,15 @@ fn compile_function<M: Backend>(
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
                         let callee = runtime_ref(module, &mut builder, ids, BUFFER_LOAD_SYMBOL)?;
-                        let result = buffer_access::lower_load(&mut builder, callee, buffer, index);
+                        let result = buffer_access::lower_load(
+                            &mut builder,
+                            callee,
+                            buffer,
+                            index,
+                            proven,
+                            non_null,
+                            fixed_storage,
+                        );
                         values.insert(*dst, result);
                     }
                     MirInst::BufferStore {
@@ -642,6 +819,9 @@ fn compile_function<M: Backend>(
                         index,
                         value,
                     } => {
+                        let proven = ranges.in_bounds(*buffer, *index);
+                        let non_null = ranges.non_null(*buffer);
+                        let fixed_storage = ranges.fixed_storage(*buffer);
                         let buffer = values
                             .get(buffer)
                             .copied()
@@ -655,7 +835,16 @@ fn compile_function<M: Backend>(
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
                         let callee = runtime_ref(module, &mut builder, ids, BUFFER_STORE_SYMBOL)?;
-                        buffer_access::lower_store(&mut builder, callee, buffer, index, value);
+                        buffer_access::lower_store(
+                            &mut builder,
+                            callee,
+                            buffer,
+                            index,
+                            value,
+                            proven,
+                            non_null,
+                            fixed_storage,
+                        );
                     }
                     MirInst::BufferFree { buffer } => {
                         let buffer = values
@@ -854,6 +1043,16 @@ fn compile_function<M: Backend>(
                         );
                     }
                 }
+                if !ssa_debug_slots.is_empty() {
+                    if let Some(dst) = inst.destination() {
+                        if let Some(slots) = ssa_debug_slots.get(&dst) {
+                            let val = values[&dst];
+                            for &slot in slots {
+                                builder.ins().stack_store(types::I64, val, slot, 0);
+                            }
+                        }
+                    }
+                }
             }
             if let Some(sites) = divisor_sites.get(&block_index) {
                 for &(operand, value) in sites {
@@ -872,6 +1071,12 @@ fn compile_function<M: Backend>(
                 .ok_or_else(|| Error::new("internal MIR block without terminator"))?
             {
                 Terminator::Jump { target, args } => {
+                    if block_index == 0 {
+                        if let Some(prefix) = reduction::prefix(&mut builder, function, &values) {
+                            builder.ins().jump(blocks[*target], &prefix);
+                            continue;
+                        }
+                    }
                     let mut jump_args = Vec::new();
                     for arg in args {
                         jump_args.push(
@@ -899,6 +1104,71 @@ fn compile_function<M: Backend>(
                         .get(condition)
                         .copied()
                         .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                    if function.debug.is_none()
+                        && *then_target > block_index
+                        && *else_target > block_index
+                        && then_target != else_target
+                        && then_args.is_empty()
+                        && else_args.is_empty()
+                    {
+                        if let (Some((then_merge, then_arg)), Some((else_merge, else_arg))) = (
+                            pure_diamond_arm(function, *then_target, &pred_count),
+                            pure_diamond_arm(function, *else_target, &pred_count),
+                        ) {
+                            if then_merge == else_merge
+                                && function.blocks[then_merge].params.len() == 1
+                                && !function.values[function.blocks[then_merge].params[0]]
+                                    .is_aggregate()
+                            {
+                                let selected = if function.values[then_arg] == Type::I64
+                                    && constants.get(&then_arg) == Some(&1)
+                                    && constants.get(&else_arg) == Some(&0)
+                                {
+                                    builder.ins().uextend(types::I64, condition)
+                                } else if function.values[then_arg] == Type::I64
+                                    && constants.get(&then_arg) == Some(&0)
+                                    && constants.get(&else_arg) == Some(&1)
+                                {
+                                    let ext = builder.ins().uextend(types::I64, condition);
+                                    builder.ins().bxor_imm_u(ext, 1)
+                                } else {
+                                    for inst in &function.blocks[*then_target].instructions {
+                                        lower_pure_inst(
+                                            &mut builder,
+                                            function,
+                                            &locals,
+                                            &constants,
+                                            &mut values,
+                                            inst,
+                                        )?;
+                                    }
+                                    for inst in &function.blocks[*else_target].instructions {
+                                        lower_pure_inst(
+                                            &mut builder,
+                                            function,
+                                            &locals,
+                                            &constants,
+                                            &mut values,
+                                            inst,
+                                        )?;
+                                    }
+                                    let then_val =
+                                        values.get(&then_arg).copied().ok_or_else(|| {
+                                            Error::new("internal unresolved MIR value")
+                                        })?;
+                                    let else_val =
+                                        values.get(&else_arg).copied().ok_or_else(|| {
+                                            Error::new("internal unresolved MIR value")
+                                        })?;
+                                    builder.ins().select(condition, then_val, else_val)
+                                };
+                                skipped_blocks[*then_target] = true;
+                                skipped_blocks[*else_target] = true;
+                                builder.ins().jump(blocks[then_merge], &[selected.into()]);
+                                continue;
+                            }
+                        }
+                    }
                     let convert = |args: &[ValueId]| -> Result<Vec<ir::BlockArg>> {
                         args.iter()
                             .map(|arg| {
@@ -998,7 +1268,30 @@ fn compile_function<M: Backend>(
             }
             rows.push(FunctionLine { start, end, source });
         }
-        Some(FunctionLines { id: func_id, rows })
+        let mut variables = Vec::with_capacity(debug_slots.len());
+        if !debug_slots.is_empty() {
+            let frame_layout = code
+                .buffer
+                .frame_layout()
+                .ok_or_else(|| Error::new("missing compiled debug frame layout"))?;
+            let frame_to_fp = i64::from(frame_layout.frame_to_fp_offset);
+            for (slot, var, ty) in debug_slots {
+                let slot_offset = i64::from(frame_layout.stackslots[slot].offset);
+                variables.push(FunctionVariable {
+                    name: var.name.clone(),
+                    ty,
+                    is_param: var.is_param,
+                    fb_offset: slot_offset - frame_to_fp,
+                    decl_source: var.decl_source,
+                });
+            }
+        }
+        Some(FunctionLines {
+            id: func_id,
+            return_type: DebugType::from_hir(function.return_type),
+            rows,
+            variables,
+        })
     } else {
         None
     };
@@ -1023,7 +1316,7 @@ pub fn declare_runtime<M: Module>(module: &mut M, ids: &mut HashMap<String, Func
         Ok(())
     };
     declare(RUNTIME_ERROR_SYMBOL, 1, false)?;
-    declare(BUFFER_ALLOC_SYMBOL, 2, true)?;
+    declare(BUFFER_ALLOC_SYMBOL, 3, false)?;
     declare(BUFFER_LEN_SYMBOL, 1, true)?;
     declare(BUFFER_LOAD_SYMBOL, 2, true)?;
     declare(BUFFER_STORE_SYMBOL, 3, false)?;
@@ -1075,7 +1368,7 @@ pub fn declare_program<M: Module>(
         let mut sig = module.make_signature();
         sig.params
             .resize(signature.params.len(), AbiParam::new(types::I64));
-        if name.starts_with("str_keep.") {
+        if name.starts_with("str_keep.") || matches!(name.as_str(), "par_sum" | "par_sum_by") {
             sig.params.push(AbiParam::new(types::I64));
         }
         // Runtime results use the same caller-owned aggregate slot as Sang calls.
@@ -1121,4 +1414,121 @@ pub fn compile_program<M: Backend>(
         }
     }
     Ok(lines)
+}
+
+fn pure_diamond_arm(
+    function: &MirFunction,
+    block_index: usize,
+    pred_count: &[usize],
+) -> Option<(usize, ValueId)> {
+    if pred_count.get(block_index).copied() != Some(1) {
+        return None;
+    }
+    let block = function.blocks.get(block_index)?;
+    if !block.params.is_empty() || block.instructions.len() > 8 {
+        return None;
+    }
+    for inst in &block.instructions {
+        let pure = match inst {
+            MirInst::Const { .. } | MirInst::FloatConst { .. } | MirInst::Unary { .. } => true,
+            MirInst::Binary { op, .. } => {
+                !matches!(op, BinOp::Div | BinOp::Rem | BinOp::And | BinOp::Or)
+            }
+            MirInst::LocalGet { dst, .. } => !function.values[*dst].is_aggregate(),
+            _ => false,
+        };
+        if !pure {
+            return None;
+        }
+    }
+    match block.terminator.as_ref()? {
+        Terminator::Jump { target, args } if args.len() == 1 => Some((*target, args[0])),
+        _ => None,
+    }
+}
+
+fn lower_pure_inst(
+    builder: &mut FunctionBuilder<'_>,
+    function: &MirFunction,
+    locals: &[cranelift_frontend::Variable],
+    constants: &HashMap<ValueId, i64>,
+    values: &mut HashMap<ValueId, ir::Value>,
+    inst: &MirInst,
+) -> Result<()> {
+    match inst {
+        MirInst::Const { dst, value } => {
+            let v = builder.ins().iconst(cl_type(function.values[*dst]), *value);
+            values.insert(*dst, v);
+        }
+        MirInst::FloatConst { dst, value } => {
+            values.insert(*dst, builder.ins().f64const(*value));
+        }
+        MirInst::Unary { dst, op, value } => {
+            let input = values
+                .get(value)
+                .copied()
+                .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+            let v = match op {
+                UnaryOp::Neg if function.values[*value] == Type::F64 => builder.ins().fneg(input),
+                UnaryOp::Not => {
+                    let zero = builder.ins().iconst(types::I8, 0);
+                    builder.ins().icmp(IntCC::Equal, input, zero)
+                }
+                UnaryOp::Neg => builder.ins().ineg(input),
+                UnaryOp::ToF64 => builder.ins().fcvt_from_sint(types::F64, input),
+                UnaryOp::ToI64 => builder.ins().fcvt_to_sint_sat(types::I64, input),
+            };
+            values.insert(*dst, v);
+        }
+        MirInst::Binary {
+            dst,
+            op,
+            left,
+            right,
+        } => {
+            let a = values
+                .get(left)
+                .copied()
+                .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+            let b = values
+                .get(right)
+                .copied()
+                .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+            let v = match op {
+                _ if function.values[*left] == Type::F64 => float_binary(builder, *op, a, b),
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor => numeric::lower_int_binary(
+                    builder,
+                    *op,
+                    a,
+                    b,
+                    constants.get(left).copied(),
+                    constants.get(right).copied(),
+                ),
+                BinOp::Eq => builder.ins().icmp(IntCC::Equal, a, b),
+                BinOp::Ne => builder.ins().icmp(IntCC::NotEqual, a, b),
+                BinOp::Lt => builder.ins().icmp(IntCC::SignedLessThan, a, b),
+                BinOp::Le => builder.ins().icmp(IntCC::SignedLessThanOrEqual, a, b),
+                BinOp::Gt => builder.ins().icmp(IntCC::SignedGreaterThan, a, b),
+                BinOp::Ge => builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, a, b),
+                BinOp::Div | BinOp::Rem | BinOp::And | BinOp::Or => {
+                    unreachable!("non-pure binary op in pure diamond arm")
+                }
+            };
+            values.insert(*dst, v);
+        }
+        MirInst::LocalGet { dst, local } => {
+            let variable = locals
+                .get(*local)
+                .copied()
+                .ok_or_else(|| Error::new("internal invalid MIR local"))?;
+            values.insert(*dst, builder.use_var(variable));
+        }
+        _ => unreachable!("non-pure instruction in pure diamond arm"),
+    }
+    Ok(())
 }

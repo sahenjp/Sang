@@ -53,6 +53,10 @@ fn compile_runtime(
 
 fn main() {
     println!("cargo:rerun-if-changed=src/v2/runtime_freestanding.rs");
+    println!("cargo:rerun-if-changed=src/v2/string_search.rs");
+    println!("cargo:rerun-if-changed=src/v2/buffer.rs");
+    println!("cargo:rerun-if-changed=src/v2/parallel.rs");
+    println!("cargo:rerun-if-changed=src/v2/parallel_native.rs");
     println!("cargo:rerun-if-env-changed=RUSTC");
     let out_dir = Path::new(&env::var_os("OUT_DIR").expect("OUT_DIR")).to_path_buf();
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());

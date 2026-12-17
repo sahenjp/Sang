@@ -18,7 +18,20 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
+
+#[path = "buffer.rs"]
+pub(super) mod buffer;
+use buffer::*;
+
+#[path = "parallel.rs"]
+mod parallel;
+#[path = "string_search.rs"]
+mod string_search;
+
+unsafe fn cstr_bytes<'a>(s: *const u8) -> &'a [u8] {
+    unsafe { bytes(s as i64) }
+}
 
 thread_local! {
     static JIT_ARGS: RefCell<Vec<CString>> = const { RefCell::new(Vec::new()) };
@@ -102,106 +115,41 @@ extern "C" fn sangc_effect_take() -> i64 {
 }
 
 extern "C" fn sangc_runtime_error(code: i64) {
-    match code {
-        1 => eprintln!("sang runtime error: division by zero"),
-        2 => eprintln!("sang runtime error: integer division overflow"),
-        RUNTIME_ERROR_CALL_DEPTH => eprintln!("sang runtime error: maximum call depth exceeded"),
-        RUNTIME_ERROR_UNHANDLED_EFFECT => eprintln!("sang runtime error: unhandled effect"),
-        _ => eprintln!("sang runtime error: unknown runtime error {code}"),
-    }
-    std::process::exit(1);
+    runtime_exit(match code {
+        1 => "division by zero",
+        2 => "integer division overflow",
+        RUNTIME_ERROR_CALL_DEPTH => "maximum call depth exceeded",
+        RUNTIME_ERROR_UNHANDLED_EFFECT => "unhandled effect",
+        _ => runtime_exit(&format!("unknown runtime error {code}")),
+    })
 }
 
 fn runtime_exit(message: &str) -> ! {
+    // Only the first fault prints a diagnostic and terminates the process.
+    static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if EXITING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        loop {
+            std::thread::park();
+        }
+    }
+    let _ = io::stdout().flush();
     eprintln!("sang runtime error: {message}");
+    let _ = io::stderr().flush();
     std::process::exit(1)
 }
 
-fn buffer_layout(len: i64) -> std::result::Result<Layout, &'static str> {
-    if len < 0 {
-        return Err("invalid buffer size");
-    }
-    let len = usize::try_from(len).map_err(|_| "invalid buffer size")?;
-    let slots = len.checked_add(1).ok_or("invalid buffer size")?;
-    let size = slots
-        .checked_mul(std::mem::size_of::<i64>())
-        .ok_or("invalid buffer size")?;
-    Layout::from_size_align(size, std::mem::align_of::<i64>()).map_err(|_| "invalid buffer size")
+// The shared buffer runtime requests nonzero multiples of eight, checked
+// against isize::MAX, and pairs each allocation with its original byte size.
+fn os_alloc(size: usize) -> *mut u8 {
+    let layout =
+        Layout::from_size_align(size, 8).unwrap_or_else(|_| runtime_exit("invalid buffer size"));
+    unsafe { alloc_zeroed(layout) }
 }
 
-unsafe fn buffer_data(buffer: *mut i64) -> *mut i64 {
-    // SAFETY: The allocation layout reserves one i64 length header followed by
-    // the element payload, so adding one element size lands in the payload.
-    unsafe { buffer.add(1) }
-}
-
-extern "C" fn sangc_buffer_alloc(len: i64, fill: i64) -> i64 {
-    let layout = buffer_layout(len).unwrap_or_else(|message| runtime_exit(message));
-    // SAFETY: `layout` is nonzero-sized and valid. Null is checked before the
-    // pointer is written, used, or returned.
-    let raw = unsafe { alloc_zeroed(layout) } as *mut i64;
-    if raw.is_null() {
-        runtime_exit("buffer allocation failed");
-    }
-    // SAFETY: `raw` points to the initialized header and payload described by
-    // `buffer_layout`; writes below stay inside that allocation.
-    unsafe {
-        raw.write(len);
-        if fill != 0 {
-            let data = buffer_data(raw);
-            for index in 0..len {
-                data.add(usize::try_from(index).unwrap_or(0)).write(fill);
-            }
-        }
-    }
-    raw as i64
-}
-
-extern "C" fn sangc_buffer_len(buffer: i64) -> i64 {
-    if buffer == 0 {
-        runtime_exit("null buffer");
-    }
-    // SAFETY: non-null buffer pointers in generated programs originate from
-    // `sangc_buffer_alloc` and remain live until their owning scope ends.
-    unsafe { (buffer as *const i64).read() }
-}
-
-fn checked_index(buffer: i64, index: i64) -> usize {
-    let len = sangc_buffer_len(buffer);
-    if index < 0 || index >= len {
-        runtime_exit("index out of bounds");
-    }
-    usize::try_from(index).unwrap_or_else(|_| runtime_exit("index out of bounds"))
-}
-
-extern "C" fn sangc_buffer_load(buffer: i64, index: i64) -> i64 {
-    let index = checked_index(buffer, index);
-    // SAFETY: `checked_index` proves the payload element is in bounds and the
-    // owner is live for the duration of this call.
-    unsafe { buffer_data(buffer as *mut i64).add(index).read() }
-}
-
-extern "C" fn sangc_buffer_store(buffer: i64, index: i64, value: i64) {
-    let index = checked_index(buffer, index);
-    // SAFETY: `checked_index` proves the payload element is in bounds and the
-    // owner is live for the duration of this call.
-    unsafe {
-        buffer_data(buffer as *mut i64).add(index).write(value);
-    }
-}
-
-extern "C" fn sangc_buffer_free(buffer: i64) {
-    if buffer == 0 {
-        runtime_exit("null buffer");
-    }
-    let ptr = buffer as *mut i64;
-    // SAFETY: freeing is emitted once at the end of the owning lexical scope;
-    // slices passed to callees never own or free the allocation.
-    unsafe {
-        let len = ptr.read();
-        let layout = buffer_layout(len).unwrap_or_else(|message| runtime_exit(message));
-        dealloc(ptr as *mut u8, layout);
-    }
+fn os_free(data: *mut u8, size: usize) {
+    let layout =
+        Layout::from_size_align(size, 8).unwrap_or_else(|_| runtime_exit("invalid buffer size"));
+    unsafe { dealloc(data, layout) }
 }
 
 fn parse_integer_argument(text: &str) -> Option<i64> {
@@ -292,11 +240,27 @@ extern "C" fn str_len(s: i64) -> i64 {
 }
 
 extern "C" fn str_byte_at(s: i64, idx: i64) -> i64 {
-    unsafe { bytes(s) }
-        .get(idx as usize)
-        .copied()
-        .map(i64::from)
-        .unwrap_or_else(|| runtime_exit("str_byte_at index out of bounds"))
+    if idx < 0 {
+        runtime_exit("str_byte_at index out of bounds");
+    }
+    let target = idx as usize;
+    let ptr = s as *const u8;
+    // SAFETY: MIR guarantees `s` is a valid NUL-terminated string.
+    // Scanning stops at the first NUL byte or at `target`.
+    unsafe {
+        let mut i = 0;
+        while i <= target {
+            let b = *ptr.add(i);
+            if b == 0 {
+                runtime_exit("str_byte_at index out of bounds");
+            }
+            if i == target {
+                return i64::from(b);
+            }
+            i += 1;
+        }
+    }
+    runtime_exit("str_byte_at index out of bounds")
 }
 
 extern "C" fn int_to_str(n: i64) -> i64 {
@@ -312,7 +276,26 @@ extern "C" fn parse_int(s: i64, out: *mut [i64; 2]) {
 }
 
 extern "C" fn str_eq(a: i64, b: i64) -> i64 {
-    unsafe { i64::from(bytes(a) == bytes(b)) }
+    if a == b {
+        return 1;
+    }
+    let mut pa = a as *const u8;
+    let mut pb = b as *const u8;
+    // SAFETY: MIR guarantees both `a` and `b` are valid NUL-terminated strings.
+    unsafe {
+        loop {
+            let ba = *pa;
+            let bb = *pb;
+            if ba != bb {
+                return 0;
+            }
+            if ba == 0 {
+                return 1;
+            }
+            pa = pa.add(1);
+            pb = pb.add(1);
+        }
+    }
 }
 
 extern "C" fn str_concat(a: i64, b: i64) -> i64 {
@@ -355,6 +338,45 @@ extern "C" fn read_file(path: i64, out: *mut [i64; 2]) {
     write_result(out, result);
 }
 
+fn read_line_bytes(mut input: impl BufRead) -> std::result::Result<CString, &'static str> {
+    let mut line = Vec::new();
+    let mut invalid = false;
+    loop {
+        let chunk = match input.fill_buf() {
+            Ok([]) => break,
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("stdin read failed"),
+        };
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let used = newline.map_or(chunk.len(), |i| i + 1);
+        if !invalid {
+            if chunk[..used].contains(&0) {
+                // Drop even a large prefix and drain to LF without accumulating the tail.
+                line = Vec::new();
+                invalid = true;
+            } else {
+                line.extend_from_slice(&chunk[..used]);
+            }
+        }
+        input.consume(used);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if invalid {
+        return Err("line contains NUL");
+    }
+    CString::new(line).map_err(|_| "line contains NUL")
+}
+
+extern "C" fn read_line(out: *mut [i64; 2]) {
+    io::stdout()
+        .flush()
+        .unwrap_or_else(|_| runtime_exit("stdout write failed"));
+    write_result(out, read_line_bytes(io::stdin().lock()).map(keep_string));
+}
+
 extern "C" fn write_file(path: i64, content: i64, out: *mut [i64; 2]) {
     let data = unsafe { bytes(content) };
     let result = file_path(unsafe { bytes(path) })
@@ -380,6 +402,102 @@ extern "C" fn sangc_write_byte(value: i64) -> i64 {
         .write_all(&[byte])
         .unwrap_or_else(|_| runtime_exit("stdout write failed"));
     i64::from(byte)
+}
+
+extern "C" fn print(s: i64) -> i64 {
+    let data = unsafe { bytes(s) };
+    let mut out = io::stdout().lock();
+    out.write_all(data)
+        .and_then(|()| out.flush())
+        .unwrap_or_else(|_| runtime_exit("stdout write failed"));
+    0
+}
+
+extern "C" fn println(s: i64) -> i64 {
+    let data = unsafe { bytes(s) };
+    let mut out = io::stdout().lock();
+    let res = if data.len() < 4096 {
+        let mut buf = [0u8; 4096];
+        buf[..data.len()].copy_from_slice(data);
+        buf[data.len()] = b'\n';
+        out.write_all(&buf[..=data.len()])
+    } else {
+        let mut buf = Vec::with_capacity(data.len() + 1);
+        buf.extend_from_slice(data);
+        buf.push(b'\n');
+        out.write_all(&buf)
+    };
+    res.and_then(|()| out.flush())
+        .unwrap_or_else(|_| runtime_exit("stdout write failed"));
+    0
+}
+
+extern "C" fn eprintln(s: i64) -> i64 {
+    io::stdout()
+        .flush()
+        .unwrap_or_else(|_| runtime_exit("stdout write failed"));
+    let data = unsafe { bytes(s) };
+    let mut err = io::stderr().lock();
+    err.write_all(data)
+        .and_then(|()| err.write_all(b"\n"))
+        .and_then(|()| err.flush())
+        .unwrap_or_else(|_| runtime_exit("stderr write failed"));
+    0
+}
+
+extern "C" fn exit_program(code: i64) -> i64 {
+    if !(0..=255).contains(&code) {
+        runtime_exit("exit code out of range");
+    }
+    io::stdout()
+        .flush()
+        .unwrap_or_else(|_| runtime_exit("stdout write failed"));
+    let _ = io::stderr().flush();
+    std::process::exit(code as i32)
+}
+
+fn parallel_sum(job: parallel::Job, workers: i64) -> i64 {
+    let mut parts = job.parts(workers).unwrap_or_else(|e| runtime_exit(e));
+    let Some(first) = parts.next() else { return 0 };
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut sum = 0i64;
+        for part in parts {
+            match std::thread::Builder::new()
+                .stack_size(parallel::STACK_SIZE)
+                .spawn_scoped(scope, move || part.run())
+            {
+                Ok(handle) => handles.push(handle),
+                Err(_) => sum = sum.wrapping_add(part.run()),
+            }
+        }
+        sum = sum.wrapping_add(first.run());
+        for handle in handles {
+            sum = sum.wrapping_add(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| runtime_exit("parallel worker failed")),
+            );
+        }
+        sum
+    })
+}
+
+extern "C" fn par_sum(
+    start: i64,
+    end: i64,
+    workers: i64,
+    reduce: parallel::Reduce,
+    fuel: i64,
+) -> i64 {
+    parallel_sum(parallel::Job::range(start, end, reduce, fuel), workers)
+}
+
+extern "C" fn par_sum_by(data: i64, workers: i64, reduce: parallel::Reduce, fuel: i64) -> i64 {
+    // SAFETY: MIR verifies this slice borrow. No worker can write to it,
+    // and parallel_sum joins every worker before releasing the borrow.
+    let job = unsafe { parallel::Job::buffer(data, sangc_v2_rt_buffer_len(data), reduce, fuel) };
+    parallel_sum(job, workers)
 }
 
 extern "C" fn sangc_arg(index: i64) -> i64 {
@@ -414,6 +532,9 @@ fn prepare_module(
 ) -> Result<(JITModule, HashMap<String, FuncId>)> {
     let mut flags = settings::builder();
     flags
+        .set("opt_level", "speed")
+        .map_err(|e| Error::new(format!("Cranelift setting failed: {e}")))?;
+    flags
         .set("use_colocated_libcalls", "false")
         .map_err(|e| Error::new(format!("Cranelift setting failed: {e}")))?;
     flags
@@ -426,11 +547,11 @@ fn prepare_module(
         .map_err(|e| Error::new(format!("Cranelift target creation failed: {e}")))?;
     let mut jit_builder = JITBuilder::with_isa(isa, default_libcall_names());
     jit_builder.symbol(RUNTIME_ERROR_SYMBOL, sangc_runtime_error as *const u8);
-    jit_builder.symbol(BUFFER_ALLOC_SYMBOL, sangc_buffer_alloc as *const u8);
-    jit_builder.symbol(BUFFER_LEN_SYMBOL, sangc_buffer_len as *const u8);
-    jit_builder.symbol(BUFFER_LOAD_SYMBOL, sangc_buffer_load as *const u8);
-    jit_builder.symbol(BUFFER_STORE_SYMBOL, sangc_buffer_store as *const u8);
-    jit_builder.symbol(BUFFER_FREE_SYMBOL, sangc_buffer_free as *const u8);
+    jit_builder.symbol(BUFFER_ALLOC_SYMBOL, sangc_v2_rt_buffer_alloc as *const u8);
+    jit_builder.symbol(BUFFER_LEN_SYMBOL, sangc_v2_rt_buffer_len as *const u8);
+    jit_builder.symbol(BUFFER_LOAD_SYMBOL, sangc_v2_rt_buffer_load as *const u8);
+    jit_builder.symbol(BUFFER_STORE_SYMBOL, sangc_v2_rt_buffer_store as *const u8);
+    jit_builder.symbol(BUFFER_FREE_SYMBOL, sangc_v2_rt_buffer_free as *const u8);
     jit_builder.symbol(READ_BYTE_SYMBOL, sangc_read_byte as *const u8);
     jit_builder.symbol(WRITE_BYTE_SYMBOL, sangc_write_byte as *const u8);
     jit_builder.symbol(ARG_SYMBOL, sangc_arg as *const u8);
@@ -442,6 +563,15 @@ fn prepare_module(
     jit_builder.symbol(EFFECT_TAKE_SYMBOL, sangc_effect_take as *const u8);
     jit_builder.symbol("sangc_v2_rt_args_len", args_len as *const u8);
     jit_builder.symbol("sangc_v2_rt_arg_at", arg_at as *const u8);
+    jit_builder.symbol("sangc_v2_rt_print", print as *const u8);
+    jit_builder.symbol("sangc_v2_rt_println", println as *const u8);
+    jit_builder.symbol("sangc_v2_rt_eprintln", eprintln as *const u8);
+    jit_builder.symbol("sangc_v2_rt_exit", exit_program as *const u8);
+    jit_builder.symbol("sangc_v2_rt_push", sangc_v2_rt_push as *const u8);
+    jit_builder.symbol("sangc_v2_rt_pop", sangc_v2_rt_pop as *const u8);
+    jit_builder.symbol("sangc_v2_rt_clear", sangc_v2_rt_clear as *const u8);
+    jit_builder.symbol("sangc_v2_rt_par_sum", par_sum as *const u8);
+    jit_builder.symbol("sangc_v2_rt_par_sum_by", par_sum_by as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_count_byte", str_count_byte as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_mark", str_mark as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_keep", str_keep as *const u8);
@@ -450,10 +580,23 @@ fn prepare_module(
     jit_builder.symbol("sangc_v2_rt_str_byte_at", str_byte_at as *const u8);
     jit_builder.symbol("sangc_v2_rt_int_to_str", int_to_str as *const u8);
     jit_builder.symbol("sangc_v2_rt_parse_int", parse_int as *const u8);
+    jit_builder.symbol(
+        "sangc_v2_rt_str_starts_with",
+        string_search::sangc_v2_rt_str_starts_with as *const u8,
+    );
+    jit_builder.symbol(
+        "sangc_v2_rt_str_ends_with",
+        string_search::sangc_v2_rt_str_ends_with as *const u8,
+    );
+    jit_builder.symbol(
+        "sangc_v2_rt_str_find",
+        string_search::sangc_v2_rt_str_find as *const u8,
+    );
     jit_builder.symbol("sangc_v2_rt_str_eq", str_eq as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_concat", str_concat as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_slice", str_slice as *const u8);
     jit_builder.symbol("sangc_v2_rt_read_file", read_file as *const u8);
+    jit_builder.symbol("sangc_v2_rt_read_line", read_line as *const u8);
     jit_builder.symbol("sangc_v2_rt_write_file", write_file as *const u8);
     let mut module = JITModule::new(jit_builder);
 
@@ -470,7 +613,7 @@ fn prepare_module(
     Ok((module, ids))
 }
 
-fn compile(program: &MirProgram) -> Result<(JITModule, FuncId)> {
+fn compile(program: &MirProgram) -> Result<(JITModule, Option<FuncId>)> {
     let (mut module, mut ids) = prepare_module(&program.externs)?;
     let signatures = cranelift_backend::declare_program(&mut module, program, &mut ids, |name| {
         (name.to_owned(), Linkage::Local)
@@ -479,11 +622,7 @@ fn compile(program: &MirProgram) -> Result<(JITModule, FuncId)> {
     module
         .finalize_definitions()
         .map_err(|e| Error::new(format!("Cranelift linking failed: {e}")))?;
-    let main = ids
-        .get("main")
-        .copied()
-        .ok_or_else(|| Error::new("missing fn main"))?;
-    Ok((module, main))
+    Ok((module, ids.get("main").copied()))
 }
 
 /// Validate the complete Cranelift SSA/codegen path without executing `main`.
@@ -516,6 +655,7 @@ pub fn execute_with_args(program: &MirProgram, args: &[String]) -> Result<i64> {
 
 pub(super) fn execute_named(program: &MirProgram, name: &str, args: &[String]) -> Result<i64> {
     let (module, main) = compile(program)?;
+    let main = main.ok_or_else(|| Error::new("missing fn main"))?;
     let ptr = module.get_finalized_function(main);
     // SAFETY: `main` was compiled in this module with one hidden i64 fuel
     // parameter and one i64 return using the target's default C-compatible

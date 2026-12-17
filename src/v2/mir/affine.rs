@@ -497,7 +497,7 @@ fn follow_chain(
 /// the region. The rewrite recycles those ids, so an outside use would read
 /// the wrong definition; a use below the chain would also break the
 /// backends' index-order discipline.
-fn region_defs_are_used_outside(
+pub(super) fn region_defs_are_used_outside(
     function: &MirFunction,
     header: BlockId,
     chain: &[BlockId],

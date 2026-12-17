@@ -114,13 +114,21 @@ fn collect_block(function: &str, block: &HirBlock, source: &str, out: &mut Vec<E
     }
 }
 
-fn collect_expr(function: &str, expr: &HirExpr, source: &str, out: &mut Vec<ExprInfo>) {
-    let text = source
-        .get(expr.span.clone())
+fn expression_text(source: &str, span: Range<usize>) -> String {
+    source
+        .get(span)
         .unwrap_or("")
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ");
+        .join(" ")
+}
+
+fn collect_expr(function: &str, expr: &HirExpr, source: &str, out: &mut Vec<ExprInfo>) {
+    let text = if source.is_empty() {
+        String::new()
+    } else {
+        expression_text(source, expr.span.clone())
+    };
     out.push(ExprInfo {
         qualified_id: format!("{function}:{}", expr.id),
         local_id: expr.id.clone(),
@@ -285,8 +293,23 @@ fn resolve(program: &HirProgram, items: &[(String, Target)], id: &str) -> Result
     Ok(target.clone())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InspectFormat {
+    Text,
+    Json,
+    Brief,
+}
+
 pub fn inspect(program: &HirProgram, source: &str, cst: &Cst) -> String {
-    inspect_with_revision(program, source, cst, &revision(source))
+    inspect_with_revision(
+        program,
+        source,
+        cst,
+        &revision(source),
+        None,
+        InspectFormat::Text,
+    )
+    .expect("an unfiltered inspection always has a selection")
 }
 
 pub(super) fn inspect_with_revision(
@@ -294,32 +317,107 @@ pub(super) fn inspect_with_revision(
     source: &str,
     cst: &Cst,
     rev: &str,
-) -> String {
-    let mut out = format!("revision: {rev}\n");
-    for (id, target) in declarations(cst) {
-        let span = target.span;
-        let label = match target.kind {
-            TargetKind::Item(kind) => format!("item {id} kind={kind}"),
-            TargetKind::Body => format!("body {id}"),
-            TargetKind::Expression(_) => unreachable!(),
-        };
-        out.push_str(&format!("{label} span={}..{}\n", span.start, span.end));
-    }
-    for expr in expressions(program, source) {
-        if expr.span.end > source.len() {
+    function: Option<&str>,
+    format: InspectFormat,
+) -> Result<String> {
+    use std::fmt::Write;
+    let items = declarations(cst);
+    let selection = if let Some(function) = function {
+        if function.is_empty() || function.chars().any(char::is_whitespace) {
+            return Err(Error::new("malformed function name for --fn"));
+        }
+        let (_, target) = items
+            .iter()
+            .find(|(id, target)| id == function && matches!(target.kind, TargetKind::Item("fn")))
+            .ok_or_else(|| Error::new(format!("unknown function: {function}")))?;
+        target.span.clone()
+    } else {
+        0..source.len()
+    };
+    let selected = |s: &Range<usize>| selection.start <= s.start && s.end <= selection.end;
+    let text = format == InspectFormat::Text;
+    let mut out = if text {
+        format!("revision: {rev}\n")
+    } else {
+        format!(
+            r#"{{"ok":true,"revision":"{rev}","span":[{},{}],"source":"{}","items":["#,
+            selection.start,
+            selection.end,
+            json::escape(&source[selection.clone()])
+        )
+    };
+    let mut comma = "";
+    for (id, target) in items {
+        if !selected(&target.span) {
             continue;
         }
-        out.push_str(&format!(
-            "expr {} type={} kind={} span={}..{} text={}\n",
-            expr.qualified_id,
-            program.structs.type_name(expr.ty),
-            expr.kind,
-            expr.span.start,
-            expr.span.end,
-            expr.text
-        ));
+        let span = target.span;
+        let kind = match target.kind {
+            TargetKind::Item(kind) => kind,
+            TargetKind::Body => "body",
+            TargetKind::Expression(_) => unreachable!(),
+        };
+        if text {
+            let label = if kind == "body" {
+                format!("body {id}")
+            } else {
+                format!("item {id} kind={kind}")
+            };
+            writeln!(out, "{label} span={}..{}", span.start, span.end).unwrap();
+        } else {
+            write!(
+                out,
+                r#"{comma}["{}","{kind}",{},{}]"#,
+                json::escape(&id),
+                span.start,
+                span.end
+            )
+            .unwrap();
+            comma = ",";
+        }
     }
-    out
+    if !text {
+        if format == InspectFormat::Brief {
+            out.push_str("]}\n");
+            return Ok(out);
+        }
+        out.push_str("],\"expressions\":[");
+    }
+    comma = "";
+    // HIR names may belong to a specialization or lifted closure. Select by
+    // source span. The full legacy listing includes compiler-generated nodes.
+    // Don't materialize overlapping source snippets for a structured query.
+    for expr in expressions(program, "") {
+        if !selected(&expr.span) || (expr.span.is_empty() && (!text || function.is_some())) {
+            continue;
+        }
+        let ty = program.structs.type_name(expr.ty);
+        if text {
+            let snippet = expression_text(source, expr.span.clone());
+            writeln!(
+                out,
+                "expr {} type={ty} kind={} span={}..{} text={snippet}",
+                expr.qualified_id, expr.kind, expr.span.start, expr.span.end
+            )
+            .unwrap();
+        } else {
+            write!(
+                out,
+                r#"{comma}["{}","{}","{}",{},{}]"#,
+                json::escape(&expr.qualified_id),
+                json::escape(&ty),
+                expr.kind,
+                expr.span.start,
+                expr.span.end
+            )
+            .unwrap();
+            comma = ",";
+        }
+    }
+    if !text {
+        out.push_str("]}\n");
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,8 +507,17 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
             HirExprKind::Try { value, .. } => find_in_expr(value, local, OperandContext::Unary),
             HirExprKind::Unary(_, value) => find_in_expr(value, local, OperandContext::Unary),
             HirExprKind::Binary(op, left, right) => {
-                find_in_expr(left, local, OperandContext::BinaryLeft(*op))
-                    .or_else(|| find_in_expr(right, local, OperandContext::BinaryRight(*op)))
+                let (left_ctx, right_ctx) =
+                    if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
+                        (OperandContext::None, OperandContext::None)
+                    } else {
+                        (
+                            OperandContext::BinaryLeft(*op),
+                            OperandContext::BinaryRight(*op),
+                        )
+                    };
+                find_in_expr(left, local, left_ctx)
+                    .or_else(|| find_in_expr(right, local, right_ctx))
             }
             HirExprKind::CallIndirect(callee, args) => {
                 find_in_expr(callee, local, OperandContext::Unary).or_else(|| {
@@ -987,12 +1094,39 @@ impl BatchReport {
     }
 
     pub(super) fn to_json_with_source(&self, file: &str, source: &str) -> String {
+        self.render_json(file, source, false, None, None)
+    }
+
+    pub(super) fn to_patch_json(
+        &self,
+        file: &str,
+        brief: bool,
+        written: bool,
+        passed: Option<usize>,
+    ) -> String {
+        self.render_json(file, "", brief, Some(written), passed)
+    }
+
+    fn render_json(
+        &self,
+        file: &str,
+        source: &str,
+        brief: bool,
+        written: Option<bool>,
+        passed: Option<usize>,
+    ) -> String {
         let mut out = String::from("{\n");
         out.push_str(&format!("  \"ok\": {},\n", self.ok));
         out.push_str(&format!("  \"file\": \"{}\",\n", json::escape(file)));
         out.push_str(&format!("  \"revision\": \"{}\",\n", self.revision));
         if let Some(applied) = &self.applied {
             out.push_str("  \"diagnostics\": [],\n");
+            if let Some(passed) = passed {
+                out.push_str(&format!("  \"tests_passed\": {passed},\n"));
+            }
+            if let Some(written) = written {
+                out.push_str(&format!("  \"written\": {written},\n"));
+            }
             out.push_str(&format!(
                 "  \"patched_revision\": \"{}\",\n",
                 applied.patched_revision
@@ -1002,22 +1136,26 @@ impl BatchReport {
                 if index > 0 {
                     out.push(',');
                 }
+                out.push_str(&format!("\n    {{\"id\": \"{}\", ", json::escape(&edit.id)));
+                if !brief {
+                    out.push_str(&format!("\"expr\": \"{}\", ", json::escape(&edit.expr)));
+                }
                 out.push_str(&format!(
-                    "\n    {{\"id\": \"{}\", \"expr\": \"{}\", \"span\": [{}, {}]}}",
-                    json::escape(&edit.id),
-                    json::escape(&edit.expr),
-                    edit.span.start,
-                    edit.span.end
+                    "\"span\": [{}, {}]}}",
+                    edit.span.start, edit.span.end
                 ));
             }
             if !applied.edits.is_empty() {
                 out.push_str("\n  ");
             }
-            out.push_str("],\n");
-            out.push_str(&format!(
-                "  \"source\": \"{}\"\n",
-                json::escape(&applied.source)
-            ));
+            out.push(']');
+            if !brief {
+                out.push_str(&format!(
+                    ",\n  \"source\": \"{}\"",
+                    json::escape(&applied.source)
+                ));
+            }
+            out.push('\n');
         } else {
             out.push_str("  \"diagnostics\": [");
             for (index, diagnostic) in self.diagnostics.iter().enumerate() {

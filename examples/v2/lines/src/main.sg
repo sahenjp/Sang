@@ -1,0 +1,29 @@
+import "filter.sg"
+fn main() i64 !io {
+    if args_len() != 2 {
+        eprintln("usage: lines PATTERN");
+        exit(2)
+    } else {
+        let pattern = arg_at(1);
+        mut reading = true;
+        while reading {
+            match read_line() {
+                Result::Ok(line) => {
+                    if str_len(line) == 0 {
+                        reading = false;
+                        0
+                    } else if matches(line, pattern) {
+                        print(line)
+                    } else {
+                        0
+                    }
+                },
+                Result::Err(message) => {
+                    eprintln(message);
+                    exit(1)
+                },
+            }
+        }
+        0
+    }
+}

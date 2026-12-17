@@ -26,6 +26,7 @@ pub enum Type {
 impl Type {
     pub(super) fn unary_result(self, op: UnaryOp) -> Option<Type> {
         match (self, op) {
+            (Type::Bool, UnaryOp::Not) => Some(Type::Bool),
             (Type::I64 | Type::F64, UnaryOp::Neg) => Some(self),
             (Type::I64, UnaryOp::ToF64) => Some(Type::F64),
             (Type::F64, UnaryOp::ToI64) => Some(Type::I64),
@@ -35,8 +36,11 @@ impl Type {
 
     pub(super) fn binary_result(self, op: BinOp) -> Option<Type> {
         match op {
+            BinOp::And | BinOp::Or => (self == Type::Bool).then_some(Type::Bool),
             BinOp::Eq | BinOp::Ne if self == Type::Bool => Some(Type::Bool),
             _ if !matches!(self, Type::I64 | Type::F64) => None,
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor if self == Type::I64 => Some(Type::I64),
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => None,
             BinOp::Rem if self == Type::F64 => None,
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Some(self),
             _ => Some(Type::Bool),
@@ -255,7 +259,7 @@ impl Structs {
         }
     }
 
-    fn function_type(&mut self, signature: Signature) -> Type {
+    pub(super) fn function_type(&mut self, signature: Signature) -> Type {
         if let Some(index) = self.fn_types.iter().position(|sig| *sig == signature) {
             return Type::Fn(index);
         }
@@ -962,23 +966,51 @@ pub enum HirExprKind {
     FrameLoad(usize),
 }
 
-const LIBRARY: [&str; 12] = [
+const LIBRARY: &[&str] = &[
+    "push",
+    "pop",
+    "clear",
+    "par_sum",
+    "par_sum_by",
     "args_len",
     "arg_at",
+    "print",
+    "println",
+    "eprintln",
+    "exit",
     "str_count_byte",
     "str_len",
     "str_byte_at",
     "int_to_str",
     "parse_int",
     "str_eq",
+    "str_starts_with",
+    "str_ends_with",
+    "str_find",
     "str_concat",
     "str_slice",
     "read_file",
+    "read_line",
     "write_file",
 ];
 
+pub(super) fn buffer_mutator(name: &str) -> bool {
+    matches!(name, "push" | "pop" | "clear")
+}
+
+fn pure_i64_binary(name: &str) -> Option<BinOp> {
+    match name {
+        "bit_and" => Some(BinOp::BitAnd),
+        "bit_or" => Some(BinOp::BitOr),
+        "bit_xor" => Some(BinOp::BitXor),
+        _ => None,
+    }
+}
+
 fn builtin(name: &str) -> bool {
-    matches!(name, "buffer" | "len" | "arg" | "read_byte" | "write_byte") || LIBRARY.contains(&name)
+    pure_i64_binary(name).is_some()
+        || matches!(name, "buffer" | "len" | "arg" | "read_byte" | "write_byte")
+        || LIBRARY.contains(&name)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1805,6 +1837,7 @@ impl Lowering<'_, '_> {
                 let value = self.lower_expr(value, scopes, format!("{id}.x"), false)?;
                 let ty = value.ty.unary_result(*op).ok_or_else(|| {
                     let expected = match op {
+                        UnaryOp::Not => "unary ! expects bool",
                         UnaryOp::Neg => "unary - expects i64 or f64",
                         UnaryOp::ToF64 => "as f64 expects i64",
                         UnaryOp::ToI64 => "as i64 expects f64",
@@ -1831,6 +1864,9 @@ impl Lowering<'_, '_> {
                 }
                 let ty = left.ty.binary_result(*op).ok_or_else(|| {
                     let message = match (left.ty, op) {
+                        (_, BinOp::And | BinOp::Or) => {
+                            "logical operator expects bool operands".to_owned()
+                        }
                         (Type::Bool, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) => {
                             "ordered comparison expects i64 or f64 operands".to_owned()
                         }
@@ -2486,15 +2522,32 @@ impl Lowering<'_, '_> {
             return Ok(());
         }
         let (params, result) = match name {
+            "push" => (vec![Type::Buffer, I64], I64),
+            "pop" | "clear" => (vec![Type::Buffer], I64),
+            "par_sum" | "par_sum_by" => {
+                let callback = self.mono.structs.function_type(Signature {
+                    params: vec![I64],
+                    result: I64,
+                });
+                let params = if name == "par_sum" {
+                    vec![I64, I64, I64, callback]
+                } else {
+                    vec![Type::Slice, I64, callback]
+                };
+                (params, I64)
+            }
             "args_len" => (vec![], I64),
             "arg_at" => (vec![I64], CStr),
+            "print" | "println" | "eprintln" => (vec![CStr], I64),
+            "exit" => (vec![I64], I64),
             "str_count_byte" | "str_byte_at" => (vec![CStr, I64], I64),
             "int_to_str" => (vec![I64], CStr),
             "str_len" => (vec![CStr], I64),
-            "str_eq" => (vec![CStr, CStr], Bool),
+            "str_eq" | "str_starts_with" | "str_ends_with" => (vec![CStr, CStr], Bool),
+            "str_find" => (vec![CStr, CStr], I64),
             "str_concat" => (vec![CStr, CStr], CStr),
             "str_slice" => (vec![CStr, I64, I64], CStr),
-            "parse_int" | "read_file" | "write_file" => {
+            "parse_int" | "read_file" | "read_line" | "write_file" => {
                 if !self.mono.structs.builtin_result {
                     return Err(Error::at(
                         format!("{name} requires the built-in Result type"),
@@ -2504,6 +2557,7 @@ impl Lowering<'_, '_> {
                 let (params, ok) = match name {
                     "parse_int" => (vec![CStr], I64),
                     "read_file" => (vec![CStr], CStr),
+                    "read_line" => (vec![], CStr),
                     _ => (vec![CStr, CStr], I64),
                 };
                 let result = self
@@ -2514,7 +2568,18 @@ impl Lowering<'_, '_> {
             }
             _ => unreachable!(),
         };
-        if matches!(name, "args_len" | "arg_at" | "read_file" | "write_file") {
+        if matches!(
+            name,
+            "args_len"
+                | "arg_at"
+                | "print"
+                | "println"
+                | "eprintln"
+                | "exit"
+                | "read_file"
+                | "read_line"
+                | "write_file"
+        ) {
             self.mono
                 .declared
                 .insert(name.into(), BTreeSet::from([self.mono.effect_ids["io"]]));
@@ -2577,6 +2642,37 @@ impl Lowering<'_, '_> {
             return self.indirect_call(name, callee, lowered, span);
         }
         match name {
+            _ if pure_i64_binary(name).is_some() => {
+                let op = pure_i64_binary(name).expect("guard checked above");
+                if !type_args.is_empty() {
+                    return Err(Error::at(format!("function {name} is not generic"), span));
+                }
+                if args.len() != 2 {
+                    return Err(Error::at(
+                        format!("{name} expects 2 arguments, got {}", args.len()),
+                        span,
+                    ));
+                }
+                for (index, arg) in lowered.iter().enumerate() {
+                    if arg.ty != Type::I64 {
+                        return Err(Error::at(
+                            format!(
+                                "{name} argument {} expects i64, got {}",
+                                index + 1,
+                                self.type_name(arg.ty)
+                            ),
+                            arg.span.clone(),
+                        ));
+                    }
+                }
+                let mut lowered = lowered.into_iter();
+                let left = lowered.next().expect("arity checked above");
+                let right = lowered.next().expect("arity checked above");
+                Ok((
+                    Type::I64,
+                    HirExprKind::Binary(op, Box::new(left), Box::new(right)),
+                ))
+            }
             "buffer" => {
                 if !allow_buffer_alloc {
                     return Err(Error::at(
@@ -2675,6 +2771,30 @@ impl Lowering<'_, '_> {
                 };
                 self.check_callee_effects(name, &span)?;
                 self.check_arguments(name, &signature, &lowered, span)?;
+                if buffer_mutator(name) {
+                    let arg = &lowered[0];
+                    let HirExprKind::Var(owner) = &arg.kind else {
+                        return Err(Error::at(
+                            format!("{name} requires a mutable buffer binding"),
+                            arg.span.clone(),
+                        ));
+                    };
+                    if !self.lookup(scopes, owner, arg.span.clone())?.mutable {
+                        return Err(Error::at(
+                            format!("cannot write through immutable buffer {owner}"),
+                            arg.span.clone(),
+                        ));
+                    }
+                }
+                if matches!(name, "par_sum" | "par_sum_by") {
+                    let map = lowered.last().expect("checked parallel callback");
+                    if !matches!(map.kind, HirExprKind::FuncAddr(_)) {
+                        return Err(Error::at(
+                            format!("{name} requires a named function or a noncapturing lambda"),
+                            map.span.clone(),
+                        ));
+                    }
+                }
                 Ok((
                     signature.result,
                     HirExprKind::Call(name.to_owned(), lowered),
@@ -3481,10 +3601,10 @@ pub fn lower(program: &Program) -> Result<HirProgram> {
             import.span.clone(),
         ));
     }
-    lower_modules(&[program])
+    lower_modules(&[program], true)
 }
 
-pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
+pub(super) fn lower_modules(modules: &[&Program], require_main: bool) -> Result<HirProgram> {
     let mut structs = Structs::collect(modules)?;
     let decls: Vec<&Function> = modules
         .iter()
@@ -3754,7 +3874,7 @@ pub(super) fn lower_modules(modules: &[&Program]) -> Result<HirProgram> {
                 main.span.clone(),
             ));
         }
-    } else {
+    } else if require_main {
         return Err(Error::new("missing fn main"));
     }
     generate_dispatchers(&mut mono);
@@ -3816,6 +3936,7 @@ struct Effects {
     addresses: HashSet<(Type, String)>,
     invoked: HashSet<Type>,
     writes_bytes: bool,
+    dispatches: bool,
 }
 
 fn block_effects(block: &HirBlock, effects: &mut Effects) {
@@ -3858,6 +3979,9 @@ fn expr_effects(expr: &HirExpr, effects: &mut Effects) {
             }
         }
         HirExprKind::Call(name, args) => {
+            if matches!(name.as_str(), "print" | "println" | "eprintln" | "exit") {
+                effects.writes_bytes = true;
+            }
             effects.calls.insert(name.clone());
             for arg in args {
                 expr_effects(arg, effects);
@@ -3895,6 +4019,7 @@ fn expr_effects(expr: &HirExpr, effects: &mut Effects) {
             block_effects(else_block, effects);
         }
         HirExprKind::Perform(_, _, args) => {
+            effects.dispatches = true;
             for arg in args {
                 expr_effects(arg, effects);
             }
@@ -3965,6 +4090,46 @@ fn reachable_writes_bytes(functions: &[HirFunction]) -> bool {
 }
 
 impl HirProgram {
+    /// Only functions that can allocate runtime strings need loop regions.
+    /// Indirect calls and effect dispatch may reach code outside the static
+    /// call graph, so keep their regions whenever the program can allocate.
+    pub(super) fn string_allocators(&self) -> HashSet<&str> {
+        let mut pending: Vec<&str> = [
+            "str_concat",
+            "str_slice",
+            "int_to_str",
+            "parse_int",
+            "read_file",
+            "read_line",
+            "write_file",
+        ]
+        .into_iter()
+        .filter(|name| self.structs.runtime.contains_key(*name))
+        .collect();
+        if pending.is_empty() {
+            return HashSet::new();
+        }
+        let effects = function_effects(&self.functions);
+        let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (&name, effect) in &effects {
+            if effect.dispatches || !effect.invoked.is_empty() {
+                pending.push(name);
+            }
+            for target in &effect.calls {
+                callers.entry(target).or_default().push(name);
+            }
+        }
+        let mut marked = HashSet::new();
+        while let Some(target) = pending.pop() {
+            if marked.insert(target) {
+                if let Some(next) = callers.get(target) {
+                    pending.extend(next);
+                }
+            }
+        }
+        marked
+    }
+
     pub(super) fn required_externs(&self) -> BTreeMap<String, ExternSignature> {
         self.called_externs()
             .into_iter()

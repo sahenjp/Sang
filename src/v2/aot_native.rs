@@ -91,13 +91,14 @@ fn object_symbol(name: &str) -> (String, Linkage) {
 
 /// Lowers the whole program into a relocatable object image.
 pub fn compile_object(program: &MirProgram) -> Result<Vec<u8>> {
-    compile_with_sources(program, &[], BuildTarget::LinuxX86_64)
+    compile_with_sources(program, &[], BuildTarget::LinuxX86_64, false)
 }
 
 pub(super) fn compile_with_sources(
     program: &MirProgram,
     sources: &[super::modules::DebugSource],
     target: BuildTarget,
+    native: bool,
 ) -> Result<Vec<u8>> {
     // MIR retains pre-optimization calls but omits unused declarations.
     // Check these before user names can bind to internal or OS symbols.
@@ -125,12 +126,26 @@ pub(super) fn compile_with_sources(
             .set(name, value)
             .map_err(|e| Error::new(format!("Cranelift setting failed: {e}")))?;
     }
+    if !sources.is_empty() {
+        flags
+            .set("preserve_frame_pointers", "true")
+            .map_err(|e| Error::new(format!("Cranelift setting failed: {e}")))?;
+    }
     let triple = target
         .triple()
         .parse::<Triple>()
         .map_err(|e| Error::new(format!("invalid Cranelift target triple: {e}")))?;
-    let isa_builder = cranelift_codegen::isa::lookup(triple)
+    let mut isa_builder = cranelift_codegen::isa::lookup(triple)
         .map_err(|e| Error::new(format!("target machine is not supported: {e}")))?;
+    // Infer only CPU features. Keep the selected target's ABI, including
+    // Windows calling conventions when compiling a PE on a Linux host.
+    if native {
+        if !cfg!(target_arch = "x86_64") {
+            return Err(Error::new("--native requires an x86-64 build host"));
+        }
+        cranelift_native::infer_native_flags(&mut isa_builder)
+            .map_err(|e| Error::new(format!("cannot detect host CPU features: {e}")))?;
+    }
     let isa = isa_builder
         .finish(settings::Flags::new(flags))
         .map_err(|e| Error::new(format!("Cranelift target creation failed: {e}")))?;

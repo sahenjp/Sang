@@ -89,6 +89,49 @@ fn assert_depth_error(out: Output) {
 }
 
 #[test]
+fn token_limits_allow_many_small_functions_but_bound_each_declaration() {
+    let mut source = String::new();
+    for i in 0..200 {
+        source.push_str(&format!("fn item{i}() i64 {{ {i} }}\n"));
+    }
+    let good = Source::new(&format!("{source}fn main() i64 {{ item199() }}\n"));
+    let run = good.cli(&["run", "FILE"]);
+    assert_no_crash(&run);
+    assert_eq!(run.stdout, b"199\n", "{run:?}");
+    let formatted = good.cli(&["fmt", "FILE"]);
+    assert!(formatted.status.success(), "{formatted:?}");
+    assert_check_success(check_source(&String::from_utf8(formatted.stdout).unwrap()));
+
+    let too_long = check_source(&format!(
+        "{source}fn main() i64 {{ 0{} }}",
+        " + 1".repeat(1000)
+    ));
+    assert_no_crash(&too_long);
+    assert_eq!(too_long.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&too_long.stderr).contains("declaration exceeds 1024 token limit")
+    );
+}
+
+#[test]
+fn token_budget_is_per_file_and_reserves_formatter_separators() {
+    // Eight significant tokens per function. Repeated names are legal at parse time.
+    let full = "fn f() i64 { 0 }\n".repeat(2048);
+    assert!(syntax::parse(&full).is_ok());
+    let error = syntax::parse(&(full + "fn g() i64 { 1 }"))
+        .err()
+        .expect("expected token limit error");
+    assert!(error.message.contains("16384 token limit"));
+    let body = "let a = 0\n".repeat(210);
+    let error = syntax::parse(&format!("fn main() i64 {{ {body} 0 }}"))
+        .err()
+        .expect("expected token limit error");
+    assert!(error
+        .message
+        .contains("declaration exceeds 1024 token limit"));
+}
+
+#[test]
 fn nested_parentheses_at_limit_are_accepted_in_child_process() {
     let expr = format!("{}1{}", "(".repeat(256), ")".repeat(256));
     assert_check_success(check_source(&program(expr)));

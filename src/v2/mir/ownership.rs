@@ -338,13 +338,16 @@ fn transfer_inst(
                 if value_type(function, *arg) != Some(Type::Buffer) {
                     continue;
                 }
-                let context = if *expected == Type::Slice {
+                // A resizing intrinsic needs a live mutable owner, but keeps
+                // its descriptor in the caller and never takes ownership.
+                let borrow = *expected == Type::Slice || super::super::hir::buffer_mutator(callee);
+                let context = if borrow {
                     "borrowed call argument use"
                 } else {
                     "owned call argument use"
                 };
                 if let Some(allocation) = live_ref(state, function, *arg, context, validate)? {
-                    if *expected == Type::Slice {
+                    if borrow {
                         borrowed.push(allocation);
                     } else if *expected == Type::Buffer {
                         moved.push(allocation);

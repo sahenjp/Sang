@@ -324,3 +324,110 @@ fn fmt_inspect_and_patch_remain_coherent_for_imperative_programs() {
     let preview = stdout(&patch);
     assert_success(&Source::new(&preview).cli(&["check", "FILE"]));
 }
+
+#[test]
+fn growth_preserves_contents_borrows_and_cleanup_across_reuse() {
+    let src = Source::new(
+        "fn sum(a [i64]) i64 { par_sum_by(a, 3, |x i64| x) }
+         fn main() i64 {
+             let n = arg(0)
+             mut result = 0
+             for pass in 0..3 {
+                 mut a = buffer(0, 0)
+                 for i in 0..n { result += push(a, i - pass) }
+                 result += sum(a)
+                 if len(a) > 0 { result += pop(a) }
+                 result += clear(a)
+                 result += clear(a)
+                 push(a, -39)
+                 result += a[0] + len(a)
+             }
+             result
+         }",
+    );
+    let app = src.build();
+    for n in [0i64, 1, 7, 8, 9, 16385, 100003] {
+        let mut expected = 0;
+        for pass in 0..3 {
+            expected += n * n - n * pass;
+            if n > 0 {
+                expected += (n - 1 - pass) + (n - 1);
+            }
+            expected -= 38;
+        }
+        let arg = n.to_string();
+        for out in [src.run(&[&arg]), app.run(&[&arg])] {
+            assert_success(&out);
+            assert_eq!(stdout(&out), format!("{expected}\n"));
+        }
+    }
+}
+
+#[test]
+fn resizing_inside_an_assignment_uses_the_latest_storage_and_length() {
+    for (body, answer) in [
+        ("a[0] += push(a, 17); a[0] * 100 + a[1]", 717),
+        ("a[1] = push(a, 99); a[0] * 100 + a[1]", 502),
+        ("push(a, push(a, 9)); a[0] * 100 + a[1] * 10 + a[2]", 592),
+        ("for i in 0..len(a) { push(a, a[i] + 3) }; pop(a)", 8),
+        ("push(a, 8); let n = clear(a); push(a, n + 5); a[0]", 7),
+    ] {
+        let src = Source::new(&format!("fn main() i64 {{ mut a = buffer(1, 5); {body} }}"));
+        for out in [src.run(&[]), src.build().run(&[])] {
+            assert_success(&out);
+            assert_eq!(stdout(&out), format!("{answer}\n"), "{body}");
+        }
+    }
+}
+
+#[test]
+fn shrinking_invalidates_old_bounds_even_in_a_counted_loop() {
+    for (body, error) in [
+        ("pop(a); pop(a)", "pop from empty buffer"),
+        ("clear(a); pop(a)", "pop from empty buffer"),
+        ("pop(a); a[0]", "index out of bounds"),
+        ("clear(a); a[0] = 1; 0", "index out of bounds"),
+        ("a[0] += pop(a); 0", "index out of bounds"),
+        ("a[0] = clear(a); 0", "index out of bounds"),
+        (
+            "for i in 0..len(a) { clear(a); a[i] }; 0",
+            "index out of bounds",
+        ),
+        ("for i in 0..n { a[i] = pop(a) }; 0", "index out of bounds"),
+    ] {
+        for len in ["1", "n"] {
+            let src = Source::new(&format!(
+                "fn main() i64 {{ let n = arg(0); mut a = buffer({len}, 4); {body} }}"
+            ));
+            for out in [src.run(&["1"]), src.build().run(&["1"])] {
+                assert_eq!(out.status.code(), Some(1), "{body}: {}", stderr(&out));
+                assert_eq!(
+                    stderr(&out),
+                    format!("sang runtime error: {error}\n"),
+                    "{body}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn only_owned_mutable_buffers_can_be_resized() {
+    for op in ["push(a, 2)", "pop(a)", "clear(a)"] {
+        for source in [
+            format!("fn main() i64 {{ let a = buffer(1, 2); {op} }}"),
+            format!(
+                "fn bad(a [i64]) i64 {{ {op} }} fn main() i64 {{ let b = buffer(1, 2); bad(b) }}"
+            ),
+            format!("fn main() i64 {{ mut a = 2; {op} }}"),
+        ] {
+            let result = Source::new(&source).cli(&["check", "FILE"]);
+            assert!(!result.status.success(), "{source}");
+            assert!(
+                stderr(&result).contains("buffer"),
+                "{source}: {}",
+                stderr(&result)
+            );
+        }
+    }
+}

@@ -8,9 +8,12 @@ use super::syntax::{BinOp, UnaryOp};
 use std::collections::{BTreeMap, HashMap};
 
 mod affine;
+pub(super) mod cfg;
 mod fusion;
+pub(super) mod loops;
 mod opt;
 mod ownership;
+mod parallel;
 
 pub type BlockId = usize;
 pub type ValueId = usize;
@@ -270,18 +273,28 @@ pub enum Terminator {
 }
 
 impl Terminator {
-    pub(super) fn successors(&self) -> impl Iterator<Item = BlockId> {
-        match *self {
-            Self::Jump { target, .. } => [Some(target), None],
-            Self::Branch {
+    pub(super) fn edges(&self) -> impl Iterator<Item = (BlockId, &[ValueId])> {
+        let successors = match self {
+            Terminator::Jump { target, args } => [Some((*target, args.as_slice())), None],
+            Terminator::Branch {
                 then_target,
+                then_args,
                 else_target,
+                else_args,
                 ..
-            } => [Some(then_target), Some(else_target)],
-            _ => [None, None],
-        }
-        .into_iter()
-        .flatten()
+            } => [
+                Some((*then_target, then_args.as_slice())),
+                Some((*else_target, else_args.as_slice())),
+            ],
+            Terminator::Return { .. } | Terminator::RuntimeError { .. } | Terminator::Propagate => {
+                [None, None]
+            }
+        };
+        successors.into_iter().flatten()
+    }
+
+    pub(super) fn successors(&self) -> impl Iterator<Item = BlockId> + '_ {
+        self.edges().map(|(target, _)| target)
     }
 }
 
@@ -291,12 +304,30 @@ enum VarLoc {
     Local(LocalId),
 }
 
+/// Source of a user-visible variable's value in MIR for debug metadata.
+#[derive(Clone, Debug)]
+pub(crate) enum DebugVarSource {
+    Ssa(ValueId),
+    Local(LocalId),
+}
+
+/// User-visible parameter or local variable recorded during debug lowering.
+#[derive(Clone, Debug)]
+pub(crate) struct DebugVariable {
+    pub name: String,
+    pub ty: Type,
+    pub is_param: bool,
+    pub source: DebugVarSource,
+    pub decl_source: u32,
+}
+
 /// Byte offsets in the combined module source space, indexed like the MIR.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DebugLocations {
     pub entry: u32,
     pub instructions: Vec<Vec<u32>>,
     pub terminators: Vec<u32>,
+    pub variables: Vec<DebugVariable>,
 }
 
 struct Builder<'a> {
@@ -373,6 +404,28 @@ impl Builder<'_> {
     fn local(&mut self, ty: Type) -> LocalId {
         self.locals.push(ty);
         self.locals.len() - 1
+    }
+
+    fn record_debug_var(
+        &mut self,
+        name: &str,
+        ty: Type,
+        is_param: bool,
+        source: DebugVarSource,
+        decl_source: u32,
+    ) {
+        if name.starts_with('$') {
+            return;
+        }
+        if let Some(debug) = &mut self.debug {
+            debug.variables.push(DebugVariable {
+                name: name.to_owned(),
+                ty,
+                is_param,
+                source,
+                decl_source,
+            });
+        }
     }
 
     fn block(&mut self) -> BlockId {
@@ -460,6 +513,14 @@ impl Builder<'_> {
         right: ValueId,
         end: BlockId,
     ) -> Result<(ValueId, BlockId)> {
+        // A literal other than 0 and -1 rules out both error paths. Avoid
+        // splitting a straight-line body before the inliner sees it.
+        if matches!(
+            self.blocks[end].instructions.last(),
+            Some(MirInst::Const { dst, value }) if *dst == right && !matches!(*value, 0 | -1)
+        ) {
+            return Ok((self.binary_inst(end, result_type, op, left, right), end));
+        }
         let zero = self.const_int(end, 0);
         let right_zero = self.binary_inst(end, Type::Bool, BinOp::Eq, right, zero);
         let check_overflow = self.block();
@@ -723,8 +784,22 @@ impl Builder<'_> {
         let location = if binding.mutable {
             let local = self.local(binding.value.ty);
             self.inst(end, MirInst::LocalSet { local, value });
+            self.record_debug_var(
+                &binding.name,
+                binding.value.ty,
+                false,
+                DebugVarSource::Local(local),
+                binding.span.start as u32,
+            );
             VarLoc::Local(local)
         } else {
+            self.record_debug_var(
+                &binding.name,
+                binding.value.ty,
+                false,
+                DebugVarSource::Ssa(value),
+                binding.span.start as u32,
+            );
             VarLoc::Ssa(value)
         };
         if binding.value.ty == Type::Buffer {
@@ -786,6 +861,13 @@ impl Builder<'_> {
         let (start, current) = self.lower_expr(&loop_stmt.start, current, env)?;
         let (end_value, current) = self.lower_expr(&loop_stmt.end, current, env)?;
         let loop_local = self.local(Type::I64);
+        self.record_debug_var(
+            &loop_stmt.name,
+            Type::I64,
+            false,
+            DebugVarSource::Local(loop_local),
+            loop_stmt.span.start as u32,
+        );
         self.inst(
             current,
             MirInst::LocalSet {
@@ -1249,6 +1331,13 @@ impl Builder<'_> {
                                     offset: *offset,
                                 },
                             );
+                            self.record_debug_var(
+                                name,
+                                *ty,
+                                false,
+                                DebugVarSource::Ssa(dst),
+                                self.location,
+                            );
                             arm_env.insert(name.clone(), VarLoc::Ssa(dst));
                         }
                     }
@@ -1318,6 +1407,37 @@ impl Builder<'_> {
             }
             HirExprKind::Binary(op, left, right) => {
                 let (left, middle) = self.lower_expr(left, current, env)?;
+                // Preserve the left value on the short path. The other edge
+                // alone may evaluate the right operand, including its effects.
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let rhs = self.block();
+                    let merge = self.block();
+                    let dst = self.value(Type::Bool);
+                    self.blocks[merge].params.push(dst);
+                    let (mut yes, mut no) = ((rhs, vec![]), (merge, vec![left]));
+                    if *op == BinOp::Or {
+                        std::mem::swap(&mut yes, &mut no);
+                    }
+                    self.terminate(
+                        middle,
+                        Terminator::Branch {
+                            condition: left,
+                            then_target: yes.0,
+                            then_args: yes.1,
+                            else_target: no.0,
+                            else_args: no.1,
+                        },
+                    )?;
+                    let (value, end) = self.lower_expr(right, rhs, env)?;
+                    self.terminate(
+                        end,
+                        Terminator::Jump {
+                            target: merge,
+                            args: vec![value],
+                        },
+                    )?;
+                    return Ok((dst, merge));
+                }
                 let (right, end) = self.lower_expr(right, middle, env)?;
                 if expr.ty == Type::I64 && matches!(op, BinOp::Div | BinOp::Rem) {
                     self.checked_division(*op, expr.ty, left, right, end)
@@ -1524,17 +1644,8 @@ pub(super) fn build_with_debug(hir: &HirProgram, debug: bool) -> Result<MirProgr
         .map(|function| function.name.clone())
         .collect();
     let mut structs = hir.structs.clone();
-    let regions = [
-        "str_concat",
-        "str_slice",
-        "int_to_str",
-        "parse_int",
-        "read_file",
-        "write_file",
-    ]
-    .iter()
-    .any(|name| structs.runtime.contains_key(*name));
-    if regions {
+    let allocators = hir.string_allocators();
+    if !allocators.is_empty() {
         for (name, params) in [("str_mark.", vec![]), ("str_reset.", vec![Type::I64])] {
             structs.runtime.insert(
                 name.into(),
@@ -1547,6 +1658,7 @@ pub(super) fn build_with_debug(hir: &HirProgram, debug: bool) -> Result<MirProgr
     }
     let mut functions = Vec::new();
     for function in &hir.functions {
+        let regions = allocators.contains(function.name.as_str());
         let mir = lower_function(function, &abortable, &hir.effects, regions, debug)?;
         if regions {
             for &ty in &mir.locals {
@@ -1570,19 +1682,32 @@ pub(super) fn build_with_debug(hir: &HirProgram, debug: bool) -> Result<MirProgr
         structs,
     };
     validate(&program)?;
+    parallel::verify(&program, hir)?;
+    // Fusion rebuilds callers from typed source, including any reductions
+    // before the producer loop. Do this while callback signatures are still
+    // the source signatures. Only afterwards switch to partition workers.
+    if !debug {
+        let recursive = opt::recursive_functions(&program);
+        for (mir, caller) in program.functions.iter_mut().zip(&hir.functions) {
+            if !recursive.contains(&caller.name) {
+                if let Some(fused) = fusion::fuse(caller, hir) {
+                    *mir = build_function(
+                        &fused,
+                        &abortable,
+                        &hir.effects,
+                        allocators.contains(caller.name.as_str()),
+                    )?;
+                }
+            }
+        }
+    }
+    if parallel::lower(&mut program)? {
+        validate(&program)?;
+        parallel::verify(&program, hir)?;
+    }
     // Fusion and SSA rewrites discard instruction identity and source offsets.
     if debug {
         return Ok(program);
-    }
-    // First check ownership and SSA on the source program, including uses
-    // that element forwarding can subsequently eliminate.
-    let recursive = opt::recursive_functions(&program);
-    for (mir, caller) in program.functions.iter_mut().zip(&hir.functions) {
-        if !recursive.contains(&caller.name) {
-            if let Some(fused) = fusion::fuse(caller, hir) {
-                *mir = build_function(&fused, &abortable, &hir.effects, regions)?;
-            }
-        }
     }
     // Optimizing rewrites SSA numbering and the control-flow graph, so the
     // optimized program is proven again against the same verifier and the same
@@ -1592,6 +1717,7 @@ pub(super) fn build_with_debug(hir: &HirProgram, debug: bool) -> Result<MirProgr
     opt::optimize(&mut program);
     affine::optimize(&mut program);
     validate(&program)?;
+    parallel::verify(&program, hir)?;
     Ok(program)
 }
 
@@ -1633,6 +1759,13 @@ fn lower_function(
         if let Some(block) = builder.blocks.get_mut(entry) {
             block.params.push(value);
         }
+        builder.record_debug_var(
+            name,
+            *ty,
+            true,
+            DebugVarSource::Ssa(value),
+            function.span.start as u32,
+        );
         env.insert(name.clone(), VarLoc::Ssa(value));
         params.push(*ty);
     }
@@ -1860,6 +1993,11 @@ fn validate(program: &MirProgram) -> Result<()> {
                     } => {
                         check_use(*left)?;
                         check_use(*right)?;
+                        if matches!(op, BinOp::And | BinOp::Or) {
+                            return Err(Error::new(
+                                "internal logical operator must be a MIR branch",
+                            ));
+                        }
                         let input = value_type(*left)?;
                         let result = input
                             .binary_result(*op)

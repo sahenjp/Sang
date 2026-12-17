@@ -136,3 +136,199 @@ fn reachable_write_byte_still_replaces_the_printed_main_result() {
         &[(&[], b"")],
     );
 }
+
+#[test]
+fn byte_io_preserves_partial_blocks_and_repeated_eof() {
+    let data = vec![b'x'; 8192 * 2 + 17];
+    let mut expected = data.clone();
+    expected.extend_from_slice(b"done\n");
+    check_both(
+        r#"fn main() i64 !io {
+            mut byte = read_byte()
+            while byte >= 0 {
+                write_byte(byte)
+                byte = read_byte()
+            }
+            if read_byte() == -1 && read_byte() == -1 { println("done") } else { exit(3) }
+        }"#,
+        &[(&data, &expected)],
+    );
+}
+
+#[test]
+fn lines_keep_delimiters_and_recover_after_nul_across_refills() {
+    let mut payload = Vec::new();
+    for len in [4078, 4079, 4080, 8191, 8192, 8193, 70000] {
+        payload.extend(vec![b'x'; len]);
+        payload.push(b'\n');
+    }
+    let mut expected = payload.clone();
+    payload.extend(vec![b'b'; 12000]);
+    payload.push(0);
+    payload.extend(vec![b'c'; 17000]);
+    payload.extend_from_slice(b"\nvalid\n\0tail");
+    expected.extend_from_slice(b"line contains NUL\nvalid\nline contains NUL\n");
+    check_both(
+        r#"fn main() i64 !io {
+            mut more = true
+            while more {
+                match read_line() {
+                    Result::Ok(line) => {
+                        more = str_len(line) != 0
+                        print(line)
+                    },
+                    Result::Err(reason) => println(reason),
+                }
+            }
+            match read_line() {
+                Result::Ok(end) => if str_len(end) == 0 { 0 } else { exit(2) },
+                Result::Err(_) => exit(3),
+            }
+        }"#,
+        &[
+            (&[], &[]),
+            (b"\n\r\n\xff\n", b"\n\r\n\xff\n"),
+            ("東京\r\n大阪".as_bytes(), "東京\r\n大阪".as_bytes()),
+            (&payload, &expected),
+        ],
+    );
+}
+
+#[test]
+fn lines_and_bytes_share_one_cursor_and_preserve_saved_strings() {
+    let mut payload = b"!first line\n".to_vec();
+    let mut expected = b"!first line\n".to_vec();
+    for value in (0..2500).rev() {
+        payload.extend_from_slice(b">more text\n");
+        expected.extend_from_slice(format!(">{value}\n").as_bytes());
+    }
+    expected.extend_from_slice(b"first line\n");
+    check_both(
+        r#"fn main() i64 !io {
+            mut saved = ""
+            for i in 0..2501 {
+                write_byte(read_byte())
+                match read_line() {
+                    Result::Ok(line) => {
+                        if i == 0 {
+                            saved = line
+                            print(saved)
+                        } else {
+                            println(int_to_str(2500 - i))
+                        }
+                    },
+                    Result::Err(_) => exit(2),
+                }
+            }
+            if read_byte() == -1 { print(saved) } else { exit(3) }
+        }"#,
+        &[(&payload, &expected)],
+    );
+}
+
+#[test]
+fn read_line_has_a_result_type_and_requires_io() {
+    analyze("fn get() Result<str, str> !io { read_line() } fn main() i64 !io { get(); 0 }")
+        .unwrap();
+    for (source, message) in [
+        ("fn main() i64 { read_line(); 0 }", "io"),
+        (
+            "fn main() i64 !io { read_line(1); 0 }",
+            "read_line expects 0 arguments",
+        ),
+        ("fn main() i64 !io { str_len(read_line()) }", "expects str"),
+    ] {
+        let err = analyze(source).err().expect("invalid read_line call");
+        assert!(err.message.contains(message), "{err}");
+    }
+}
+
+#[test]
+fn escaped_literals_roundtrip_without_reinterpreting_plain_paths() {
+    let source = r#"fn main() i64 !io {
+        print("C:\new\test\")
+        print(e"\r\n\t\"東京\"\\\u{1F34E}\n")
+    }"#;
+    let analysis = analyze(source).unwrap();
+    let formatted = sangc::v2::format::format(&analysis.parsed);
+    assert_eq!(
+        sangc::v2::format::format(&analyze(&formatted).unwrap().parsed),
+        formatted
+    );
+    check_both(
+        &formatted,
+        &[(&[], "C:\\new\\test\\\r\n\t\"東京\"\\🍎\n".as_bytes())],
+    );
+    for invalid in [
+        r"\q",
+        r"\u{}",
+        r"\u{0}",
+        r"\u{D800}",
+        r"\u{110000}",
+        r"\u{1",
+        r"\果",
+    ] {
+        let source = format!(r#"fn main() i64 {{ str_len(e"前{invalid}") }}"#);
+        let error = analyze(&source).err().expect("invalid escape");
+        let span = error.span.unwrap();
+        assert_eq!(Some(span.start), source.find('\\'));
+        assert!(source.get(span).is_some());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn long_lines_grow_without_a_second_mapping_and_invalid_tails_are_drained() {
+    let dir = Scratch(std::env::temp_dir().join(format!("sang-long-line-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let source = dir.0.join("main.sg");
+    let input = dir.0.join("input");
+    let binary = dir.0.join("main");
+    fs::write(
+        &source,
+        r#"fn main() i64 !io {
+        match read_line() {
+            Result::Ok(s) => str_find(s, "aaaaaaaaab"),
+            Result::Err(msg) => if str_eq(msg, "line contains NUL") { read_byte() } else { -2 },
+        }
+    }"#,
+    )
+    .unwrap();
+    let compiler = env!("CARGO_BIN_EXE_sangc");
+    assert!(Command::new(compiler)
+        .args(["v2", "build"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .status()
+        .unwrap()
+        .success());
+    let mut data = vec![b'a'; 17 * 1024 * 1024];
+    data.extend_from_slice(b"b\n");
+    fs::write(&input, &data).unwrap();
+    let run = |limit: &str, cmd: &[&str]| {
+        let output = Command::new("sh")
+            .args([
+                "-c",
+                r#"ulimit -v "$1" && shift && exec "$@""#,
+                "test",
+                limit,
+            ])
+            .args(cmd)
+            .current_dir(&dir.0)
+            .stdin(File::open(&input).unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(run("40960", &["./main"]), format!("{}\n", data.len() - 11));
+
+    // A sparse file supplies a NUL followed by a long invalid tail.
+    use std::io::Write;
+    let mut file = File::create(&input).unwrap();
+    file.set_len(128 * 1024 * 1024).unwrap();
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)).unwrap();
+    file.write_all(b"\nZ").unwrap();
+    assert_eq!(run("131072", &[compiler, "v2", "run", "main.sg"]), "90\n");
+}

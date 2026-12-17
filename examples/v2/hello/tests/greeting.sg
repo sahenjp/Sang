@@ -1,0 +1,8 @@
+import "../src/greeting.sg"
+fn test_greeting() bool {
+    str_eq(greeting("Sang"), "Hello, Sang")
+}
+
+fn test_unicode() bool {
+    str_eq(greeting("世界"), "Hello, 世界")
+}

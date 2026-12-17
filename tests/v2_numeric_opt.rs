@@ -310,6 +310,38 @@ fn buffer_access_keeps_exact_bounds() {
 }
 
 #[test]
+fn zero_filled_mappings_are_clean_across_pages_and_reallocations() {
+    let dir = TempDir::new();
+    let source = "fn main() i64 {
+        let n = arg(0)
+        mut total = 0
+        for pass in 0..4 {
+            mut a = buffer(n, 0)
+            for i in 0..n { total += a[i]; a[i] = i + 1 }
+            total += a[n - 1]
+        }
+        total
+    }";
+    let sizes = [1i64, 509, 510, 512, 513, 65537];
+    assert_backends_print_per_arg(
+        &dir,
+        source,
+        &sizes.map(|n| vec![n.to_string()]),
+        &sizes.map(|n| n * 4),
+    );
+    assert_backends_error_per_arg(
+        &dir,
+        "fn main() i64 { let xs = buffer(arg(0), 0); len(xs) }",
+        &[
+            args(&["1152921504606846975"]),
+            args(&["2305843009213693951"]),
+            args(&["9223372036854775807"]),
+        ],
+        "invalid buffer size",
+    );
+}
+
+#[test]
 fn buffer_out_of_bounds_stays_a_runtime_diagnostic() {
     let dir = TempDir::new();
     assert_backends_error_per_arg(
@@ -350,8 +382,87 @@ fn buffer_out_of_bounds_stays_a_runtime_diagnostic() {
     );
 }
 
-/// A whole numeric program on runtime inputs, differentially checked against
-/// the same computation written directly against host arithmetic.
+#[test]
+fn counted_loop_bounds_follow_each_dynamic_allocation() {
+    let dir = TempDir::new();
+    let source = "fn main() i64 {
+        let n = arg(0)
+        mut total = 0
+        for row in 0..n {
+            let width = n - row
+            mut a = buffer(width, 2)
+            for i in 1..width { if i % 2 == 0 { a[i] = row + i } }
+            for j in 0..len(a) { total += a[j] }
+        }
+        total
+    }";
+    let inputs = [0i64, 1, 2, 7, 63, 257];
+    let expected = inputs.map(|n| {
+        (0..n)
+            .flat_map(|row| {
+                (0..n - row).map(move |i| if i > 0 && i % 2 == 0 { row + i } else { 2 })
+            })
+            .sum()
+    });
+    assert_backends_print_per_arg(
+        &dir,
+        source,
+        &inputs.map(|n| vec![n.to_string()]),
+        &expected,
+    );
+    let invalid = source.replace("1..width", "1..n");
+    assert_backends_error_per_arg(
+        &dir,
+        &invalid,
+        &[args(&["3"]), args(&["64"])],
+        "index out of bounds",
+    );
+}
+
+#[test]
+fn counted_loop_traps_survive_reassignment_and_noncanonical_steps() {
+    let dir = TempDir::new();
+    for body in [
+        "for i in -1..n { b[i] = 1 }",
+        "for i in 0..n { b[i + 1] = 1 }",
+        "mut end = n; end += 1; for i in 0..end { b[i] = 1 }",
+        "mut i = 0; while i < n { i += 1; b[i] = 1 }",
+        "mut i = 0; while i < n { i = n; b[i] = 1; i += 1 }",
+        "mut i = 0; while i < n { b[i] = 1; i += 1 }; b[i] = 2",
+    ] {
+        let source = format!("fn main() i64 {{ let n = arg(0); mut b = buffer(n, 0); {body}; 0 }}");
+        assert_backends_error_per_arg(
+            &dir,
+            &source,
+            &[args(&["1"]), args(&["37"])],
+            "index out of bounds",
+        );
+    }
+    let source = "fn sum(a, b [i64]) i64 {
+        mut view = a
+        mut total = 0
+        for i in 0..len(view) { view = b; total += view[i] }
+        total
+    }
+    fn main() i64 {
+        let x = buffer(arg(0), 5)
+        let y = buffer(arg(1), 3)
+        sum(x, y)
+    }";
+    assert_backends_print_per_arg(
+        &dir,
+        source,
+        &[args(&["0", "0"]), args(&["7", "10"])],
+        &[0, 21],
+    );
+    assert_backends_error_per_arg(
+        &dir,
+        source,
+        &[args(&["1", "0"]), args(&["37", "36"])],
+        "index out of bounds",
+    );
+}
+
 #[test]
 fn numeric_loops_match_the_host_on_runtime_inputs() {
     let dir = TempDir::new();
@@ -557,4 +668,189 @@ fn compound_buffer_stores_read_the_previous_element() {
     assert_backends_print_per_arg(&dir, source, &input, &[33]);
     let division = source.replace("+=", "/=");
     assert_backends_error_per_arg(&dir, &division, &input, "division by zero");
+}
+
+#[test]
+fn masked_dividends_match_signed_arithmetic_across_the_nonnegative_range() {
+    let dir = TempDir::new();
+    let inputs = [
+        i64::MIN,
+        -1,
+        0,
+        1,
+        63,
+        64,
+        65,
+        2_147_483_646,
+        2_147_483_647,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    let lists: Vec<_> = inputs.iter().map(|a| vec![a.to_string()]).collect();
+    for c in [2, 3, 7, 64, 2_147_483_647, (1i64 << 62) + 1, i64::MAX] {
+        let source = format!(
+            "fn main() i64 {{
+            let a = bit_and(arg(0), 9223372036854775807)
+            bit_xor(a / {c}, a % {c})
+        }}"
+        );
+        let expected: Vec<_> = inputs
+            .iter()
+            .map(|n| {
+                let a = n & i64::MAX;
+                (a / c) ^ (a % c)
+            })
+            .collect();
+        assert_backends_print_per_arg(&dir, &source, &lists, &expected);
+    }
+}
+
+#[test]
+fn range_fallback_preserves_negative_and_overflowing_indices() {
+    let dir = TempDir::new();
+    for source in [
+        "fn main() i64 {
+            let b = buffer(4, 0)
+            let i = if arg(0) == 1 { 2 } else { -1 }
+            b[i % 4]
+        }",
+        "fn main() i64 {
+            mut b = buffer(4, 0)
+            mut i = 0
+            for j in 0..arg(0) { i += 1 }
+            b[i] = 1
+            0
+        }",
+        "fn main() i64 {
+            let b = buffer(4, 0)
+            let i = bit_and(arg(0), 7)
+            b[(i * 2305843009213693952) % 3]
+        }",
+        "fn main() i64 {
+            mut b = buffer(4, 0)
+            let i = bit_and(arg(0), 7)
+            b[(9223372036854775807 + i) % 3] = 1
+            0
+        }",
+        "fn main() i64 {
+            let b = buffer(0, 0)
+            b[bit_and(arg(0), 0)]
+        }",
+        "fn main() i64 {
+            mut b = buffer(4, 0)
+            mut state = 1
+            for j in 0..arg(0) {
+                b[state % 4] = 3
+                if j == 2 { state = -1 }
+            }
+            0
+        }",
+    ] {
+        assert_backends_error_per_arg(&dir, source, &[args(&["4"])], "index out of bounds");
+    }
+}
+
+#[test]
+fn short_loops_preserve_trip_order_signed_bounds_and_final_index() {
+    let dir = TempDir::new();
+    let seeds = [i64::MIN, -30, 0, 481, i64::MAX];
+    let argv = seeds.map(|x| vec![x.to_string()]);
+    for (lo, hi) in [
+        (-7i64, 4i64),
+        (0, 1),
+        (2, 2),
+        (2, -3),
+        (0, 16),
+        (0, 17),
+        (i64::MAX - 6, i64::MAX),
+        (i64::MIN, i64::MIN + 3),
+    ] {
+        let updates = "x = x * 5 + i; y = x * 3 + y";
+        let expected = seeds.map(|mut x| {
+            let mut y = 4i64;
+            for i in lo..hi {
+                x = x.wrapping_mul(5).wrapping_add(i);
+                y = x.wrapping_mul(3).wrapping_add(y);
+            }
+            x.wrapping_add(y).wrapping_add(lo.max(hi))
+        });
+        for body in [
+            format!(
+                "for i in {lo}..{hi} {{ {updates} }}; x + y + ({})",
+                lo.max(hi)
+            ),
+            format!("mut i = {lo}; while i < {hi} {{ {updates}; i += 1 }}; x + y + i"),
+        ] {
+            let src = format!("fn main() i64 {{ mut x = arg(0); mut y = 4; {body} }}");
+            assert_backends_print_per_arg(&dir, &src, &argv, &expected);
+        }
+    }
+}
+
+#[test]
+fn composed_remainders_match_each_wrapping_update_on_both_sides_of_the_guard() {
+    let dir = TempDir::new();
+    let seeds = [
+        i64::MIN,
+        i64::MIN + 1,
+        -100,
+        -1,
+        0,
+        1,
+        42,
+        (1 << 31) - 1,
+        1 << 31,
+        (1 << 32) - 1,
+        1 << 32,
+        (1 << 33) - 1,
+        1 << 33,
+        i64::MAX,
+    ];
+    let argv = seeds.map(|x| vec![x.to_string()]);
+    for (a, m, start, end) in [
+        (48271, 2147483647, 0, 8),
+        (39, 97, 4, 13),
+        (2, 16, 1, 5),
+        (1, 9223372036854775807, 0, 4),
+        (9223372036854775807, 17, 0, 9),
+        (13, -121, 0, 5),
+        (39, 97, -2, 4),
+        (4, 1, 3, 7),
+    ] {
+        let src = format!(
+            "fn main() i64 {{ mut x = arg(0)
+             for i in {start}..{end} {{ x = (x * {a} + i) % {m} }}
+             x }}"
+        );
+        let expected =
+            seeds.map(|x| (start..end).fold(x, |s, i| s.wrapping_mul(a).wrapping_add(i) % m));
+        assert_backends_print_per_arg(&dir, &src, &argv, &expected);
+    }
+}
+
+#[test]
+fn index_dependent_coefficients_and_non_affine_steps_are_distinct() {
+    let dir = TempDir::new();
+    let seeds = [i64::MIN, -4, 0, 1, 42, 1 << 31, i64::MAX];
+    let argv = seeds.map(|x| vec![x.to_string()]);
+    for (expr, nonlinear) in [
+        ("((i + 2) * x + i * i + 3) % 1009", false),
+        ("(x * x + i) % 1009", true),
+    ] {
+        let src = format!(
+            "fn main() i64 {{ mut x = arg(0)
+             for i in 1..8 {{ x = {expr} }}
+             x }}"
+        );
+        let expected = seeds.map(|x| {
+            (1..8).fold(x, |s, i| {
+                if nonlinear {
+                    s.wrapping_mul(s).wrapping_add(i) % 1009
+                } else {
+                    s.wrapping_mul(i + 2).wrapping_add(i * i + 3) % 1009
+                }
+            })
+        });
+        assert_backends_print_per_arg(&dir, &src, &argv, &expected);
+    }
 }

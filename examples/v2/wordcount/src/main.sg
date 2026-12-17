@@ -1,0 +1,18 @@
+import "count.sg"
+fn main() i64 !io {
+    if args_len() != 2 {
+        eprintln("usage: wordcount FILE (use - for stdin)");
+        exit(2)
+    } else if str_eq(arg_at(1), "-") {
+        println(render(count("", true)))
+    } else {
+        let path = arg_at(1);
+        match read_file(path) {
+            Result::Ok(text) => println(render(count(text, false))),
+            Result::Err(message) => {
+                eprintln(str_concat(str_concat(path, ": "), message));
+                exit(1)
+            },
+        }
+    }
+}

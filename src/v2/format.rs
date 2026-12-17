@@ -23,6 +23,7 @@ fn is_word(kind: TokenKind) -> bool {
         kind,
         TokenKind::Ident
             | TokenKind::Quoted
+            | TokenKind::Escaped
             | TokenKind::Int
             | TokenKind::Float
             | TokenKind::Fn
@@ -65,6 +66,7 @@ fn is_operator(kind: TokenKind) -> bool {
             | TokenKind::SlashEq
             | TokenKind::PercentEq
             | TokenKind::EqEq
+            | TokenKind::AndAnd
             | TokenKind::BangEq
             | TokenKind::Lt
             | TokenKind::LtEq
@@ -378,7 +380,7 @@ fn grouped_param_drops(cst: &Cst) -> std::collections::HashSet<usize> {
 /// end with one and block tail expressions never do. Consecutive parameters
 /// of the same type are grouped as `a, b i64`.
 pub fn format(parsed: &Parsed) -> String {
-    fn line_starts(node: &CstNode, starts: &mut Vec<usize>) {
+    fn layout(node: &CstNode, starts: &mut Vec<usize>, parents: &mut [NodeKind]) {
         if matches!(
             node.kind,
             NodeKind::Field
@@ -395,14 +397,17 @@ pub fn format(parsed: &Parsed) -> String {
             starts.push(node.span.start);
         }
         for child in &node.children {
-            if let CstElement::Node(child) = child {
-                line_starts(child, starts);
+            match child {
+                CstElement::Node(child) => layout(child, starts, parents),
+                CstElement::Token(i) => parents[*i] = node.kind,
             }
         }
     }
     let cst = &parsed.cst;
     let mut starts = Vec::new();
-    line_starts(&cst.root, &mut starts);
+    // The same punctuation also occurs in lambda parameters and effect lists.
+    let mut parents = vec![NodeKind::Root; cst.tokens.len()];
+    layout(&cst.root, &mut starts, &mut parents);
     let mut inserted_semicolons = Vec::new();
     for function in &parsed.program.functions {
         if let Some(body) = &function.body {
@@ -489,6 +494,17 @@ pub fn format(parsed: &Parsed) -> String {
                 out.push_str(&token.text);
                 out.push(' ');
             }
+            TokenKind::Pipe if parents[index] == NodeKind::BinaryExpr => {
+                if previous == Some(TokenKind::Pipe) {
+                    out.push_str("| ");
+                } else {
+                    indent(&mut out, depth);
+                    if !out.ends_with(' ') && !out.ends_with('\n') {
+                        out.push(' ');
+                    }
+                    out.push('|');
+                }
+            }
             TokenKind::Pipe => {
                 indent(&mut out, depth);
                 out.push('|');
@@ -515,6 +531,13 @@ pub fn format(parsed: &Parsed) -> String {
             TokenKind::Question | TokenKind::DotDot | TokenKind::Dot | TokenKind::ColonColon => {
                 indent(&mut out, depth);
                 out.push_str(&token.text);
+            }
+            TokenKind::Bang if parents[index] == NodeKind::UnaryExpr => {
+                indent(&mut out, depth);
+                if matches!(previous, Some(TokenKind::If | TokenKind::While)) {
+                    out.push(' ');
+                }
+                out.push('!');
             }
             TokenKind::Bang => {
                 indent(&mut out, depth);
@@ -552,6 +575,7 @@ pub fn format(parsed: &Parsed) -> String {
                                 | TokenKind::Slash
                                 | TokenKind::Percent
                                 | TokenKind::EqEq
+                                | TokenKind::AndAnd
                                 | TokenKind::BangEq
                                 | TokenKind::Lt
                                 | TokenKind::LtEq
@@ -622,7 +646,7 @@ pub fn format(parsed: &Parsed) -> String {
                         | Some(TokenKind::Slash)
                         | Some(TokenKind::Percent)
                         | Some(TokenKind::EqEq)
-                        | Some(TokenKind::BangEq)
+                        | Some(TokenKind::AndAnd | TokenKind::Pipe | TokenKind::BangEq)
                         | Some(TokenKind::Lt)
                         | Some(TokenKind::LtEq)
                         | Some(TokenKind::Gt)

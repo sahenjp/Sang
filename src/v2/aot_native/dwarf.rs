@@ -1,15 +1,18 @@
 //! Relocate both code addresses and references between DWARF sections.
 //! The linker can concatenate debug sections from multiple input objects.
 use super::{Error, Result};
-use crate::v2::{cranelift_backend::FunctionLines, modules::DebugSource};
+use crate::v2::{
+    cranelift_backend::{DebugType, FunctionLines},
+    modules::DebugSource,
+};
 use cranelift_object::{
     object::{self, write::Relocation},
     ObjectProduct,
 };
 use gimli::{
     write::{
-        self, Address, AttributeValue, DwarfUnit, EndianVec, LineProgram, LineString, Range,
-        RangeList, RelocateWriter, RelocationTarget, Sections,
+        self, Address, AttributeValue, DwarfUnit, EndianVec, Expression, FileId, LineProgram,
+        LineString, Range, RangeList, RelocateWriter, RelocationTarget, Sections, UnitEntryId,
     },
     Encoding, Format, LittleEndian,
 };
@@ -32,6 +35,79 @@ impl RelocateWriter for Section {
     fn relocate(&mut self, relocation: write::Relocation) {
         self.relocations.push(relocation);
     }
+}
+
+fn source_file_and_line(sources: &[DebugSource], files: &[FileId], source: u32) -> (FileId, u64) {
+    let source = source as usize;
+    let index = sources
+        .partition_point(|s| s.base <= source)
+        .saturating_sub(1);
+    let line = 1 + sources[index].newlines.partition_point(|&n| n < source) as u64;
+    (files[index], line)
+}
+
+fn ensure_type(
+    dwarf: &mut DwarfUnit,
+    cache: &mut HashMap<DebugType, UnitEntryId>,
+    ty: DebugType,
+) -> UnitEntryId {
+    if let Some(&id) = cache.get(&ty) {
+        return id;
+    }
+    let root = dwarf.unit.root();
+    let id = match ty {
+        DebugType::I64 => {
+            let id = dwarf.unit.add(root, gimli::DW_TAG_base_type);
+            let entry = dwarf.unit.get_mut(id);
+            entry.set(gimli::DW_AT_name, AttributeValue::String(b"i64".to_vec()));
+            entry.set(
+                gimli::DW_AT_encoding,
+                AttributeValue::Encoding(gimli::DW_ATE_signed),
+            );
+            entry.set(gimli::DW_AT_byte_size, AttributeValue::Data1(8));
+            id
+        }
+        DebugType::F64 => {
+            let id = dwarf.unit.add(root, gimli::DW_TAG_base_type);
+            let entry = dwarf.unit.get_mut(id);
+            entry.set(gimli::DW_AT_name, AttributeValue::String(b"f64".to_vec()));
+            entry.set(
+                gimli::DW_AT_encoding,
+                AttributeValue::Encoding(gimli::DW_ATE_float),
+            );
+            entry.set(gimli::DW_AT_byte_size, AttributeValue::Data1(8));
+            id
+        }
+        DebugType::Bool => {
+            let id = dwarf.unit.add(root, gimli::DW_TAG_base_type);
+            let entry = dwarf.unit.get_mut(id);
+            entry.set(gimli::DW_AT_name, AttributeValue::String(b"bool".to_vec()));
+            entry.set(
+                gimli::DW_AT_encoding,
+                AttributeValue::Encoding(gimli::DW_ATE_boolean),
+            );
+            entry.set(gimli::DW_AT_byte_size, AttributeValue::Data1(1));
+            id
+        }
+        DebugType::CStr => {
+            let char_id = dwarf.unit.add(root, gimli::DW_TAG_base_type);
+            let char_entry = dwarf.unit.get_mut(char_id);
+            char_entry.set(gimli::DW_AT_name, AttributeValue::String(b"char".to_vec()));
+            char_entry.set(
+                gimli::DW_AT_encoding,
+                AttributeValue::Encoding(gimli::DW_ATE_unsigned_char),
+            );
+            char_entry.set(gimli::DW_AT_byte_size, AttributeValue::Data1(1));
+
+            let ptr_id = dwarf.unit.add(root, gimli::DW_TAG_pointer_type);
+            let ptr_entry = dwarf.unit.get_mut(ptr_id);
+            ptr_entry.set(gimli::DW_AT_byte_size, AttributeValue::Data1(8));
+            ptr_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(char_id));
+            ptr_id
+        }
+    };
+    cache.insert(ty, id);
+    id
 }
 
 pub(super) fn emit(
@@ -72,16 +148,50 @@ pub(super) fn emit(
         files.push(program.add_file(path, program.default_directory(), None));
     }
     let mut ranges = Vec::new();
+    let mut type_ids = HashMap::new();
     for (symbol, function) in functions.iter().enumerate() {
         let code = product.object.symbol(product.function_symbol(function.id));
         let size = code.size;
         let begin = Address::Symbol { symbol, addend: 0 };
+        let return_type_id = function
+            .return_type
+            .map(|ty| ensure_type(&mut dwarf, &mut type_ids, ty));
+        let mut frame_base = Expression::new();
+        frame_base.op_reg(gimli::X86_64::RBP);
         // GDB needs a function scope to resolve file:line breakpoints.
         let id = dwarf.unit.add(dwarf.unit.root(), gimli::DW_TAG_subprogram);
         let entry = dwarf.unit.get_mut(id);
         entry.set(gimli::DW_AT_name, AttributeValue::String(code.name.clone()));
         entry.set(gimli::DW_AT_low_pc, AttributeValue::Address(begin));
         entry.set(gimli::DW_AT_high_pc, AttributeValue::Udata(size));
+        entry.set(gimli::DW_AT_frame_base, AttributeValue::Exprloc(frame_base));
+        if let Some(type_id) = return_type_id {
+            entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(type_id));
+        }
+        for var in &function.variables {
+            let type_id = ensure_type(&mut dwarf, &mut type_ids, var.ty);
+            let (decl_file, decl_line) = source_file_and_line(sources, &files, var.decl_source);
+            let tag = if var.is_param {
+                gimli::DW_TAG_formal_parameter
+            } else {
+                gimli::DW_TAG_variable
+            };
+            let var_id = dwarf.unit.add(id, tag);
+            let var_entry = dwarf.unit.get_mut(var_id);
+            var_entry.set(
+                gimli::DW_AT_name,
+                AttributeValue::String(var.name.as_bytes().to_vec()),
+            );
+            var_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(type_id));
+            var_entry.set(
+                gimli::DW_AT_decl_file,
+                AttributeValue::FileIndex(Some(decl_file)),
+            );
+            var_entry.set(gimli::DW_AT_decl_line, AttributeValue::Udata(decl_line));
+            let mut loc = Expression::new();
+            loc.op_fbreg(var.fb_offset);
+            var_entry.set(gimli::DW_AT_location, AttributeValue::Exprloc(loc));
+        }
         ranges.push(Range::StartEnd {
             begin,
             end: Address::Symbol {
@@ -103,11 +213,10 @@ pub(super) fn emit(
                 sequence = Some((start, start));
             }
             let (base, _) = sequence.expect("line sequence just started");
-            let source = source as usize;
-            let index = sources.partition_point(|s| s.base <= source) - 1;
+            let (file, line_number) = source_file_and_line(sources, &files, source);
             let row = program.row();
-            row.file = files[index];
-            row.line = 1 + sources[index].newlines.partition_point(|&n| n < source) as u64;
+            row.file = file;
+            row.line = line_number;
             row.address_offset = (start - base).into();
             program.generate_row();
             sequence = Some((base, end));

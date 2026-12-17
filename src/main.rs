@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     process::{self, Command},
 };
-const USAGE: &str = "usage: sangc build FILE -o OUTPUT [--fast-math] | run FILE [--fast-math] | check [--json] FILE | patch FILE --fn NAME --code CODE | v2 run FILE | v2 check FILE [--canonical] | v2 build [--json] [-g|--debug] [--target linux-x86_64|windows-x86_64] FILE -o OUTPUT [--canonical] | v2 fmt FILE | v2 inspect FILE | v2 patch FILE ID REV EXPR | v2 patch FILE --batch JSON_OR_PATH | --version";
+const USAGE: &str = "usage: sangc build FILE -o OUTPUT [--fast-math] | run FILE [--fast-math] | check [--json] FILE | patch FILE --fn NAME --code CODE | v2 run FILE | v2 check [--lib] FILE [--canonical] | v2 build [--json] [--native] [-g|--debug] [--target linux-x86_64|windows-x86_64] FILE -o OUTPUT [--canonical] | v2 fmt FILE | v2 inspect FILE [--fn NAME] [--json|--brief] | v2 patch [--json|--brief] [--test] [--write] FILE ID REV EXPR | v2 patch [--json|--brief] [--test] [--write] FILE --batch JSON_OR_PATH | --version";
 struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -14,6 +14,9 @@ impl Drop for Temp {
 }
 fn cli() -> Res<i32> {
     let mut args: Vec<_> = env::args().skip(1).collect();
+    if let Some(result) = sangc::v2::cli::project::dispatch(&args) {
+        return result;
+    }
     if args.first().map(String::as_str) == Some("v2") {
         return sangc::v2::cli::run(&args[1..]);
     }
@@ -28,6 +31,7 @@ fn cli() -> Res<i32> {
             return Ok(0);
         }
         [v] if v == "--help" => {
+            println!("{}\n", sangc::v2::cli::project::HELP);
             println!("{USAGE}");
             return Ok(0);
         }

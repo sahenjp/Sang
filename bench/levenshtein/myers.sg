@@ -1,0 +1,116 @@
+fn run_bench(text str, iters i64) i64 {
+    let size = str_len(text)
+    mut bytes = buffer(size, 0)
+    mut offs = buffer(size + 1, 0)
+    mut lens = buffer(size + 1, 0)
+    mut count = 0
+    mut start = 0
+    mut pos = 0
+
+    while pos < size {
+        let b = str_byte_at(text, pos)
+        if b == 10 {
+            let wlen = pos - start
+            if wlen > 0 {
+                offs[count] = start
+                lens[count] = wlen
+                count = count + 1
+                0
+            } else {
+                0
+            }
+            start = pos + 1
+            0
+        } else {
+            bytes[pos] = b
+            0
+        }
+        pos = pos + 1
+    }
+    if start < size {
+        let wlen = size - start
+        offs[count] = start
+        lens[count] = wlen
+        count = count + 1
+        0
+    } else {
+        0
+    }
+
+    mut matches_by_byte = buffer(256, 0)
+    mut delta = buffer(size, 0)
+    mut last_sum = 0
+    for it in 0..iters {
+        mut sum = 0
+        for i in 0..count {
+            let m = lens[i]
+            mut base = 0
+            while base < m {
+                let remaining = m - base
+                let width = if remaining < 60 { remaining } else { 60 }
+                let start_block = offs[i] + base
+                mut top = 1
+                for k in 0..width {
+                    if k > 0 { top = top + top; 0 } else { 0 }
+                    let b = bytes[start_block + k]
+                    matches_by_byte[b] = matches_by_byte[b] + top
+                }
+                let mask = top + top - 1
+
+                // Reuse this pattern block for every subsequent word.
+                for j in (i + 1)..count {
+                    mut pv = mask
+                    mut mv = 0
+                    let begin = offs[j]
+                    let end = begin + lens[j]
+                    for p in begin..end {
+                        // Horizontal DP differences across the upper block boundary.
+                        let hin = if base == 0 { 1 } else { delta[p] }
+                        let neg = if hin < 0 { 1 } else { 0 }
+                        let pos_in = if hin > 0 { 1 } else { 0 }
+                        let eq = matches_by_byte[bytes[p]]
+                        let xv = bit_or(eq, mv)
+                        let seeded = bit_or(eq, neg)
+                        let carry = bit_and(seeded, pv) + pv
+                        let xh = bit_and(mask, bit_or(bit_xor(carry, pv), seeded))
+                        let ph = bit_or(mv, mask - bit_or(xh, pv))
+                        let mh = bit_and(pv, xh)
+                        let plus = if bit_and(ph, top) == 0 { 0 } else { 1 }
+                        let minus = if bit_and(mh, top) == 0 { 0 } else { 1 }
+                        delta[p] = plus - minus
+
+                        let shifted_p = bit_and(mask, ph + ph + pos_in)
+                        let shifted_m = bit_and(mask, mh + mh + neg)
+                        pv = bit_or(shifted_m, mask - bit_or(xv, shifted_p))
+                        mv = bit_and(shifted_p, xv)
+                    }
+                }
+                for k in 0..width {
+                    matches_by_byte[bytes[start_block + k]] = 0
+                }
+                base = base + width
+            }
+            // The last DP row starts at m. Its differences recover each distance.
+            for j in (i + 1)..count {
+                sum = sum + m
+                let begin = offs[j]
+                for p in begin..(begin + lens[j]) {
+                    sum = sum + delta[p]
+                }
+            }
+        }
+        last_sum = sum
+    }
+    last_sum
+}
+
+fn main() i64 !io {
+    let iters = match parse_int(arg_at(2)) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 1,
+    }
+    match read_file(arg_at(1)) {
+        Result::Ok(text) => run_bench(text, iters),
+        Result::Err(_) => -1,
+    }
+}

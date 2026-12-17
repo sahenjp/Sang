@@ -4,7 +4,7 @@
 //! The checked MIR still diagnoses zero and MIN/-1 at the original operation.
 
 use crate::v2::hir::Type;
-use crate::v2::mir::{BlockId, MirFunction, MirInst, Terminator, ValueId};
+use crate::v2::mir::{BlockId, MirFunction, MirInst, ValueId};
 use crate::v2::syntax::BinOp;
 use cranelift_codegen::ir::{self, condcodes::IntCC, types, InstBuilder};
 use cranelift_frontend::FunctionBuilder;
@@ -29,23 +29,6 @@ fn is_cyclic(function: &MirFunction, start: BlockId) -> bool {
     false
 }
 
-/// One edge of the CFG: a target block and the arguments it receives.
-fn edges(terminator: &Terminator) -> Vec<(BlockId, &[ValueId])> {
-    match terminator {
-        Terminator::Jump { target, args } => vec![(*target, args)],
-        Terminator::Branch {
-            then_target,
-            then_args,
-            else_target,
-            else_args,
-            ..
-        } => vec![(*then_target, then_args), (*else_target, else_args)],
-        Terminator::Return { .. } | Terminator::RuntimeError { .. } | Terminator::Propagate => {
-            Vec::new()
-        }
-    }
-}
-
 /// Maps every block parameter that all predecessors feed with the same value
 /// to that value, so a loop-carried operand written as a block parameter is
 /// recognized as the preheader value it forwards.
@@ -65,7 +48,7 @@ fn uniform_params(function: &MirFunction) -> HashMap<ValueId, ValueId> {
             let mut fed = false;
             for other in &function.blocks {
                 if let Some(terminator) = &other.terminator {
-                    for (target, args) in edges(terminator) {
+                    for (target, args) in terminator.edges() {
                         if target != index {
                             continue;
                         }

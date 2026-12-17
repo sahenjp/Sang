@@ -1,19 +1,6 @@
 //! Lowering for signed division and remainder. The checked-division MIR
 //! routes both zero divisors and the overflow pair `(i64::MIN, -1)` to
 //! their runtime diagnostics before the arithmetic instruction.
-//!
-//! For a positive divisor other than a power of two, divide `|a|` (in
-//! `[0, 2^63]`) by `c` using an unsigned reciprocal: with `s` the smallest exponent such that `2^s >= c`
-//! and `m = ceil(2^(63+s) / c)`, `m = (2^(63+s) + e) / c` for some
-//! `0 <= e < c <= 2^s`, so
-//!
-//! ```text
-//! m*n / 2^(63+s) = n/c + e*n / (c * 2^(63+s))
-//! ```
-//!
-//! and the error term stays below `1/c` for every `n <= 2^63` because
-//! `e < 2^s`. Flooring therefore recovers `n / c` exactly for the whole
-//! range, including `|i64::MIN| = 2^63`.
 
 use crate::v2::mir::{MirFunction, MirInst, ValueId};
 use crate::v2::syntax::BinOp;
@@ -36,12 +23,96 @@ pub(super) fn constant_values(function: &MirFunction) -> HashMap<ValueId, i64> {
     constants
 }
 
+/// Lowers integer `Add`, `Sub`, `Mul`, `BitAnd`, `BitOr`, `BitXor` with
+/// algebraic identities and power-of-two multiplication strength reduction.
+pub(super) fn lower_int_binary(
+    builder: &mut FunctionBuilder<'_>,
+    op: BinOp,
+    a: ir::Value,
+    b: ir::Value,
+    left_const: Option<i64>,
+    right_const: Option<i64>,
+) -> ir::Value {
+    match op {
+        BinOp::Add => match (left_const, right_const) {
+            (_, Some(0)) => a,
+            (Some(0), _) => b,
+            _ => builder.ins().iadd(a, b),
+        },
+        BinOp::Sub => match (left_const, right_const) {
+            (_, Some(0)) => a,
+            (Some(0), _) => builder.ins().ineg(b),
+            _ => builder.ins().isub(a, b),
+        },
+        BinOp::Mul => lower_mul(builder, a, b, left_const, right_const),
+        BinOp::BitAnd => match (left_const, right_const) {
+            (Some(0), _) | (_, Some(0)) => builder.ins().iconst(types::I64, 0),
+            (_, Some(-1)) => a,
+            (Some(-1), _) => b,
+            _ => builder.ins().band(a, b),
+        },
+        BinOp::BitOr => match (left_const, right_const) {
+            (_, Some(0)) => a,
+            (Some(0), _) => b,
+            (Some(-1), _) | (_, Some(-1)) => builder.ins().iconst(types::I64, -1),
+            _ => builder.ins().bor(a, b),
+        },
+        BinOp::BitXor => match (left_const, right_const) {
+            (_, Some(0)) => a,
+            (Some(0), _) => b,
+            _ => builder.ins().bxor(a, b),
+        },
+        _ => unreachable!("lower_int_binary called with non-arithmetic/bitwise op"),
+    }
+}
+
+/// Strength-reduces `i64` multiplication by constants (`0`, `1`, `-1`, `±2^k`).
+pub(super) fn lower_mul(
+    builder: &mut FunctionBuilder<'_>,
+    a: ir::Value,
+    b: ir::Value,
+    left_const: Option<i64>,
+    right_const: Option<i64>,
+) -> ir::Value {
+    let (other, c) = match (left_const, right_const) {
+        (_, Some(c)) => (a, c),
+        (Some(c), _) => (b, c),
+        (None, None) => return builder.ins().imul(a, b),
+    };
+    if c == 0 {
+        return builder.ins().iconst(types::I64, 0);
+    }
+    if c == 1 {
+        return other;
+    }
+    if c == -1 {
+        return builder.ins().ineg(other);
+    }
+    if c == i64::MIN {
+        // Wrapping `x * (-2^63) == x << 63` in two's complement.
+        return builder.ins().ishl_imm_u(other, 63);
+    }
+    if c > 0 && (c as u64).is_power_of_two() {
+        return builder
+            .ins()
+            .ishl_imm_u(other, i64::from(c.trailing_zeros()));
+    }
+    if c < 0 && ((-c) as u64).is_power_of_two() {
+        let shifted = builder
+            .ins()
+            .ishl_imm_u(other, i64::from((-c).trailing_zeros()));
+        return builder.ins().ineg(shifted);
+    }
+    builder.ins().imul(a, b)
+}
+
 /// Lowers a known nonzero divisor after the MIR checks.
 pub(super) fn lower_constant(
     builder: &mut FunctionBuilder<'_>,
     op: BinOp,
     a: ir::Value,
     c: i64,
+    nonnegative: bool,
 ) -> ir::Value {
     debug_assert_ne!(c, 0);
     let word =
@@ -82,6 +153,15 @@ pub(super) fn lower_constant(
         // truncates instead of flooring. `t` in `[0, c-1]` is zero exactly
         // when `a >= 0`.
         let k = c.trailing_zeros();
+        if nonnegative {
+            return match op {
+                BinOp::Div => builder.ins().ushr_imm_u(a, i64::from(k)),
+                _ => {
+                    let mask = word(builder, c - 1);
+                    builder.ins().band(a, mask)
+                }
+            };
+        }
         let t = if k == 1 {
             // `t = a >>> 63` selects `c - 1 = 1` for negative `a`.
             let logical = word(builder, 63);
@@ -105,28 +185,43 @@ pub(super) fn lower_constant(
             }
         };
     }
-    let (m, shift) = unsigned_reciprocal(c as u64);
-    // `t` is zero for `a >= 0` and all ones for `a < 0`, which converts
-    // between `a` and `|a|` and back with wrap-around arithmetic.
-    let sixty_three = word(builder, 63);
-    let reciprocal = word(builder, m as i64);
-    let shift_by = word(builder, i64::from(shift));
-    let divisor = word(builder, c);
-    let t = builder.ins().sshr(a, sixty_three);
-    let flipped = builder.ins().bxor(a, t);
-    let abs = builder.ins().isub(flipped, t);
-    let hi = builder.ins().umulhi(abs, reciprocal);
-    let high_part = builder.ins().ushr(hi, shift_by);
-    let sign_fixed = builder.ins().bxor(high_part, t);
-    let quotient = builder.ins().isub(sign_fixed, t);
+    // A signed high multiply avoids converting the dividend to a
+    // magnitude and back. Large multipliers need one extra add because
+    // their signed representation is smaller by exactly 2^64.
+    let (m, shift) = signed_reciprocal(c as u64);
+    let reciprocal = word(builder, m);
+    // The same reciprocal is exact on [0, MAX]. Interpret its bits as
+    // unsigned so neither the high product nor the result needs correction.
+    if nonnegative {
+        let high = builder.ins().umulhi(a, reciprocal);
+        let quotient = builder.ins().ushr_imm_u(high, i64::from(shift));
+        if op == BinOp::Div {
+            return quotient;
+        }
+        let divisor = word(builder, c);
+        let multiple = builder.ins().imul(quotient, divisor);
+        return builder.ins().isub(a, multiple);
+    }
+    let high = builder.ins().smulhi(a, reciprocal);
+    let product = if m < 0 {
+        builder.ins().iadd(high, a)
+    } else {
+        high
+    };
+    let floor = builder.ins().sshr_imm_u(product, i64::from(shift));
     match op {
-        BinOp::Div => quotient,
-        // `quotient * c` cannot overflow: it is at most `|a|` in magnitude,
-        // and only `i64::MIN` reaches that bound, with the sign kept
-        // negative.
+        BinOp::Div => {
+            let sign = builder.ins().ushr_imm_u(a, 63);
+            builder.ins().iadd(floor, sign)
+        }
         _ => {
-            let multiple = builder.ins().imul(quotient, divisor);
-            builder.ins().isub(a, multiple)
+            // Compute the sign correction independently of the multiply.
+            let divisor = word(builder, c);
+            let sign = builder.ins().sshr_imm_u(a, 63);
+            let correction = builder.ins().band(sign, divisor);
+            let biased = builder.ins().isub(a, correction);
+            let multiple = builder.ins().imul(floor, divisor);
+            builder.ins().isub(biased, multiple)
         }
     }
 }
@@ -155,20 +250,25 @@ pub(super) fn lower_signed(
     }
 }
 
-/// Returns `(m, shift)` with `umulhi(n, m) >> shift == n / d` for every
-/// `n` in `[0, 2^63]`, for `d >= 2` that is not a power of two.
-fn unsigned_reciprocal(d: u64) -> (u64, u32) {
-    debug_assert!(d >= 2, "reciprocal needs d >= 2");
-    debug_assert!(
-        d & d.wrapping_sub(1) != 0,
-        "powers of two use the shift path"
-    );
-    // Smallest `s` with `2^s >= d`; the power-of-two exclusion keeps
-    // `2^(s-1) < d < 2^s`, which bounds `m` below `2^64`.
-    let s = 64 - d.leading_zeros();
-    let m = ((1u128 << (63 + u32::from(s))) + u128::from(d) - 1) / u128::from(d);
-    debug_assert!(m <= u128::from(u64::MAX), "reciprocal must fit one word");
-    (m as u64, s - 1)
+/// For P = 2^(64+s), choose the smallest shift with M = ceil(P/d)
+/// and 0 < M*d - P < 2^(s+1). The error in a*M/P relative to a/d is
+/// then strictly below 1/d for every signed word, including MIN. Flooring
+/// gives truncation for nonnegative a and truncation minus one for negative
+/// a (even for exact multiples, since rounding M upwards is strict).
+/// At s = floor(log2(d)), the error bound exceeds d and M fits in u64.
+/// Power-of-two divisors have a separate exact shift path.
+fn signed_reciprocal(d: u64) -> (i64, u32) {
+    debug_assert!(d > 1 && !d.is_power_of_two() && d <= i64::MAX as u64);
+    let d = u128::from(d);
+    for shift in 0..=d.ilog2() {
+        let scale = 1u128 << (64 + shift);
+        let m = scale / d + 1;
+        if m * d - scale < 2u128 << shift {
+            debug_assert!(m <= u128::from(u64::MAX));
+            return (m as i64, shift);
+        }
+    }
+    unreachable!("the largest shift always satisfies the error bound")
 }
 
 #[cfg(test)]
@@ -180,34 +280,38 @@ mod tests {
     /// machine semantics, so it can be differentially compared against the
     /// host's `/` and `%` over a far larger input space than any codegen test
     /// can cover.
-    fn model(op: BinOp, a: i64, c: i64) -> i64 {
-        if c == 1 {
-            return match op {
-                BinOp::Div => a,
-                _ => 0,
-            };
-        }
-        if c & c.wrapping_sub(1) == 0 {
-            let k = c.trailing_zeros();
-            let t = if k == 1 {
-                ((a as u64) >> 63) as i64
-            } else {
-                (((a >> (k - 1)) as u64) >> (64 - k)) as i64
-            };
-            let biased = a.wrapping_add(t);
-            return match op {
-                BinOp::Div => biased >> k,
-                _ => (biased & (c - 1)).wrapping_sub(t),
-            };
-        }
-        let (m, shift) = unsigned_reciprocal(c as u64);
-        let t = a >> 63;
-        let abs = (a ^ t).wrapping_sub(t);
-        let hi = (((abs as u64 as u128) * u128::from(m)) >> 64) as u64;
-        let quotient = ((hi >> shift) as i64 ^ t).wrapping_sub(t);
-        match op {
-            BinOp::Div => quotient,
-            _ => a.wrapping_sub(quotient.wrapping_mul(c)),
+    fn model(c: i64) -> impl Fn(BinOp, i64) -> i64 {
+        let reciprocal = (!(c as u64).is_power_of_two()).then(|| signed_reciprocal(c as u64));
+        move |op, a| {
+            if c == 1 {
+                return match op {
+                    BinOp::Div => a,
+                    _ => 0,
+                };
+            }
+            if c & c.wrapping_sub(1) == 0 {
+                let k = c.trailing_zeros();
+                let t = if k == 1 {
+                    ((a as u64) >> 63) as i64
+                } else {
+                    (((a >> (k - 1)) as u64) >> (64 - k)) as i64
+                };
+                let biased = a.wrapping_add(t);
+                return match op {
+                    BinOp::Div => biased >> k,
+                    _ => (biased & (c - 1)).wrapping_sub(t),
+                };
+            }
+            let (m, shift) = reciprocal.unwrap();
+            let high = ((i128::from(a) * i128::from(m)) >> 64) as i64;
+            let product = if m < 0 { high.wrapping_add(a) } else { high };
+            let floor = product >> shift;
+            match op {
+                BinOp::Div => floor + i64::from(a < 0),
+                _ => a
+                    .wrapping_sub((a >> 63) & c)
+                    .wrapping_sub(floor.wrapping_mul(c)),
+            }
         }
     }
 
@@ -258,10 +362,17 @@ mod tests {
             (1 << 62) - 1,
             i64::MAX,
         ]);
+        // Include large odd and even divisors across the word, especially
+        // values immediately above and below every power of two.
+        for k in 2..=62 {
+            divisors.extend([(1i64 << k) - 1, (1i64 << k) + 1]);
+        }
+        divisors.extend((1..=1024i64).map(|i| i.wrapping_mul(6364136223846793005) & i64::MAX));
         for &c in &divisors {
+            let model = model(c);
             for a in dividends(c) {
-                assert_eq!(model(BinOp::Div, a, c), a / c, "div {a} / {c}");
-                assert_eq!(model(BinOp::Rem, a, c), a % c, "rem {a} % {c}");
+                assert_eq!(model(BinOp::Div, a), a / c, "div {a} / {c}");
+                assert_eq!(model(BinOp::Rem, a), a % c, "rem {a} % {c}");
             }
         }
     }
@@ -269,8 +380,8 @@ mod tests {
     #[test]
     fn model_reciprocal_covers_the_absolute_minimum() {
         for &c in &[3, 5, 7, 17, 23, 0x10001, (1 << 62) - 1, i64::MAX] {
-            assert_eq!(model(BinOp::Div, i64::MIN, c), i64::MIN / c);
-            assert_eq!(model(BinOp::Rem, i64::MIN, c), i64::MIN % c);
+            assert_eq!(model(c)(BinOp::Div, i64::MIN), i64::MIN / c);
+            assert_eq!(model(c)(BinOp::Rem, i64::MIN), i64::MIN % c);
         }
     }
 

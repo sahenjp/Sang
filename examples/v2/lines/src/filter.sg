@@ -1,0 +1,3 @@
+fn matches(line, pattern str) bool {
+    str_find(line, pattern) >= 0
+}

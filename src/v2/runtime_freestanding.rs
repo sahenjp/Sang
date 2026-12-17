@@ -12,6 +12,13 @@ use core::ffi::{c_char, c_void};
 use core::panic::PanicInfo;
 use core::ptr;
 
+mod buffer;
+use buffer::sangc_v2_rt_buffer_len;
+use fatal_message as runtime_exit;
+mod parallel;
+mod parallel_native;
+mod string_search;
+
 const CALL_STACK_BUDGET_BYTES: i64 = 2 * 1024 * 1024;
 const STDERR_FD: i64 = 2;
 const STDOUT_FD: i64 = 1;
@@ -39,6 +46,7 @@ mod linux {
     pub const SYS_WRITE: i64 = 1;
     pub const SYS_CLOSE: i64 = 3;
     pub const SYS_MMAP: i64 = 9;
+    pub const SYS_MREMAP: i64 = 25;
     pub const SYS_MUNMAP: i64 = 11;
     pub const SYS_EXIT_GROUP: i64 = 231;
     pub const SYS_OPENAT: i64 = 257;
@@ -152,6 +160,15 @@ mod windows {
             template: Handle,
         ) -> Handle;
         pub fn CloseHandle(handle: Handle) -> Bool;
+        pub fn CreateThread(
+            attributes: *mut u8,
+            stack_size: usize,
+            entry: unsafe extern "system" fn(*mut u8) -> u32,
+            argument: *mut u8,
+            flags: u32,
+            id: *mut u32,
+        ) -> Handle;
+        pub fn WaitForSingleObject(handle: Handle, timeout: u32) -> u32;
         pub fn ExitProcess(code: u32) -> !;
         pub fn VirtualAlloc(
             address: *mut u8,
@@ -162,6 +179,11 @@ mod windows {
         pub fn VirtualFree(address: *mut u8, size: usize, free_type: u32) -> Bool;
         pub fn GetCommandLineW() -> *const u16;
         pub fn GetCurrentProcessId() -> u32;
+        pub fn GetFileSizeEx(handle: Handle, file_size: *mut i64) -> Bool;
+        pub fn GetProcessHeap() -> Handle;
+        pub fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut u8;
+        pub fn HeapReAlloc(heap: Handle, flags: u32, mem: *mut u8, bytes: usize) -> *mut u8;
+        pub fn HeapFree(heap: Handle, flags: u32, mem: *mut u8) -> Bool;
         pub fn WideCharToMultiByte(
             code_page: u32,
             flags: u32,
@@ -196,55 +218,86 @@ fn panic(_: &PanicInfo) -> ! {
 // symbols even though the runtime never uses a C library.
 #[no_mangle]
 pub unsafe extern "C" fn memcpy(dest: *mut c_void, src: *const c_void, len: usize) -> *mut c_void {
-    unsafe {
-        let dest = dest as *mut u8;
-        let src = src as *const u8;
-        let mut i = 0;
-        while i < len {
-            ptr::write_volatile(dest.add(i), ptr::read_volatile(src.add(i)));
-            i += 1;
+    if len != 0 {
+        unsafe {
+            core::arch::asm!(
+                "rep movsb",
+                inout("rdi") dest as *mut u8 => _,
+                inout("rsi") src as *const u8 => _,
+                inout("rcx") len => _,
+                options(nostack, preserves_flags)
+            );
         }
     }
-    dest as *mut c_void
+    dest
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn memmove(dest: *mut c_void, src: *const c_void, len: usize) -> *mut c_void {
-    unsafe {
-        let dest = dest as *mut u8;
-        let src = src as *const u8;
-        if (dest as usize) < (src as usize) {
-            memcpy(dest as *mut c_void, src as *const c_void, len);
-        } else {
-            let mut i = len;
-            while i != 0 {
-                i -= 1;
-                ptr::write_volatile(dest.add(i), ptr::read_volatile(src.add(i)));
-            }
+    if len == 0 || dest as usize == src as usize {
+        return dest;
+    }
+    let d = dest as usize;
+    let s = src as usize;
+    if d < s || d >= s.wrapping_add(len) {
+        unsafe {
+            core::arch::asm!(
+                "rep movsb",
+                inout("rdi") dest as *mut u8 => _,
+                inout("rsi") src as *const u8 => _,
+                inout("rcx") len => _,
+                options(nostack, preserves_flags)
+            );
+        }
+    } else {
+        unsafe {
+            core::arch::asm!(
+                "std",
+                "rep movsb",
+                "cld",
+                inout("rdi") (dest as *mut u8).add(len - 1) => _,
+                inout("rsi") (src as *const u8).add(len - 1) => _,
+                inout("rcx") len => _,
+                options(nostack)
+            );
         }
     }
-    dest as *mut c_void
+    dest
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn memset(dest: *mut c_void, byte: i32, len: usize) -> *mut c_void {
-    unsafe {
-        let dest = dest as *mut u8;
-        let mut i = 0;
-        while i < len {
-            ptr::write_volatile(dest.add(i), byte as u8);
-            i += 1;
+    if len != 0 {
+        unsafe {
+            core::arch::asm!(
+                "rep stosb",
+                inout("rdi") dest as *mut u8 => _,
+                in("al") byte as u8,
+                inout("rcx") len => _,
+                options(nostack, preserves_flags)
+            );
         }
-        dest as *mut c_void
     }
+    dest
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, len: usize) -> i32 {
+    use core::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
     unsafe {
         let a = a as *const u8;
         let b = b as *const u8;
-        let mut i = 0;
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let va = _mm_loadu_si128(a.add(i) as *const __m128i);
+            let vb = _mm_loadu_si128(b.add(i) as *const __m128i);
+            let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) as u32;
+            if mask != 0xFFFF {
+                let diff = (!mask).trailing_zeros() as usize;
+                return i32::from(*a.add(i + diff)) - i32::from(*b.add(i + diff));
+            }
+            i += 16;
+        }
         while i < len {
             let left = ptr::read_volatile(a.add(i));
             let right = ptr::read_volatile(b.add(i));
@@ -282,8 +335,8 @@ pub unsafe extern "C" fn strcmp(a: *const u8, b: *const u8) -> i32 {
     unsafe {
         let mut i = 0usize;
         loop {
-            let left = ptr::read_volatile(a.add(i));
-            let right = ptr::read_volatile(b.add(i));
+            let left = *a.add(i);
+            let right = *b.add(i);
             if left != right || left == 0 {
                 return i32::from(left) - i32::from(right);
             }
@@ -294,6 +347,7 @@ pub unsafe extern "C" fn strcmp(a: *const u8, b: *const u8) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn puts(s: *const u8) -> i32 {
+    flush_output();
     let len = cstr_len(s);
     if !os_write(STDOUT_FD, s, len) || !write_str(STDOUT_FD, "\n") {
         return -1;
@@ -313,6 +367,7 @@ pub extern "C" fn getpid() -> i32 {
     unsafe { windows::GetCurrentProcessId() as i32 }
 }
 
+#[cfg(target_os = "linux")]
 fn align_up(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
 }
@@ -364,7 +419,159 @@ fn os_free(base: *mut u8, _size: usize) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn process_heap() -> windows::Handle {
+    use core::sync::atomic::{AtomicIsize, Ordering};
+    static HEAP: AtomicIsize = AtomicIsize::new(0);
+    let heap = HEAP.load(Ordering::Relaxed);
+    if heap != 0 {
+        return heap;
+    }
+    let heap = unsafe { windows::GetProcessHeap() };
+    if heap != 0 {
+        HEAP.store(heap, Ordering::Relaxed);
+    }
+    heap
+}
+
+#[cfg(target_os = "linux")]
+const SLAB_CHUNK_SIZE: usize = 65536;
+#[cfg(target_os = "linux")]
+const SLAB_MAX_PAYLOAD: usize = 2048;
+#[cfg(target_os = "linux")]
+const SLAB_NUM_CLASSES: usize = 7;
+
+#[cfg(target_os = "linux")]
+static SLAB_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static mut SLAB_FREE_HEADS: [*mut u8; SLAB_NUM_CLASSES] = [ptr::null_mut(); SLAB_NUM_CLASSES];
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn slab_lock() {
+    use core::sync::atomic::Ordering;
+    while SLAB_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        while SLAB_LOCK.load(Ordering::Relaxed) {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn slab_unlock() {
+    use core::sync::atomic::Ordering;
+    SLAB_LOCK.store(false, Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+const fn slab_class_for_payload(size: usize) -> usize {
+    if size <= 32 {
+        0
+    } else if size <= 64 {
+        1
+    } else if size <= 128 {
+        2
+    } else if size <= 256 {
+        3
+    } else if size <= 512 {
+        4
+    } else if size <= 1024 {
+        5
+    } else {
+        6
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+const fn slab_payload_cap(class: usize) -> usize {
+    match class {
+        0 => 32,
+        1 => 64,
+        2 => 128,
+        3 => 256,
+        4 => 512,
+        5 => 1024,
+        _ => 2048,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn slab_alloc_slot(class: usize, slot_size: usize) -> *mut u8 {
+    slab_lock();
+    let head_slot = unsafe { SLAB_FREE_HEADS.as_mut_ptr().add(class) };
+    let head = unsafe { *head_slot };
+    if !head.is_null() {
+        let next = unsafe { ptr::read(head as *const *mut u8) };
+        unsafe { *head_slot = next };
+        slab_unlock();
+        return head;
+    }
+    slab_unlock();
+
+    let chunk = os_alloc(SLAB_CHUNK_SIZE);
+    if chunk.is_null() {
+        return ptr::null_mut();
+    }
+    let count = SLAB_CHUNK_SIZE / slot_size;
+    if count > 1 {
+        let first_free = unsafe { chunk.add(slot_size) };
+        let mut i = 1usize;
+        while i + 1 < count {
+            unsafe {
+                let curr = chunk.add(i * slot_size);
+                let next = chunk.add((i + 1) * slot_size);
+                ptr::write(curr as *mut *mut u8, next);
+            }
+            i += 1;
+        }
+        let last_free = unsafe { chunk.add((count - 1) * slot_size) };
+        slab_lock();
+        let head_slot = unsafe { SLAB_FREE_HEADS.as_mut_ptr().add(class) };
+        unsafe {
+            ptr::write(last_free as *mut *mut u8, *head_slot);
+            *head_slot = first_free;
+        }
+        slab_unlock();
+    }
+    chunk
+}
+
+#[cfg(target_os = "linux")]
+fn slab_free_slot(class: usize, base: *mut u8) {
+    slab_lock();
+    let head_slot = unsafe { SLAB_FREE_HEADS.as_mut_ptr().add(class) };
+    unsafe {
+        ptr::write(base as *mut *mut u8, *head_slot);
+        *head_slot = base;
+    }
+    slab_unlock();
+}
+
+#[cfg(target_os = "linux")]
 fn alloc(size: usize) -> *mut u8 {
+    if size <= SLAB_MAX_PAYLOAD {
+        let class = slab_class_for_payload(size);
+        let slot_size = slab_payload_cap(class) + 16;
+        let base = slab_alloc_slot(class, slot_size);
+        if base.is_null() {
+            return ptr::null_mut();
+        }
+        unsafe {
+            ptr::write(base as *mut usize, slot_size | 1);
+            ptr::write((base as *mut usize).add(1), size);
+            let user = base.add(16);
+            if size != 0 {
+                memset(user as *mut c_void, 0, size);
+            }
+            return user;
+        }
+    }
     if size > isize::MAX as usize - 4096 - 16 {
         return ptr::null_mut();
     }
@@ -383,6 +590,27 @@ fn alloc(size: usize) -> *mut u8 {
     unsafe { base.add(16) }
 }
 
+#[cfg(target_os = "windows")]
+fn alloc(size: usize) -> *mut u8 {
+    if size > isize::MAX as usize - 16 {
+        return ptr::null_mut();
+    }
+    let total = size + 16;
+    let heap = process_heap();
+    if heap == 0 {
+        return ptr::null_mut();
+    }
+    let base = unsafe { windows::HeapAlloc(heap, 0, total) };
+    if base.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        ptr::write(base as *mut usize, total);
+        ptr::write((base as *mut usize).add(1), size);
+        base.add(16)
+    }
+}
+
 fn allocation_base(user: *mut u8) -> (*mut u8, usize, usize) {
     unsafe {
         let base = user.sub(16);
@@ -391,30 +619,123 @@ fn allocation_base(user: *mut u8) -> (*mut u8, usize, usize) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn free(user: *mut u8) {
     if user.is_null() {
         return;
     }
     let (base, total, _) = allocation_base(user);
-    os_free(base, total);
+    if total & 1 != 0 {
+        let slot_size = total & !1;
+        let class = slab_class_for_payload(slot_size.wrapping_sub(16));
+        slab_free_slot(class, base);
+    } else {
+        os_free(base, total);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn free(user: *mut u8) {
+    if user.is_null() {
+        return;
+    }
+    let (base, _, _) = allocation_base(user);
+    let heap = process_heap();
+    if heap != 0 {
+        unsafe {
+            windows::HeapFree(heap, 0, base);
+        }
+    }
 }
 
 fn realloc(user: *mut u8, new_size: usize) -> *mut u8 {
-    let (_, _, old_size) = allocation_base(user);
-    let next = alloc(new_size);
-    if next.is_null() {
-        return ptr::null_mut();
+    let (base, total, old_size) = allocation_base(user);
+    if new_size <= old_size {
+        unsafe {
+            ptr::write((base as *mut usize).add(1), new_size);
+        }
+        return user;
     }
-    let copy = if old_size < new_size {
-        old_size
-    } else {
-        new_size
-    };
-    unsafe {
-        memcpy(next as *mut c_void, user as *const c_void, copy);
+    // These anonymous mappings are private to the producer until publication.
+    // Grow the mapping without holding a second copy of the entire input.
+    #[cfg(target_os = "linux")]
+    if total & 1 != 0 {
+        let slot_payload_cap = (total & !1).wrapping_sub(16);
+        if new_size <= slot_payload_cap {
+            unsafe {
+                ptr::write((base as *mut usize).add(1), new_size);
+                memset(user.add(old_size) as *mut c_void, 0, new_size - old_size);
+            }
+            return user;
+        }
+    } else if new_size <= isize::MAX as usize - 4096 - 16 {
+        if new_size + 16 <= total {
+            unsafe {
+                ptr::write((base as *mut usize).add(1), new_size);
+            }
+            return user;
+        }
+        let next_total = align_up(new_size + 16, 4096);
+        const MREMAP_MAYMOVE: i64 = 1;
+        let addr = unsafe {
+            linux::syscall6(
+                linux::SYS_MREMAP,
+                base as i64,
+                total as i64,
+                next_total as i64,
+                MREMAP_MAYMOVE,
+                0,
+                0,
+            )
+        };
+        if addr > 0 {
+            let header = addr as *mut usize;
+            unsafe {
+                header.write(next_total);
+                header.add(1).write(new_size);
+                return header.add(2).cast();
+            }
+        }
     }
-    free(user);
-    next
+    #[cfg(target_os = "windows")]
+    {
+        let _ = total;
+        if new_size > isize::MAX as usize - 16 {
+            return ptr::null_mut();
+        }
+        let next_total = new_size + 16;
+        let heap = process_heap();
+        if heap == 0 {
+            return ptr::null_mut();
+        }
+        let next_base = unsafe { windows::HeapReAlloc(heap, 0, base, next_total) };
+        if next_base.is_null() {
+            return ptr::null_mut();
+        }
+        let header = next_base as *mut usize;
+        unsafe {
+            header.write(next_total);
+            header.add(1).write(new_size);
+            return header.add(2).cast();
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let next = alloc(new_size);
+        if next.is_null() {
+            return ptr::null_mut();
+        }
+        let copy = if old_size < new_size {
+            old_size
+        } else {
+            new_size
+        };
+        unsafe {
+            memcpy(next as *mut c_void, user as *const c_void, copy);
+        }
+        free(user);
+        next
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -473,6 +794,16 @@ fn write_i64(fd: i64, value: i64) {
 }
 
 fn fatal_message(message: &str) -> ! {
+    // Parallel jobs share no mutable runtime state. On concurrent faults
+    // exactly one reports the error, flushes pending bytes and exits.
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static EXITING: AtomicBool = AtomicBool::new(false);
+    if EXITING.swap(true, Ordering::Relaxed) {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    let _ = try_flush_output();
     let _ = write_str(STDERR_FD, "sang runtime error: ");
     let _ = write_str(STDERR_FD, message);
     let _ = write_str(STDERR_FD, "\n");
@@ -495,13 +826,27 @@ fn exit_process(code: i64) -> ! {
 }
 
 fn cstr_len(s: *const u8) -> usize {
-    let mut len = 0usize;
+    use core::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_load_si128, _mm_movemask_epi8, _mm_setzero_si128,
+    };
     unsafe {
-        while ptr::read_volatile(s.add(len)) != 0 {
-            len += 1;
+        let mut p = s;
+        while (p as usize) & 15 != 0 {
+            if *p == 0 {
+                return p as usize - s as usize;
+            }
+            p = p.add(1);
+        }
+        let zero = _mm_setzero_si128();
+        loop {
+            let v = _mm_load_si128(p as *const __m128i);
+            let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) as u32;
+            if mask != 0 {
+                return (p as usize - s as usize) + mask.trailing_zeros() as usize;
+            }
+            p = p.add(16);
         }
     }
-    len
 }
 
 unsafe fn cstr_bytes<'a>(s: *const u8) -> &'a [u8] {
@@ -676,17 +1021,43 @@ pub extern "C" fn sangc_v2_rt_arg_at(index: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn sangc_v2_rt_str_count_byte(s: *const u8, byte: i64) -> i64 {
+    use core::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_load_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        _mm_setzero_si128,
+    };
+    let target = byte as u8;
+    if target == 0 {
+        return 0;
+    }
     let mut count = 0i64;
     unsafe {
-        let mut cursor = s;
-        while ptr::read_volatile(cursor) != 0 {
-            if ptr::read_volatile(cursor) == byte as u8 {
+        let mut p = s;
+        while (p as usize) & 15 != 0 {
+            let b = *p;
+            if b == 0 {
+                return count;
+            }
+            if b == target {
                 count += 1;
             }
-            cursor = cursor.add(1);
+            p = p.add(1);
+        }
+        let zero = _mm_setzero_si128();
+        let needle = _mm_set1_epi8(target as i8);
+        loop {
+            let v = _mm_load_si128(p as *const __m128i);
+            let nul_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) as u32;
+            let eq_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, needle)) as u32;
+            if nul_mask != 0 {
+                let first_nul = nul_mask.trailing_zeros();
+                let valid_mask = (1u32 << first_nul) - 1;
+                count += (eq_mask & valid_mask).count_ones() as i64;
+                return count;
+            }
+            count += eq_mask.count_ones() as i64;
+            p = p.add(16);
         }
     }
-    count
 }
 
 fn keep_string(data: *mut u8) -> *mut u8 {
@@ -758,9 +1129,29 @@ pub extern "C" fn sangc_v2_rt_str_reset(mark: i64) -> i64 {
     unsafe {
         while STRING_COUNT > mark as usize {
             STRING_COUNT -= 1;
-            free(ptr::read(STRINGS.add(STRING_COUNT)));
+            release_string(ptr::read(STRINGS.add(STRING_COUNT)));
         }
         0
+    }
+}
+
+// A line-oriented program often discards several short strings at each
+// iteration. Reuse at most 64 KiB of released pages on the calling thread.
+// Kept roots never enter this cache. Each producer writes every visible byte
+// and its own NUL terminator before exposing storage to Sang.
+const SMALL_STRING_BYTES: usize = 4096 - 16;
+const CACHED_PAGES: usize = 16;
+static mut RELEASED: [*mut u8; CACHED_PAGES] = [ptr::null_mut(); CACHED_PAGES];
+static mut RELEASED_COUNT: usize = 0;
+
+fn release_string(data: *mut u8) {
+    unsafe {
+        if RELEASED_COUNT < CACHED_PAGES && allocation_base(data).2 == SMALL_STRING_BYTES {
+            RELEASED[RELEASED_COUNT] = data;
+            RELEASED_COUNT += 1;
+        } else {
+            free(data);
+        }
     }
 }
 
@@ -768,7 +1159,22 @@ fn string_alloc(len: usize) -> *mut u8 {
     if len == usize::MAX || len >= i64::MAX as usize {
         simple_error("string too long");
     }
-    let data = alloc(len + 1);
+    let data = if len >= SMALL_STRING_BYTES {
+        alloc(len + 1)
+    } else {
+        unsafe {
+            if RELEASED_COUNT == 0 {
+                alloc(SMALL_STRING_BYTES)
+            } else {
+                RELEASED_COUNT -= 1;
+                // Only release_string grows the count, up to CACHED_PAGES.
+                ptr::addr_of!(RELEASED)
+                    .cast::<*mut u8>()
+                    .add(RELEASED_COUNT)
+                    .read()
+            }
+        }
+    };
     if data.is_null() {
         simple_error("string allocation failed");
     }
@@ -783,17 +1189,21 @@ pub extern "C" fn sangc_v2_rt_str_len(s: *const u8) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn sangc_v2_rt_str_byte_at(s: *const u8, idx: i64) -> i64 {
-    if idx < 0 || idx as usize >= cstr_len(s) {
+    if idx < 0 {
         simple_error("str_byte_at index out of bounds");
     }
-    unsafe { i64::from(ptr::read_volatile(s.add(idx as usize))) }
+    let target = idx as usize;
+    if contains_nul(s, target + 1) {
+        simple_error("str_byte_at index out of bounds");
+    }
+    unsafe { i64::from(*s.add(target)) }
 }
 
 #[no_mangle]
 pub extern "C" fn sangc_v2_rt_int_to_str(n: i64) -> *mut u8 {
-    let data = string_alloc(20);
     let mut buf = [0u8; 32];
     let len = format_i64(n, &mut buf);
+    let data = string_alloc(len);
     unsafe {
         memcpy(data as *mut c_void, buf.as_ptr() as *const c_void, len);
     }
@@ -802,11 +1212,10 @@ pub extern "C" fn sangc_v2_rt_int_to_str(n: i64) -> *mut u8 {
 
 #[no_mangle]
 pub extern "C" fn sangc_v2_rt_str_eq(a: *const u8, b: *const u8) -> i64 {
-    unsafe {
-        let left = cstr_bytes(a);
-        let right = cstr_bytes(b);
-        i64::from(left == right)
+    if a == b {
+        return 1;
     }
+    i64::from(unsafe { strcmp(a, b) } == 0)
 }
 
 #[no_mangle]
@@ -960,12 +1369,47 @@ fn len_wide(mut text: *const u16) -> usize {
 }
 
 #[cfg(target_os = "windows")]
-fn os_open_read(path: *const u8) -> i64 {
+fn with_wide_path<T>(path: *const u8, f: impl FnOnce(*const u16) -> T) -> Option<T> {
+    let len = cstr_len(path);
+    if len > i32::MAX as usize {
+        return None;
+    }
+    if len == 0 {
+        let empty = [0u16; 1];
+        return Some(f(empty.as_ptr()));
+    }
+    let mut stack_buf = [0u16; 512];
+    if len < stack_buf.len() {
+        let written = unsafe {
+            windows::MultiByteToWideChar(
+                windows::CP_UTF8,
+                windows::MB_ERR_INVALID_CHARS,
+                path,
+                len as i32,
+                stack_buf.as_mut_ptr(),
+                (stack_buf.len() - 1) as i32,
+            )
+        };
+        if written <= 0 || written as usize >= stack_buf.len() {
+            return None;
+        }
+        unsafe {
+            *stack_buf.as_mut_ptr().add(written as usize) = 0;
+        }
+        return Some(f(stack_buf.as_ptr()));
+    }
     let wide = utf8_to_wide(path);
     if wide.is_null() {
-        return windows::INVALID_HANDLE_VALUE as i64;
+        return None;
     }
-    let handle = unsafe {
+    let result = f(wide);
+    free(wide as *mut u8);
+    Some(result)
+}
+
+#[cfg(target_os = "windows")]
+fn os_open_read(path: *const u8) -> i64 {
+    with_wide_path(path, |wide| unsafe {
         windows::CreateFileW(
             wide,
             windows::GENERIC_READ,
@@ -975,18 +1419,13 @@ fn os_open_read(path: *const u8) -> i64 {
             windows::FILE_ATTRIBUTE_NORMAL,
             0,
         ) as i64
-    };
-    free(wide as *mut u8);
-    handle
+    })
+    .unwrap_or(windows::INVALID_HANDLE_VALUE as i64)
 }
 
 #[cfg(target_os = "windows")]
 fn os_open_write(path: *const u8) -> i64 {
-    let wide = utf8_to_wide(path);
-    if wide.is_null() {
-        return windows::INVALID_HANDLE_VALUE as i64;
-    }
-    let handle = unsafe {
+    with_wide_path(path, |wide| unsafe {
         windows::CreateFileW(
             wide,
             windows::GENERIC_WRITE,
@@ -996,9 +1435,8 @@ fn os_open_write(path: *const u8) -> i64 {
             windows::FILE_ATTRIBUTE_NORMAL,
             0,
         ) as i64
-    };
-    free(wide as *mut u8);
-    handle
+    })
+    .unwrap_or(windows::INVALID_HANDLE_VALUE as i64)
 }
 
 #[cfg(target_os = "windows")]
@@ -1028,12 +1466,25 @@ fn os_read(fd: i64, data: *mut u8, len: usize) -> i64 {
 }
 
 fn contains_nul(data: *const u8, len: usize) -> bool {
-    let mut i = 0;
-    while i < len {
-        if unsafe { ptr::read_volatile(data.add(i)) } == 0 {
-            return true;
+    use core::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_setzero_si128,
+    };
+    unsafe {
+        let mut i = 0usize;
+        let zero = _mm_setzero_si128();
+        while i + 16 <= len {
+            let v = _mm_loadu_si128(data.add(i) as *const __m128i);
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) != 0 {
+                return true;
+            }
+            i += 16;
         }
-        i += 1;
+        while i < len {
+            if *data.add(i) == 0 {
+                return true;
+            }
+            i += 1;
+        }
     }
     false
 }
@@ -1045,6 +1496,19 @@ pub extern "C" fn sangc_v2_rt_read_file(path: *const u8, out: *mut i64) {
     let valid = os_valid_fd(fd);
     if valid {
         let mut capacity = 4096usize;
+        #[cfg(target_os = "windows")]
+        {
+            let mut file_size = 0i64;
+            if unsafe { windows::GetFileSizeEx(fd as isize, &mut file_size) } != 0 && file_size > 0
+            {
+                let size = file_size as usize;
+                if size >= i64::MAX as usize - 1 {
+                    os_close(fd);
+                    simple_error("string too long");
+                }
+                capacity = size + 1;
+            }
+        }
         let mut len = 0usize;
         let mut data = alloc(capacity + 1);
         if data.is_null() {
@@ -1139,18 +1603,25 @@ fn os_write_file(fd: i64, mut data: *const u8, mut len: usize) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn os_read_stdin(byte: *mut u8) -> i64 {
-    unsafe { linux::syscall3(linux::SYS_READ, STDIN_FD, byte as i64, 1) }
+fn os_read_stdin(data: *mut u8) -> i64 {
+    loop {
+        let n = os_read(STDIN_FD, data, IO_CAPACITY);
+        if n != -4 {
+            // EINTR
+            return n;
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
-fn os_read_stdin(byte: *mut u8) -> i64 {
+fn os_read_stdin(data: *mut u8) -> i64 {
     let handle = unsafe { windows::GetStdHandle(windows::STD_INPUT_HANDLE) };
     if handle == 0 || handle == windows::INVALID_HANDLE_VALUE {
         return -1;
     }
     let mut read = 0u32;
-    let ok = unsafe { windows::ReadFile(handle, byte, 1, &mut read, ptr::null_mut()) };
+    let ok =
+        unsafe { windows::ReadFile(handle, data, IO_CAPACITY as u32, &mut read, ptr::null_mut()) };
     if ok != 0 {
         read as i64
     } else if unsafe { windows::GetLastError() } == windows::ERROR_BROKEN_PIPE {
@@ -1160,31 +1631,226 @@ fn os_read_stdin(byte: *mut u8) -> i64 {
     }
 }
 
+// Only the calling thread can perform I/O. During a parallel reduction it
+// cannot touch the buffers, except through the one winning fatal_message.
+// Drain output on line boundaries, before blocking for input, before other
+// output and on exit.
+const IO_CAPACITY: usize = 65536;
+static mut INPUT: [u8; IO_CAPACITY] = [0; IO_CAPACITY];
+static mut INPUT_POS: usize = 0;
+static mut INPUT_END: usize = 0;
+static mut OUTPUT: [u8; IO_CAPACITY] = [0; IO_CAPACITY];
+static mut OUTPUT_LEN: usize = 0;
+
+fn flush_output() {
+    if !try_flush_output() {
+        simple_error("stdout write failed");
+    }
+}
+
+fn try_flush_output() -> bool {
+    unsafe {
+        let len = OUTPUT_LEN;
+        // Clear before reporting errors so the diagnostic cannot retry a partial write.
+        OUTPUT_LEN = 0;
+        len == 0 || os_write(STDOUT_FD, ptr::addr_of!(OUTPUT).cast(), len)
+    }
+}
+
+fn input_ready() -> Result<bool, &'static [u8]> {
+    unsafe {
+        if INPUT_POS == INPUT_END {
+            flush_output();
+            let n = os_read_stdin(ptr::addr_of_mut!(INPUT).cast());
+            if n < 0 {
+                return Err(b"stdin read failed\0");
+            }
+            INPUT_POS = 0;
+            INPUT_END = n as usize;
+        }
+        Ok(INPUT_POS < INPUT_END)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn sangc_v2_rt_read_byte() -> i64 {
-    let mut byte = 0u8;
-    let result = os_read_stdin(&mut byte);
-    if result < 0 {
-        simple_error("stdin read failed");
+    if !input_ready().unwrap_or_else(|_| simple_error("stdin read failed")) {
+        return -1;
     }
-    if result == 0 {
-        -1
-    } else {
+    // The OS returns at most IO_CAPACITY bytes per successful refill.
+    unsafe {
+        let byte = ptr::addr_of!(INPUT).cast::<u8>().add(INPUT_POS).read();
+        INPUT_POS += 1;
         i64::from(byte)
     }
+}
+
+// Keep LF when present, so an empty string means EOF. If a NUL makes a
+// line unrepresentable, consume through its delimiter before returning Err.
+fn read_line() -> Result<i64, &'static [u8]> {
+    let mut capacity = SMALL_STRING_BYTES - 1;
+    let mut line = string_alloc(capacity);
+    let mut len = 0;
+    let mut nul = false;
+    loop {
+        match input_ready() {
+            Ok(false) => break,
+            Err(e) => {
+                release_string(line);
+                return Err(e);
+            }
+            Ok(true) => {}
+        }
+        // Only this thread consumes input. Scan the current refill once,
+        // leaving bytes following the first LF for the next byte or line.
+        unsafe {
+            use core::arch::x86_64::{
+                __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+                _mm_setzero_si128,
+            };
+            let input = ptr::addr_of!(INPUT).cast::<u8>();
+            let start = INPUT_POS;
+            let zero = _mm_setzero_si128();
+            let lf = _mm_set1_epi8(b'\n' as i8);
+            let mut found_lf = false;
+            while INPUT_POS + 16 <= INPUT_END {
+                let v = _mm_loadu_si128(input.add(INPUT_POS) as *const __m128i);
+                let nul_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) as u32;
+                let lf_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, lf)) as u32;
+                if lf_mask != 0 {
+                    let first_lf = lf_mask.trailing_zeros();
+                    let before_lf = (1u32 << first_lf) - 1;
+                    if (nul_mask & before_lf) != 0 {
+                        nul = true;
+                    }
+                    INPUT_POS += first_lf as usize + 1;
+                    found_lf = true;
+                    break;
+                }
+                if nul_mask != 0 {
+                    nul = true;
+                }
+                INPUT_POS += 16;
+            }
+            if !found_lf {
+                while INPUT_POS < INPUT_END {
+                    let byte = input.add(INPUT_POS).read();
+                    INPUT_POS += 1;
+                    nul |= byte == 0;
+                    if byte == b'\n' {
+                        break;
+                    }
+                }
+            }
+            if !nul {
+                let chunk = INPUT_POS - start;
+                if len + chunk > capacity {
+                    capacity = (capacity * 2).max(len + chunk);
+                    if capacity >= i64::MAX as usize {
+                        simple_error("string too long");
+                    }
+                    line = realloc(line, capacity + 1);
+                    if line.is_null() {
+                        simple_error("string allocation failed");
+                    }
+                }
+                ptr::copy_nonoverlapping(input.add(start), line.add(len), chunk);
+                len += chunk;
+            }
+            // input_ready() guaranteed at least one byte in this refill.
+            if input.add(INPUT_POS - 1).read() == b'\n' {
+                break;
+            }
+        }
+    }
+    if nul {
+        release_string(line);
+        return Err(b"line contains NUL\0");
+    }
+    unsafe { line.add(len).write(0) };
+    Ok(keep_string(line) as i64)
+}
+
+#[no_mangle]
+pub extern "C" fn sangc_v2_rt_read_line(out: *mut i64) {
+    unsafe { write_result(out, read_line()) };
 }
 
 #[no_mangle]
 pub extern "C" fn sangc_v2_rt_write_byte(value: i64) -> i64 {
     let byte = value as u8;
-    let bytes = [byte];
-    if !write_bytes(STDOUT_FD, &bytes) {
-        simple_error("stdout write failed");
+    unsafe {
+        // A full buffer is drained before returning to the caller.
+        ptr::write(ptr::addr_of_mut!(OUTPUT).cast::<u8>().add(OUTPUT_LEN), byte);
+        OUTPUT_LEN += 1;
+        if OUTPUT_LEN == IO_CAPACITY || byte == b'\n' {
+            flush_output();
+        }
     }
     i64::from(byte)
 }
 
+fn write_output_bytes(data: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    unsafe {
+        if OUTPUT_LEN + len <= IO_CAPACITY {
+            ptr::copy_nonoverlapping(
+                data,
+                ptr::addr_of_mut!(OUTPUT).cast::<u8>().add(OUTPUT_LEN),
+                len,
+            );
+            OUTPUT_LEN += len;
+        } else {
+            flush_output();
+            if len < IO_CAPACITY {
+                ptr::copy_nonoverlapping(data, ptr::addr_of_mut!(OUTPUT).cast::<u8>(), len);
+                OUTPUT_LEN = len;
+            } else if !os_write(STDOUT_FD, data, len) {
+                simple_error("stdout write failed");
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sangc_v2_rt_print(s: *const u8) -> i64 {
+    let len = cstr_len(s);
+    write_output_bytes(s, len);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn sangc_v2_rt_println(s: *const u8) -> i64 {
+    let len = cstr_len(s);
+    write_output_bytes(s, len);
+    write_output_bytes(b"\n".as_ptr(), 1);
+    flush_output();
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn sangc_v2_rt_eprintln(s: *const u8) -> i64 {
+    flush_output();
+    let len = cstr_len(s);
+    if !os_write(STDERR_FD, s, len) || !write_str(STDERR_FD, "\n") {
+        simple_error("stderr write failed");
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn sangc_v2_rt_exit(code: i64) -> i64 {
+    flush_output();
+    if !(0..=255).contains(&code) {
+        simple_error("exit code out of range");
+    }
+    exit_process(code)
+}
+
 fn missing_integer_argument(index: i64) -> ! {
+    flush_output();
     let _ = write_str(STDERR_FD, "sang runtime error: missing integer argument ");
     write_i64(STDERR_FD, index);
     let _ = write_str(STDERR_FD, "\n");
@@ -1192,6 +1858,7 @@ fn missing_integer_argument(index: i64) -> ! {
 }
 
 fn invalid_integer_argument(index: i64) -> ! {
+    flush_output();
     let _ = write_str(STDERR_FD, "sang runtime error: invalid integer argument ");
     write_i64(STDERR_FD, index);
     let _ = write_str(STDERR_FD, "\n");
@@ -1210,69 +1877,6 @@ pub extern "C" fn sangc_v2_rt_arg(index: i64) -> i64 {
         let text = *ARGV.offset((index + 1) as isize);
         parse_i64_bytes(cstr_bytes(text)).unwrap_or_else(|| invalid_integer_argument(index))
     }
-}
-
-const BUFFER_HEADER: usize = 8;
-
-#[no_mangle]
-pub extern "C" fn sangc_v2_rt_buffer_alloc(len: i64, fill: i64) -> i64 {
-    if len < 0 || len as u64 > (usize::MAX - BUFFER_HEADER) as u64 / 8 {
-        simple_error("invalid buffer size");
-    }
-    let size = BUFFER_HEADER + len as usize * 8;
-    let buffer = alloc(size) as *mut i64;
-    if buffer.is_null() {
-        simple_error("buffer allocation failed");
-    }
-    unsafe {
-        ptr::write(buffer, len);
-        let mut i = 0i64;
-        while i < len {
-            ptr::write(buffer.add(1).offset(i as isize), fill);
-            i += 1;
-        }
-    }
-    buffer as i64
-}
-
-fn check_buffer(buffer: i64) -> *mut i64 {
-    if buffer == 0 {
-        simple_error("null buffer");
-    }
-    buffer as *mut i64
-}
-
-#[no_mangle]
-pub extern "C" fn sangc_v2_rt_buffer_len(buffer: i64) -> i64 {
-    unsafe { ptr::read(check_buffer(buffer)) }
-}
-
-fn check_index(buffer: *mut i64, index: i64) {
-    let len = unsafe { ptr::read(buffer) };
-    if index < 0 || index >= len {
-        simple_error("index out of bounds");
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn sangc_v2_rt_buffer_load(buffer: i64, index: i64) -> i64 {
-    let buffer = check_buffer(buffer);
-    check_index(buffer, index);
-    unsafe { ptr::read(buffer.add(1).offset(index as isize)) }
-}
-
-#[no_mangle]
-pub extern "C" fn sangc_v2_rt_buffer_store(buffer: i64, index: i64, value: i64) {
-    let buffer = check_buffer(buffer);
-    check_index(buffer, index);
-    unsafe {
-        ptr::write(buffer.add(1).offset(index as isize), value);
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn sangc_v2_rt_buffer_free(buffer: i64) {
-    free(check_buffer(buffer) as *mut u8);
 }
 
 #[cfg(target_os = "linux")]
@@ -1460,6 +2064,7 @@ unsafe fn run_program(argc: i64, argv: *const *const u8) -> ! {
         ARGC = argc;
         ARGV = argv;
         let result = sang_v2_main(CALL_STACK_BUDGET_BYTES);
+        flush_output();
         sangc_v2_rt_str_reset(0);
         if !STRINGS.is_null() {
             free(STRINGS as *mut u8);

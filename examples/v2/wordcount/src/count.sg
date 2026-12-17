@@ -1,0 +1,52 @@
+struct Counts {
+    lines i64
+    words i64
+    bytes i64
+}
+
+fn whitespace(b i64) bool {
+    b == 32 || b >= 9 && b <= 13
+}
+
+fn count(text str, stream bool) Counts {
+    let size = str_len(text);
+    mut lines = 0;
+    mut words = 0;
+    mut bytes = 0;
+    mut inside = false;
+    mut next = if stream {
+        read_byte()
+    } else {
+        -1
+    };
+    while !stream && bytes < size || next >= 0 {
+        let b = if stream {
+            next
+        } else {
+            str_byte_at(text, bytes)
+        };
+        if b == 10 {
+            lines += 1;
+        };
+        let word = !whitespace(b);
+        if word && !inside {
+            words += 1;
+        };
+        inside = word;
+        bytes += 1;
+        if stream {
+            next = read_byte();
+        }
+    }
+    Counts {
+        lines: lines,
+        words: words,
+        bytes: bytes
+    }
+}
+
+fn render(c Counts) str {
+    let first = str_concat(int_to_str(c.lines), " ");
+    let second = str_concat(int_to_str(c.words), " ");
+    str_concat(first, str_concat(second, int_to_str(c.bytes)))
+}

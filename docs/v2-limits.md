@@ -6,14 +6,17 @@ limits, not language stability promises.
 
 ## Input limits
 
-Whole-program parsing accepts at most:
+The parser applies these limits to each source file, including imports.
 
-- 1 MiB of UTF-8 input bytes;
-- 1024 non-trivia tokens;
+- 1 MiB of UTF-8 input bytes
+- 16,384 non-trivia tokens in total
+- 1,024 non-trivia tokens per top-level declaration
 - 256 levels of expression nesting.
 
 Whitespace and comments are trivia and do not count toward the token limit.
-They still count toward the byte limit.
+They still count toward the byte limit. Both token budgets reserve space for
+semicolons the formatter inserts. Split a large function into helpers when
+it reaches the declaration limit.
 
 Replacement expressions passed to `v2 patch` are smaller inputs with their own
 limits:
@@ -133,11 +136,16 @@ of the current implementation surface.
 
 ## Buffer ownership, slices, and cleanup
 
-`buffer(length, fill)` is the only allocation operation and must directly
+`buffer(length, fill)` creates a buffer owner and must directly
 initialize a `let` or `mut` binding. Negative lengths and allocation-size
 overflow are runtime `invalid buffer size` diagnostics. Allocation failure is a
 runtime `buffer allocation failed` diagnostic. Storage is zero-initialized and
 then filled when `fill` is nonzero.
+
+A mutable owner can grow through `push`, which may reallocate storage.
+`pop` and `clear` shrink the logical length. Capacity never grants access
+to removed elements. A bounds proof must remain valid at the access, including
+after any intervening length changes. Unproven accesses keep runtime checks.
 
 The owner restrictions are deliberate:
 

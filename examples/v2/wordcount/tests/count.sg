@@ -1,0 +1,16 @@
+import "../src/count.sg"
+fn test_empty() bool {
+    str_eq(render(count("", false)), "0 0 0")
+}
+
+fn test_whitespace() bool {
+    str_eq(render(count("  alpha  beta   ", false)), "0 2 16")
+}
+
+fn test_utf8() bool {
+    str_eq(render(count("東京 大阪", false)), "0 2 13")
+}
+
+fn test_whitespace_boundaries() bool {
+    !whitespace(8) && whitespace(9) && whitespace(10) && whitespace(13) && !whitespace(14)
+}

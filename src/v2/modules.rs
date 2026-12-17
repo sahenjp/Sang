@@ -6,6 +6,23 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// A candidate patch shadows one canonical path, including when a different
+/// entry point loads it transitively. Resolve imports and report errors using
+/// the original module location, never the private staging directory.
+pub(super) struct Overlay {
+    pub target: PathBuf,
+    pub staged: PathBuf,
+}
+
+pub(super) fn read_entry(file: &str, overlay: Option<&Overlay>) -> std::io::Result<String> {
+    if let Some(overlay) = overlay {
+        if fs::canonicalize(file)? == overlay.target {
+            return fs::read_to_string(&overlay.staged);
+        }
+    }
+    fs::read_to_string(file)
+}
+
 pub(super) struct Project {
     pub source: String,
     pub revision: String,
@@ -61,6 +78,30 @@ pub(super) fn load(file: &str, text: String) -> Result<Project, Diagnostic> {
 }
 
 pub(super) fn load_for_build(file: &str, text: String, debug: bool) -> Result<Project, Diagnostic> {
+    load_sources(file, text, debug, true, None)
+}
+
+/// A module is editable and checkable without an executable entry point.
+pub(super) fn load_module(file: &str, text: String) -> Result<Project, Diagnostic> {
+    load_sources(file, text, false, false, None)
+}
+
+pub(super) fn load_candidate(
+    file: &str,
+    text: String,
+    overlay: &Overlay,
+    require_main: bool,
+) -> Result<Project, Diagnostic> {
+    load_sources(file, text, false, require_main, Some(overlay))
+}
+
+fn load_sources(
+    file: &str,
+    text: String,
+    debug: bool,
+    require_main: bool,
+    overlay: Option<&Overlay>,
+) -> Result<Project, Diagnostic> {
     let (entry, cst) = Source {
         path: file.into(),
         text,
@@ -109,7 +150,10 @@ pub(super) fn load_for_build(file: &str, text: String, debug: bool) -> Result<Pr
             }
             continue;
         }
-        let text = fs::read_to_string(&path).map_err(read_error)?;
+        let read_path = overlay
+            .filter(|candidate| candidate.target == path)
+            .map_or(&path, |candidate| &candidate.staged);
+        let text = fs::read_to_string(read_path).map_err(read_error)?;
         let last = &modules.last().unwrap().source;
         // Reserve a distinct position for EOF in each file.
         let base = last.base + last.text.len() + 1;
@@ -125,7 +169,7 @@ pub(super) fn load_for_build(file: &str, text: String, debug: bool) -> Result<Pr
         let index = modules.partition_point(|module| module.source.base <= offset) - 1;
         modules[index].source.diagnostic(error)
     };
-    let hir = hir::lower_modules(&programs).map_err(diagnose)?;
+    let hir = hir::lower_modules(&programs, require_main).map_err(diagnose)?;
     let mir = mir::build_with_debug(&hir, debug).map_err(diagnose)?;
     let mut debug_sources = Vec::new();
     if debug {

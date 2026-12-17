@@ -18,7 +18,44 @@ fn main() i64 { add(20, 22) }
 
 That program prints `42`.
 
-## Quickstart
+## Start a project
+
+With a compiler built from this checkout on your PATH, run these commands
+in a directory where `hello` does not exist.
+
+```sh
+sangc new hello
+cd hello
+sangc run -- Ada          # Hello, Ada
+sangc fmt --check
+sangc check --all         # compile the app and test modules without running them
+sangc test --list         # show test names without executing them
+sangc test                # 2 passed, 0 failed
+sangc build
+./target/app Ada          # Hello, Ada
+```
+
+Edit `src/greeting.sg` to change the greeting. The application and tests
+import the same function. See the [project guide](docs/projects.md) for
+formatting, test discovery, JSON output and edits validated against the full
+test suite. Try [wordcount](examples/v2/wordcount) for byte streams or
+[stats](examples/v2/stats) for line input, growable buffers and parallel sums.
+
+### Parallel reductions
+
+```sg
+fn square(x i64) i64 { x * x }
+
+fn main() i64 { par_sum(0, 10, 4, square) }
+```
+
+This prints `285`. The caller and up to three additional workers share the
+range. Use `par_sum_by(xs, 4, square)` to process values from a buffer.
+The compiler checks the callback and all its direct callees before running
+them. See [parallel sums](docs/v2.md#parallel-sums) and the
+[comparison driver](bench/parallel/README.md).
+
+## Build from source
 
 Install stable Rust with Cargo. Building the compiler compiles its embedded
 runtime for `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-gnu`, so those two
@@ -29,6 +66,7 @@ Run these from the repository root.
 ```sh
 rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-gnu
 cargo build --release
+export PATH="$PWD/target/release:$PATH"
 cargo run --release -- v2 run examples/v2/answer.sg          # JIT, prints 42
 cargo run --release -- v2 check examples/v2/answer.sg        # type check and compile check
 cargo run --release -- v2 build examples/v2/dot_product.sg -o dot
@@ -37,8 +75,9 @@ cargo run --release -- v2 build examples/v2/higher_order.sg -o higher_order.exe
 cargo test --locked
 ```
 
-`build` writes a native executable whose `main` returns the program's `i64`
-result; runtime failures print a diagnostic and exit with status 1. An output
+By default an executable prints the integer result of `main` and exits with
+status 0. Use `println` for explicit output and `exit` for a process status.
+Runtime failures print a diagnostic and exit with status 1. An output
 name ending in `.exe` selects a Windows x64 console PE. Any other name selects
 an x86-64 Linux ELF unless `--target linux-x86_64` or
 `--target windows-x86_64` explicitly overrides the inference. `check` is quiet
@@ -50,8 +89,8 @@ to include DWARF line tables for Sang sources and imports. Use
 `addr2line -e app ADDRESS` with a linked code address. Debug builds skip MIR
 optimization passes and disable Cranelift optimization to preserve statement
 locations; this keeps breakpoints and unmapped machine-code ranges accurate, but
-debug executables are larger and slower than default optimized builds. Local
-variable information is not emitted. DWARF output is not implemented for
+debug executables are larger and slower than default optimized builds.
+Debug builds include local variable metadata for supported bindings. DWARF output is not implemented for
 `windows-x86_64`; combining `-g` with that target is a compile error rather
 than silently dropping debug information.
 
@@ -68,8 +107,9 @@ division and remainder are checked.
 
 ### Structural editing for agents
 
-`v2 inspect FILE` prints a deterministic content revision and one line per
-expression, each with a structural ID rather than a byte offset:
+`v2 inspect FILE` prints a revision, declaration and body spans, and
+expressions with structural IDs. Add `--fn NAME` to focus on one function.
+Here is an excerpt from the two-function example.
 
 ```text
 revision: 995a8ce48505e9eb
@@ -83,8 +123,8 @@ expr main:tail.arg1 type=i64 kind=int span=56..58 text=22
 
 `v2 patch FILE ID REV EXPR` replaces exactly that expression, re-parses,
 type-checks, lowers and compile-checks the whole candidate, then prints it. The
-input file is never modified, stale revisions and type errors are rejected with
-empty stdout, and formatting or comments do not change IDs. An edit is one
+input file changes only with `--write`. The compiler rejects stale revisions
+and type errors. Formatting and comments do not change IDs. An edit is one
 expression instead of one rewrite of the file.
 
 ```sh
@@ -300,17 +340,13 @@ Three optimizations landed after the table above. Each one is a pattern match
 with a stated limit, and each keeps the slower general path for whatever it does
 not match, so none of them is a blanket guarantee about generated code.
 
-**Checked numeric lowering.** A buffer read, write or `len` keeps the runtime's
-exact condition — non-null pointer, then `0 <= index < len` — but applies it
-inline and performs the raw access itself; a failure branches to the unchanged
-runtime helper on a cold path, so every diagnostic and exit status is preserved.
-Signed division and remainder by a known positive constant are strength-reduced
-instead of leaving an `idiv`: a power of two becomes a bias-and-shift, anything
-else divides the absolute value by an unsigned reciprocal that is exact over the
-whole `[0, 2^63]` range. A positive constant cannot trap, and the checked
-division blocks in the MIR already routed the trapping operands away, so the
-runtime diagnostics still come from the checks that run first. A zero, negative
-or run-time divisor keeps the trapping `sdiv`/`srem` and its diagnostic.
+**Checked numeric lowering.** The compiler can prove a buffer access safe
+when it knows the allocation length and the full range of the index. Otherwise
+it checks accesses inline and routes failures to the runtime diagnostic.
+For division and remainder by positive constants, powers of two use shifts
+or masks and other divisors use a multiply-high and shift. The compiler
+omits sign correction when it proves the dividend nonnegative. Checked MIR
+preserves zero-divisor and overflow diagnostics at the original operation.
 
 **Affine loop reduction.** After inlining, a zero-based counted loop whose body
 is a pure wrapping update `acc = acc + a*i + b` is replaced by the closed form
@@ -382,13 +418,14 @@ checks every implementation against a Python oracle before timing it.
 - Scalars are `i64`, `bool` and `f64`; `str` values are immutable byte
   sequences and cannot contain NUL.
 - Buffers hold `i64` only, cannot be copied, moved to another binding, replaced
-  or returned, and are checked on every access.
+  or returned. A mutable owner can grow or shrink. Indexed accesses are
+  range-checked unless the compiler proves them safe.
 - Effects carry `i64` values, arms capture `i64` bindings, and `resume` is
   one-shot and immediate: an arm cannot suspend the caller.
-- There is no `break`, `continue`, closure, trait or concurrency; the runtime
-  keeps one global handler stack, so programs are single-threaded.
-- Input is limited to 1 MiB, 1024 meaningful tokens and 256 nested expressions,
-  which keeps malformed input from overflowing the process stack.
+- Parallelism is limited to synchronous numeric reductions. Lambdas cannot
+  capture their environment. There is no `break`, `continue` or trait system.
+- Each source file supports 1 MiB and 16,384 meaningful tokens. Each declaration
+  has a 1,024-token budget. Expression nesting is limited to 256 levels.
 - Signed division and remainder are checked; addition, subtraction,
   multiplication and negation wrap in two's complement.
 - The affine loop rewrite and the static handler resolution are structural

@@ -1,0 +1,11 @@
+fn scramble(x i64) i64 {
+    mut state = x;
+    for step in 0..8 {
+        state = bit_and(bit_xor(state * 1664525 + 1013904223, state / 128), 2147483647);
+    }
+    state
+}
+
+fn main() i64 {
+    par_sum(0, arg(0), arg(1), scramble)
+}
