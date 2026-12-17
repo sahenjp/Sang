@@ -9,6 +9,9 @@ use std::sync::{Mutex, OnceLock};
 
 const PTX_SOURCE: &str = include_str!("gpu_myers.ptx");
 const MAX_GPU_WORD_LEN: usize = 768;
+// Cap pairs sent to GPU to keep host/device memory bounded (~80 MB host, ~40 MB VRAM)
+// and guarantee all pair/block indices fit safely in i32.
+const MAX_GPU_PAIRS: u64 = 5_000_000;
 
 type CuResult = c_int;
 type CuDevice = c_int;
@@ -20,6 +23,7 @@ type CuDevicePtr = u64;
 type CuInitFn = unsafe extern "C" fn(c_uint) -> CuResult;
 type CuDeviceGetFn = unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult;
 type CuCtxCreateFn = unsafe extern "C" fn(*mut CuContext, c_uint, CuDevice) -> CuResult;
+type CuCtxDestroyFn = unsafe extern "C" fn(CuContext) -> CuResult;
 type CuCtxSetCurrentFn = unsafe extern "C" fn(CuContext) -> CuResult;
 type CuModuleLoadDataFn = unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult;
 type CuModuleGetFunctionFn =
@@ -106,6 +110,9 @@ extern "C" {
 
 #[cfg(unix)]
 unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, String> {
+    const {
+        assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>());
+    }
     let cname = CString::new(name).unwrap();
     let sym = dlsym(handle, cname.as_ptr());
     if sym.is_null() {
@@ -126,6 +133,7 @@ fn init_cuda() -> Result<Mutex<CudaRuntime>, String> {
         let cu_init: CuInitFn = load_sym(handle, "cuInit")?;
         let cu_device_get: CuDeviceGetFn = load_sym(handle, "cuDeviceGet")?;
         let cu_ctx_create: CuCtxCreateFn = load_sym(handle, "cuCtxCreate_v2")?;
+        let cu_ctx_destroy: CuCtxDestroyFn = load_sym(handle, "cuCtxDestroy_v2")?;
         let cu_ctx_set_current: CuCtxSetCurrentFn = load_sym(handle, "cuCtxSetCurrent")?;
         let cu_module_load_data: CuModuleLoadDataFn = load_sym(handle, "cuModuleLoadData")?;
         let cu_module_get_function: CuModuleGetFunctionFn =
@@ -143,24 +151,34 @@ fn init_cuda() -> Result<Mutex<CudaRuntime>, String> {
         check_cu(cu_device_get(&mut dev, 0), "cuDeviceGet")?;
         let mut ctx: CuContext = ptr::null_mut();
         check_cu(cu_ctx_create(&mut ctx, 0, dev), "cuCtxCreate_v2")?;
-        let ptx_c = CString::new(PTX_SOURCE).map_err(|_| "invalid PTX NUL".to_string())?;
-        let mut module: CuModule = ptr::null_mut();
-        check_cu(
-            cu_module_load_data(&mut module, ptx_c.as_ptr() as *const c_void),
-            "cuModuleLoadData",
-        )?;
-        let mut fn_build_peq: CuFunction = ptr::null_mut();
-        let name_peq = CString::new("build_peq_u32").unwrap();
-        check_cu(
-            cu_module_get_function(&mut fn_build_peq, module, name_peq.as_ptr()),
-            "cuModuleGetFunction(build_peq_u32)",
-        )?;
-        let mut fn_myers_turbo: CuFunction = ptr::null_mut();
-        let name_myers = CString::new("myers_turbo_kernel").unwrap();
-        check_cu(
-            cu_module_get_function(&mut fn_myers_turbo, module, name_myers.as_ptr()),
-            "cuModuleGetFunction(myers_turbo_kernel)",
-        )?;
+        let init_module = || -> Result<(CuFunction, CuFunction), String> {
+            let ptx_c = CString::new(PTX_SOURCE).map_err(|_| "invalid PTX NUL".to_string())?;
+            let mut module: CuModule = ptr::null_mut();
+            check_cu(
+                cu_module_load_data(&mut module, ptx_c.as_ptr() as *const c_void),
+                "cuModuleLoadData",
+            )?;
+            let mut fn_build_peq: CuFunction = ptr::null_mut();
+            let name_peq = CString::new("build_peq_u32").unwrap();
+            check_cu(
+                cu_module_get_function(&mut fn_build_peq, module, name_peq.as_ptr()),
+                "cuModuleGetFunction(build_peq_u32)",
+            )?;
+            let mut fn_myers_turbo: CuFunction = ptr::null_mut();
+            let name_myers = CString::new("myers_turbo_kernel").unwrap();
+            check_cu(
+                cu_module_get_function(&mut fn_myers_turbo, module, name_myers.as_ptr()),
+                "cuModuleGetFunction(myers_turbo_kernel)",
+            )?;
+            Ok((fn_build_peq, fn_myers_turbo))
+        };
+        let (fn_build_peq, fn_myers_turbo) = match init_module() {
+            Ok(fns) => fns,
+            Err(err) => {
+                let _ = cu_ctx_destroy(ctx);
+                return Err(err);
+            }
+        };
 
         Ok(Mutex::new(CudaRuntime {
             ctx,
@@ -252,13 +270,20 @@ pub fn gpu_levenshtein_sum(text: &[u8], iters: i64) -> Result<i64, String> {
         lens.push(wlen as i32);
         words.push(&text[start..]);
     }
-    let count = offs.len() as i32;
-    if count < 2 {
-        return Ok(0);
-    }
+    let count = match i32::try_from(offs.len()) {
+        Ok(c) if c >= 2 => c,
+        Ok(_) => return Ok(0),
+        Err(_) => return Ok(cpu_levenshtein_sum(&words, iters)),
+    };
+    let total_pairs = (count as u64) * ((count as u64) - 1) / 2;
 
-    // Fall back to exact CPU implementation for non-ASCII or >768-byte words.
-    if !ascii_only || max_word_len > MAX_GPU_WORD_LEN {
+    // Fall back to exact CPU implementation when input exceeds GPU/i32 bounds
+    // (non-ASCII, >768B word, >2GiB text, or >MAX_GPU_PAIRS).
+    if !ascii_only
+        || max_word_len > MAX_GPU_WORD_LEN
+        || text.len() > i32::MAX as usize
+        || total_pairs > MAX_GPU_PAIRS
+    {
         return Ok(cpu_levenshtein_sum(&words, iters));
     }
 
@@ -266,6 +291,21 @@ pub fn gpu_levenshtein_sum(text: &[u8], iters: i64) -> Result<i64, String> {
         Ok(lock) => lock,
         Err(_) => return Ok(cpu_levenshtein_sum(&words, iters)),
     };
+
+    match run_cuda_myers(rt_lock, text, &offs, &lens, count, iters) {
+        Ok(sum) => Ok(sum),
+        Err(_) => Ok(cpu_levenshtein_sum(&words, iters)),
+    }
+}
+
+fn run_cuda_myers(
+    rt_lock: &Mutex<CudaRuntime>,
+    text: &[u8],
+    offs: &[i32],
+    lens: &[i32],
+    count: i32,
+    iters: i64,
+) -> Result<i64, String> {
 
     let mut short_pairs: Vec<(i32, i32, i32)> = Vec::new();
     let mut long_pairs: Vec<(i32, i32, i32)> = Vec::new();
@@ -293,8 +333,8 @@ pub fn gpu_levenshtein_sum(text: &[u8], iters: i64) -> Result<i64, String> {
     let s_txt: Vec<i32> = short_pairs.iter().map(|x| x.1).collect();
     let l_pat: Vec<i32> = long_pairs.iter().map(|x| x.0).collect();
     let l_txt: Vec<i32> = long_pairs.iter().map(|x| x.1).collect();
-    let ns = s_pat.len() as i32;
-    let nl = l_pat.len() as i32;
+    let ns = i32::try_from(s_pat.len()).map_err(|_| "short pair count overflow".to_string())?;
+    let nl = i32::try_from(l_pat.len()).map_err(|_| "long pair count overflow".to_string())?;
 
     let rt = rt_lock.lock().map_err(|_| "CUDA mutex poisoned".to_string())?;
 

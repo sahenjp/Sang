@@ -2589,6 +2589,7 @@ impl Lowering<'_, '_> {
                 | "read_file"
                 | "read_line"
                 | "write_file"
+                | "gpu_levenshtein_sum"
         ) {
             self.mono
                 .declared

@@ -77,9 +77,13 @@ pub(super) fn verify(program: &MirProgram, hir: &HirProgram) -> Result<()> {
         for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
             match inst {
                 MirInst::BufferLoad { .. } if slice_worker || allow_buffers => {}
+                MirInst::BufferStore { buffer, .. } if allow_buffers => {
+                    if f.values[*buffer] == Type::Slice {
+                        return Err(reject("a write to a borrowed slice"));
+                    }
+                }
                 MirInst::BufferAlloc { .. }
                 | MirInst::BufferFree { .. }
-                | MirInst::BufferStore { .. }
                 | MirInst::BufferLen { .. }
                     if allow_buffers => {}
                 MirInst::Const { .. }

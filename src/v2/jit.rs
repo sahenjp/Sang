@@ -152,6 +152,14 @@ fn os_free(data: *mut u8, size: usize) {
     unsafe { dealloc(data, layout) }
 }
 
+fn buffer_alloc_zeroed(size: usize) -> *mut u8 {
+    os_alloc(size)
+}
+
+fn buffer_free_mem(data: *mut u8, size: usize) {
+    os_free(data, size)
+}
+
 fn parse_integer_argument(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.is_empty() {

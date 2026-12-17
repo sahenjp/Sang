@@ -419,6 +419,34 @@ fn os_free(base: *mut u8, _size: usize) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn buffer_alloc_zeroed(size: usize) -> *mut u8 {
+    if size <= SLAB_MAX_PAYLOAD {
+        alloc(size)
+    } else {
+        os_alloc(size)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn buffer_free_mem(data: *mut u8, size: usize) {
+    if size <= SLAB_MAX_PAYLOAD {
+        free(data);
+    } else {
+        os_free(data, size);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn buffer_alloc_zeroed(size: usize) -> *mut u8 {
+    os_alloc(size)
+}
+
+#[cfg(target_os = "windows")]
+fn buffer_free_mem(data: *mut u8, size: usize) {
+    os_free(data, size);
+}
+
 #[cfg(target_os = "windows")]
 fn process_heap() -> windows::Handle {
     use core::sync::atomic::{AtomicIsize, Ordering};

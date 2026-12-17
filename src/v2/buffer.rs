@@ -1,7 +1,7 @@
 //! Shared JIT and standalone buffer ABI. The owning Sang frame reserves a
 //! stable descriptor for each allocation site. Growth replaces the payload,
 //! so saved owner values, call-scoped borrows and the cleanup all stay valid.
-use super::{os_alloc, os_free, runtime_exit};
+use super::{buffer_alloc_zeroed, buffer_free_mem, runtime_exit};
 use core::ptr;
 
 #[repr(C)]
@@ -23,7 +23,7 @@ fn allocate(capacity: i64) -> *mut i64 {
     if capacity == 0 {
         return ptr::null_mut();
     }
-    let p = os_alloc(capacity as usize * 8).cast::<i64>();
+    let p = buffer_alloc_zeroed(capacity as usize * 8).cast::<i64>();
     if p.is_null() {
         runtime_exit("buffer allocation failed");
     }
@@ -33,7 +33,7 @@ fn allocate(capacity: i64) -> *mut i64 {
 impl Buffer {
     fn release(&mut self) {
         if self.capacity != 0 {
-            os_free(self.data.cast(), self.capacity as usize * 8);
+            buffer_free_mem(self.data.cast(), self.capacity as usize * 8);
         }
     }
 
