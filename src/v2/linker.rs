@@ -164,22 +164,30 @@ impl Group {
         }
     }
 
-    fn reserve(&mut self, size: u64, align: u64) -> u64 {
+    fn reserve(&mut self, size: u64, align: u64) -> Result<u64> {
         let align = align.max(1);
+        let offset = align_to(self.data.len() as u64, align)?;
         self.align = self.align.max(align);
-        let offset = align_to(self.data.len() as u64, align);
-        resize_vec(&mut self.data, (offset + size) as usize);
-        offset
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| Error::new("section layout overflow"))?;
+        let len = usize::try_from(end).map_err(|_| Error::new("section layout overflow"))?;
+        resize_vec(&mut self.data, len);
+        Ok(offset)
     }
 
-    fn append_input(&mut self, section: &InputSection) -> u64 {
+    fn append_input(&mut self, section: &InputSection) -> Result<u64> {
         let size = section.mem_size.max(section.data.len() as u64);
-        let offset = self.reserve(size, section.align);
+        let offset = self.reserve(size, section.align)?;
         if !section.data.is_empty() {
-            let start = offset as usize;
-            self.data[start..start + section.data.len()].copy_from_slice(&section.data);
+            let start =
+                usize::try_from(offset).map_err(|_| Error::new("section layout overflow"))?;
+            let end = start
+                .checked_add(section.data.len())
+                .ok_or_else(|| Error::new("section layout overflow"))?;
+            self.data[start..end].copy_from_slice(&section.data);
         }
-        offset
+        Ok(offset)
     }
 }
 
@@ -189,22 +197,30 @@ fn resize_vec(vec: &mut Vec<u8>, len: usize) {
     }
 }
 
-fn align_to(value: u64, align: u64) -> u64 {
-    let align = align.max(1);
+fn align_to(value: u64, align: u64) -> Result<u64> {
+    if !align.is_power_of_two() {
+        return Err(Error::new(format!(
+            "unsupported non-power-of-two alignment {align}"
+        )));
+    }
+    let mask = align - 1;
     value
-        .checked_add(align - 1)
-        .expect("section layout overflow")
-        & !(align - 1)
+        .checked_add(mask)
+        .map(|value| value & !mask)
+        .ok_or_else(|| Error::new("section layout overflow"))
 }
 
-fn patch_bytes(data: &mut [u8], offset: usize, value: u64, bytes: usize) -> Result<()> {
-    let end = offset
-        .checked_add(bytes)
-        .ok_or_else(|| Error::new("relocation offset overflow"))?;
-    if end > data.len() || bytes > 8 {
+fn patch_bounds_ok(section_len: usize, offset: u64, width: usize) -> bool {
+    width <= 8 && width <= section_len && offset <= (section_len - width) as u64
+}
+
+fn patch_bytes(data: &mut [u8], offset: u64, value: u64, bytes: usize) -> Result<()> {
+    if !patch_bounds_ok(data.len(), offset, bytes) {
         return Err(Error::new("relocation outside section"));
     }
-    data[offset..end].copy_from_slice(&value.to_le_bytes()[..bytes]);
+    let start = usize::try_from(offset).map_err(|_| Error::new("relocation outside section"))?;
+    let end = start + bytes;
+    data[start..end].copy_from_slice(&value.to_le_bytes()[..bytes]);
     Ok(())
 }
 
@@ -214,32 +230,41 @@ fn write_at(output: &mut Vec<u8>, offset: u64, bytes: &[u8]) {
     output[start..start + bytes.len()].copy_from_slice(bytes);
 }
 
-fn read_sign_extended(data: &[u8], offset: usize, bits: u8) -> Result<i64> {
+fn read_sign_extended(data: &[u8], offset: u64, bits: u8) -> Result<i64> {
     let bytes = usize::from(bits / 8);
     if bytes == 0 || bytes > 8 || bits % 8 != 0 {
         return Err(Error::new("unsupported implicit relocation addend"));
     }
-    if offset.checked_add(bytes).is_none_or(|end| end > data.len()) {
+    if !patch_bounds_ok(data.len(), offset, bytes) {
         return Err(Error::new("implicit relocation addend outside section"));
     }
+    let start = usize::try_from(offset)
+        .map_err(|_| Error::new("implicit relocation addend outside section"))?;
     let mut value = 0u64;
-    for (i, byte) in data[offset..offset + bytes].iter().enumerate() {
+    for (i, byte) in data[start..start + bytes].iter().enumerate() {
         value |= u64::from(*byte) << (i * 8);
     }
     let shift = 64 - bits;
     Ok(((value << shift) as i64) >> shift)
 }
 
-fn fits(value: i128, bits: u8, signed: bool) -> bool {
-    if bits >= 64 {
-        return value >= i64::MIN as i128 && value <= i64::MAX as i128;
+fn fits_signed_bits(value: i64, bits: u8) -> bool {
+    if !(1..=64).contains(&bits) {
+        return false;
     }
+    let max = i64::MAX >> (64 - bits);
+    (-max - 1..=max).contains(&value)
+}
+
+fn fits_unsigned_bits(value: u64, bits: u8) -> bool {
+    (1..=64).contains(&bits) && value <= u64::MAX >> (64 - bits)
+}
+
+fn fits(value: i128, bits: u8, signed: bool) -> bool {
     if signed {
-        let min = -1i128 << (bits - 1);
-        let max = (1i128 << (bits - 1)) - 1;
-        value >= min && value <= max
+        i64::try_from(value).is_ok_and(|value| fits_signed_bits(value, bits))
     } else {
-        value >= 0 && value < (1i128 << bits)
+        u64::try_from(value).is_ok_and(|value| fits_unsigned_bits(value, bits))
     }
 }
 
@@ -369,7 +394,7 @@ fn prepare_image(program: &[u8], runtime: &[u8], target: TargetFormat) -> Result
                 continue;
             };
             let group = groups.entry(group_key.clone()).or_insert_with(Group::new);
-            let offset = group.append_input(section);
+            let offset = group.append_input(section)?;
             let piece_index = pieces.len();
             pieces.push(Piece {
                 object: section.object,
@@ -491,7 +516,7 @@ fn scan_external_symbols(image: &mut LinkImage, target: TargetFormat) -> Result<
     let mut stub_offsets = Vec::new();
     for _ in &names {
         let text = image.groups.get_mut(&GroupKey::Text).expect("text group");
-        let offset = text.reserve(6, 16);
+        let offset = text.reserve(6, 16)?;
         let at = offset as usize;
         text.data[at..at + 6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
         stub_offsets.push(offset);
@@ -503,18 +528,18 @@ fn scan_external_symbols(image: &mut LinkImage, target: TargetFormat) -> Result<
             .groups
             .get_mut(&GroupKey::Rodata)
             .expect("rdata group");
-        let descriptor = rdata.reserve(20 * 2, 8);
-        let ilt_base = rdata.reserve(8 * (count + 1), 8);
-        let iat_base = rdata.reserve(8 * (count + 1), 8);
+        let descriptor = rdata.reserve(20 * 2, 8)?;
+        let ilt_base = rdata.reserve(8 * (count + 1), 8)?;
+        let iat_base = rdata.reserve(8 * (count + 1), 8)?;
         let mut hint_offsets = Vec::new();
         for name in &names {
-            let offset = rdata.reserve(2 + name.len() as u64 + 1, 1);
+            let offset = rdata.reserve(2 + name.len() as u64 + 1, 1)?;
             let at = offset as usize;
             rdata.data[at..at + 2].copy_from_slice(&0u16.to_le_bytes());
             rdata.data[at + 2..at + 2 + name.len()].copy_from_slice(name.as_bytes());
             hint_offsets.push(offset);
         }
-        let dll_name = rdata.reserve("kernel32.dll".len() as u64 + 1, 1);
+        let dll_name = rdata.reserve("kernel32.dll".len() as u64 + 1, 1)?;
         let at = dll_name as usize;
         rdata.data[at..at + 12].copy_from_slice(b"kernel32.dll");
         (descriptor, ilt_base, iat_base, hint_offsets, dll_name)
@@ -582,7 +607,7 @@ fn scan_got_relocations(image: &mut LinkImage, target: TargetFormat) -> Result<(
     }
     for key in keys {
         let data = image.groups.get_mut(&GroupKey::Data).expect("data group");
-        let offset = data.reserve(8, 8);
+        let offset = data.reserve(8, 8)?;
         image.got.insert(key, offset);
     }
     Ok(())
@@ -722,12 +747,17 @@ fn apply_relocations(image: &mut LinkImage) -> Result<()> {
             target = target.wrapping_sub(resolve_symbol(image, piece.object, subtractor.0)?);
         }
         let group_base = image.addresses[&piece.group];
-        let place_section_offset = piece.offset + reloc.offset;
-        let place = group_base + place_section_offset;
+        let place_section_offset = piece
+            .offset
+            .checked_add(reloc.offset)
+            .ok_or_else(|| Error::new("relocation offset overflow"))?;
+        let place = group_base
+            .checked_add(place_section_offset)
+            .ok_or_else(|| Error::new("relocation offset overflow"))?;
         let implicit = if reloc.implicit_addend {
             read_sign_extended(
                 &image.groups[&piece.group].data,
-                place_section_offset as usize,
+                place_section_offset,
                 reloc.size,
             )?
         } else {
@@ -771,7 +801,7 @@ fn apply_relocations(image: &mut LinkImage) -> Result<()> {
         let group = image.groups.get_mut(&piece.group).expect("output group");
         patch_bytes(
             &mut group.data,
-            place_section_offset as usize,
+            place_section_offset,
             value as u64,
             usize::from(reloc.size / 8),
         )?;
@@ -780,29 +810,36 @@ fn apply_relocations(image: &mut LinkImage) -> Result<()> {
     for (key, slot_value) in image.got_values.clone() {
         if let Some(slot_offset) = image.got.get(&key).copied() {
             let data = image.groups.get_mut(&GroupKey::Data).expect("data group");
-            patch_bytes(&mut data.data, slot_offset as usize, slot_value, 8)?;
+            patch_bytes(&mut data.data, slot_offset, slot_value, 8)?;
         }
     }
     Ok(())
 }
 
-fn layout_elf(image: &mut LinkImage) {
+fn layout_elf(image: &mut LinkImage) -> Result<()> {
     let mut memory_offset = PAGE;
     for key in [GroupKey::Text, GroupKey::Rodata, GroupKey::Data] {
-        memory_offset = align_to(memory_offset, PAGE);
-        image
-            .addresses
-            .insert(key.clone(), ELF_BASE + memory_offset);
-        memory_offset += image.groups[&key].data.len() as u64;
+        memory_offset = align_to(memory_offset, PAGE)?;
+        let address = ELF_BASE
+            .checked_add(memory_offset)
+            .ok_or_else(|| Error::new("section layout overflow"))?;
+        image.addresses.insert(key.clone(), address);
+        memory_offset = memory_offset
+            .checked_add(image.groups[&key].data.len() as u64)
+            .ok_or_else(|| Error::new("section layout overflow"))?;
     }
     let bss = GroupKey::Bss;
-    let bss_addr = align_to(ELF_BASE + memory_offset, image.groups[&bss].align.max(16));
+    let bss_end = ELF_BASE
+        .checked_add(memory_offset)
+        .ok_or_else(|| Error::new("section layout overflow"))?;
+    let bss_addr = align_to(bss_end, image.groups[&bss].align.max(16))?;
     image.addresses.insert(bss.clone(), bss_addr);
     for key in image.groups.keys().cloned().collect::<Vec<_>>() {
         if matches!(key, GroupKey::Debug(_)) {
             image.addresses.insert(key, 0);
         }
     }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -819,7 +856,7 @@ struct ElfSection {
 }
 
 fn serialize_elf(image: &mut LinkImage) -> Result<Vec<u8>> {
-    layout_elf(image);
+    layout_elf(image)?;
     apply_relocations(image)?;
 
     let mut sections = vec![ElfSection {
@@ -840,7 +877,7 @@ fn serialize_elf(image: &mut LinkImage) -> Result<Vec<u8>> {
         (GroupKey::Data, ".data", 1, 2 | 1),
     ];
     for (key, name, ty, flags) in fixed {
-        cursor = align_to(cursor, PAGE);
+        cursor = align_to(cursor, PAGE)?;
         let group = &image.groups[&key];
         sections.push(ElfSection {
             name: name.into(),
@@ -979,7 +1016,7 @@ fn serialize_elf(image: &mut LinkImage) -> Result<Vec<u8>> {
         symtab.extend_from_slice(&symbol.size.to_le_bytes());
     }
 
-    cursor = align_to(cursor, 8);
+    cursor = align_to(cursor, 8)?;
     let symtab_offset = cursor;
     cursor += symtab.len() as u64;
     let strtab_offset = cursor;
@@ -1035,7 +1072,7 @@ fn serialize_elf(image: &mut LinkImage) -> Result<Vec<u8>> {
     sections[shstrtab_index].offset = shstrtab_offset;
     sections[shstrtab_index].size = shstrtab.len() as u64;
     sections[shstrtab_index].data = shstrtab;
-    let section_header_offset = align_to(cursor, 8);
+    let section_header_offset = align_to(cursor, 8)?;
 
     let entry = resolve_symbol_name(image, "sangc_v2_start")?;
     let mut output = vec![0; 64];
@@ -1155,7 +1192,7 @@ struct PeSection {
     raw_size: u64,
 }
 
-fn layout_pe(image: &mut LinkImage) -> (Vec<PeSection>, u64, u64) {
+fn layout_pe(image: &mut LinkImage) -> Result<(Vec<PeSection>, u64, u64)> {
     let mut ordered = Vec::new();
     for (group, name, characteristics) in [
         (GroupKey::Text, ".text", 0x6000_0020u32),
@@ -1171,7 +1208,7 @@ fn layout_pe(image: &mut LinkImage) -> (Vec<PeSection>, u64, u64) {
     let headers_size = align_to(
         0x80 + 4 + 20 + 240 + ordered.len() as u64 * 40,
         PE_FILE_ALIGN,
-    );
+    )?;
     let mut raw_cursor = headers_size;
     let mut rva_cursor = PAGE;
     let mut sections = Vec::new();
@@ -1179,7 +1216,7 @@ fn layout_pe(image: &mut LinkImage) -> (Vec<PeSection>, u64, u64) {
         let raw_size = if group == GroupKey::Bss {
             0
         } else {
-            align_to(size, PE_FILE_ALIGN)
+            align_to(size, PE_FILE_ALIGN)?
         };
         image
             .addresses
@@ -1193,10 +1230,14 @@ fn layout_pe(image: &mut LinkImage) -> (Vec<PeSection>, u64, u64) {
             virtual_size: size,
             raw_size,
         });
-        raw_cursor += raw_size;
-        rva_cursor += align_to(size.max(1), PAGE);
+        raw_cursor = raw_cursor
+            .checked_add(raw_size)
+            .ok_or_else(|| Error::new("section layout overflow"))?;
+        rva_cursor = rva_cursor
+            .checked_add(align_to(size.max(1), PAGE)?)
+            .ok_or_else(|| Error::new("section layout overflow"))?;
     }
-    (sections, headers_size, rva_cursor)
+    Ok((sections, headers_size, rva_cursor))
 }
 
 fn patch_pe_imports(image: &mut LinkImage) -> Result<()> {
@@ -1220,8 +1261,8 @@ fn patch_pe_imports(image: &mut LinkImage) -> Result<()> {
             .copy_from_slice(&((rdata_rva + layout.iat_base) as u32).to_le_bytes());
         for import in &imports {
             let hint_rva = rdata_rva + import.hint_offset;
-            patch_bytes(&mut rdata.data, import.ilt_offset as usize, hint_rva, 8)?;
-            patch_bytes(&mut rdata.data, import.iat_offset as usize, hint_rva, 8)?;
+            patch_bytes(&mut rdata.data, import.ilt_offset, hint_rva, 8)?;
+            patch_bytes(&mut rdata.data, import.iat_offset, hint_rva, 8)?;
         }
     }
     for import in &imports {
@@ -1232,18 +1273,17 @@ fn patch_pe_imports(image: &mut LinkImage) -> Result<()> {
             return Err(Error::new("import thunk relocation overflow"));
         }
         let text = image.groups.get_mut(&GroupKey::Text).expect("text group");
-        patch_bytes(
-            &mut text.data,
-            import.stub_offset as usize + 2,
-            displacement as u64,
-            4,
-        )?;
+        let patch_offset = import
+            .stub_offset
+            .checked_add(2)
+            .ok_or_else(|| Error::new("relocation offset overflow"))?;
+        patch_bytes(&mut text.data, patch_offset, displacement as u64, 4)?;
     }
     Ok(())
 }
 
 fn serialize_pe(image: &mut LinkImage) -> Result<Vec<u8>> {
-    let (sections, headers_size, size_of_image) = layout_pe(image);
+    let (sections, headers_size, size_of_image) = layout_pe(image)?;
     apply_relocations(image)?;
     patch_pe_imports(image)?;
     let entry = resolve_symbol_name(image, "sangc_v2_start")? - PE_IMAGE_BASE;
@@ -1340,5 +1380,160 @@ pub fn link(program: &[u8], runtime: &[u8], target: TargetFormat) -> Result<Vec<
     match target {
         TargetFormat::Elf => serialize_elf(&mut image),
         TargetFormat::Pe => serialize_pe(&mut image),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_reloc(offset: u64, size: u8, target: RelocationTarget, addend: i64) -> Reloc {
+        Reloc {
+            offset,
+            kind: RelocationKind::Absolute,
+            encoding: RelocationEncoding::Generic,
+            size,
+            target,
+            subtractor: None,
+            addend,
+            implicit_addend: false,
+        }
+    }
+
+    fn relocation_image(
+        section_len: usize,
+        piece_offset: u64,
+        reloc: Reloc,
+        group_base: u64,
+    ) -> LinkImage {
+        let piece_start = piece_offset as usize;
+        let mut group_data = vec![0; piece_start + section_len];
+        group_data[piece_start..piece_start + section_len].fill(0);
+
+        let section_index = SectionIndex(0);
+        let input = InputImage {
+            format: BinaryFormat::Elf,
+            sections: vec![InputSection {
+                object: 0,
+                index: section_index,
+                name: ".text".into(),
+                data: vec![0; section_len],
+                mem_size: section_len as u64,
+                align: 1,
+                kind: SectionKind::Text,
+                relocs: vec![reloc],
+            }],
+            symbols: Vec::new(),
+            symbol_pos: HashMap::new(),
+        };
+        let mut groups = BTreeMap::new();
+        groups.insert(
+            GroupKey::Text,
+            Group {
+                data: group_data,
+                align: 1,
+            },
+        );
+        groups.insert(GroupKey::Data, Group::new());
+        let mut piece_by_section = HashMap::new();
+        piece_by_section.insert((0, section_index.0), 0);
+        let mut addresses = BTreeMap::new();
+        addresses.insert(GroupKey::Text, group_base);
+        LinkImage {
+            inputs: vec![input],
+            groups,
+            pieces: vec![Piece {
+                object: 0,
+                group: GroupKey::Text,
+                offset: piece_offset,
+            }],
+            piece_by_section,
+            globals: HashMap::new(),
+            got: HashMap::new(),
+            got_values: HashMap::new(),
+            imports: Vec::new(),
+            import_by_name: HashMap::new(),
+            import_layout: None,
+            addresses,
+            image_base: ELF_BASE,
+        }
+    }
+
+    #[test]
+    fn alignment_rejects_non_power_of_two_and_overflow() {
+        assert_eq!(align_to(0, 1).unwrap(), 0);
+        assert_eq!(align_to(4097, 4096).unwrap(), 8192);
+        for align in [0, 3, 6, 4095, u64::MAX] {
+            assert!(align_to(0, align).is_err(), "align={align}");
+        }
+        assert!(align_to(u64::MAX, 2).is_err());
+
+        let mut group = Group::new();
+        assert!(group.reserve(1, 3).is_err());
+        group.data.resize(1, 0);
+        assert!(group.reserve(u64::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn relocation_width_edges_match_exact_ranges() {
+        for signed in [false, true] {
+            for bits in [0, 65, u8::MAX] {
+                assert!(!fits(0, bits, signed), "bits={bits} signed={signed}");
+            }
+        }
+
+        assert!(fits(-1, 1, true));
+        assert!(fits(0, 1, true));
+        assert!(!fits(1, 1, true));
+        assert!(fits(1, 1, false));
+        assert!(!fits(2, 1, false));
+        assert!(!fits(-1, 1, false));
+
+        assert!(fits(i64::MIN as i128, 64, true));
+        assert!(fits(i64::MAX as i128, 64, true));
+        assert!(!fits((i64::MIN as i128) - 1, 64, true));
+        assert!(!fits((i64::MAX as i128) + 1, 64, true));
+        assert!(fits(u64::MAX as i128, 64, false));
+        assert!(!fits((u64::MAX as i128) + 1, 64, false));
+        assert!(!fits(-1, 64, false));
+    }
+
+    #[test]
+    fn unsigned_absolute_relocation_accepts_u64_max() {
+        let reloc = test_reloc(0, 64, RelocationTarget::Section(SectionIndex(0)), 0);
+        let mut image = relocation_image(8, 0, reloc, u64::MAX);
+        apply_relocations(&mut image).unwrap();
+        assert_eq!(
+            image.groups[&GroupKey::Text].data[..8],
+            u64::MAX.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn unsigned_absolute_relocation_rejects_negative_values() {
+        let reloc = test_reloc(0, 64, RelocationTarget::Absolute, -1);
+        let mut image = relocation_image(8, 0, reloc, ELF_BASE);
+        let error = apply_relocations(&mut image).unwrap_err();
+        assert!(error.message.contains("relocation overflow"));
+    }
+
+    #[test]
+    fn relocation_offset_overflow_is_a_linker_error() {
+        let reloc = test_reloc(u64::MAX, 64, RelocationTarget::Absolute, 0);
+        let mut image = relocation_image(8, 1, reloc, ELF_BASE);
+        let error = apply_relocations(&mut image).unwrap_err();
+        assert_eq!(error.message, "relocation offset overflow");
+    }
+
+    #[test]
+    fn relocation_patch_accepts_exact_end_and_rejects_past_end() {
+        let reloc = test_reloc(0, 64, RelocationTarget::Absolute, 0);
+        let mut image = relocation_image(8, 0, reloc, ELF_BASE);
+        apply_relocations(&mut image).unwrap();
+
+        let reloc = test_reloc(1, 64, RelocationTarget::Absolute, 0);
+        let mut image = relocation_image(8, 0, reloc, ELF_BASE);
+        let error = apply_relocations(&mut image).unwrap_err();
+        assert_eq!(error.message, "relocation outside section");
     }
 }
