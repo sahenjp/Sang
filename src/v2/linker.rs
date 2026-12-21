@@ -364,11 +364,12 @@ fn classify_section(section: &InputSection, target: TargetFormat) -> Option<Grou
     }
 }
 
-fn prepare_image(program: &[u8], runtime: &[u8], target: TargetFormat) -> Result<LinkImage> {
-    let inputs = vec![
-        extract_object(program, 0, "program")?,
-        extract_object(runtime, 1, "runtime")?,
-    ];
+fn prepare_image(program: &[u8], runtimes: &[&[u8]], target: TargetFormat) -> Result<LinkImage> {
+    let mut inputs = Vec::with_capacity(runtimes.len() + 1);
+    inputs.push(extract_object(program, 0, "program")?);
+    for (index, runtime) in runtimes.iter().enumerate() {
+        inputs.push(extract_object(runtime, index + 1, &format!("runtime {index}"))?);
+    }
     let expected = match target {
         TargetFormat::Elf => BinaryFormat::Elf,
         TargetFormat::Pe => BinaryFormat::Coff,
@@ -1392,9 +1393,9 @@ fn serialize_pe(image: &mut LinkImage) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-/// Link one program object and one runtime object into a final executable.
-pub fn link(program: &[u8], runtime: &[u8], target: TargetFormat) -> Result<Vec<u8>> {
-    let mut image = prepare_image(program, runtime, target)?;
+/// Link one program object plus the runtime objects into a final executable.
+pub fn link(program: &[u8], runtimes: &[&[u8]], target: TargetFormat) -> Result<Vec<u8>> {
+    let mut image = prepare_image(program, runtimes, target)?;
     match target {
         TargetFormat::Elf => serialize_elf(&mut image),
         TargetFormat::Pe => serialize_pe(&mut image),

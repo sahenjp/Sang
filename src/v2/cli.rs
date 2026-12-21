@@ -209,7 +209,9 @@ fn build(
     .map_err(|e| Diagnostic::new(file, &analysis.source, e))?;
     let print_result = !analysis.hir.writes_bytes;
     let runtime = aot_native::runtime_object(target, print_result);
-    let executable = linker::link(&object, runtime, target.object_format())
+    let mut runtimes: Vec<&[u8]> = vec![runtime];
+    runtimes.extend(aot_native::inflate_kernel_objects(target));
+    let executable = linker::link(&object, &runtimes, target.object_format())
         .map_err(|e| Diagnostic::new(file, &analysis.source, e))?;
     fs::write(&staged_output, executable)
         .map_err(|e| format!("{}: {e}", staged_output.display()))?;

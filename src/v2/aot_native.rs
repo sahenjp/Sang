@@ -186,3 +186,17 @@ pub fn runtime_object(target: BuildTarget, print_result: bool) -> &'static [u8] 
         }
     }
 }
+
+/// Freestanding DEFLATE kernel objects (scalar and AVX2/BMI2) embedded by
+/// `build.rs`, linked after the runtime object for Linux ELF. Other targets
+/// get no C objects and the runtime reports an unsupported error code.
+pub fn inflate_kernel_objects(target: BuildTarget) -> &'static [&'static [u8]] {
+    match target {
+        #[cfg(sang_inflate_aot)]
+        BuildTarget::LinuxX86_64 => &[
+            include_bytes!(concat!(env!("OUT_DIR"), "/sang-v2-inflate-scalar.o")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/sang-v2-inflate-avx2.o")),
+        ],
+        _ => &[],
+    }
+}

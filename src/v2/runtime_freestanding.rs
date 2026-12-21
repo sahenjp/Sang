@@ -1302,11 +1302,20 @@ pub extern "C" fn sangc_v2_rt_gpu_levenshtein_sum(_s: *const u8, _iters: i64) ->
     simple_error("gpu_levenshtein_sum is only supported under `sangc v2 run` (JIT host CUDA)")
 }
 
-// Feature probe for future AVX2/BMI2 kernel dispatch; CPUID itself never
-// faults, so pre-AVX2 CPUs simply get 0.
+// Feature probe for AVX2/BMI2 kernel dispatch; CPUID itself never faults,
+// so pre-AVX2 CPUs simply get 0.
 #[no_mangle]
 pub extern "C" fn sangc_v2_rt_cpu_has_avx2_bmi2() -> i64 {
     i64::from(cpu::has_avx2_bmi2())
+}
+
+/// `inflate_raw(src, dst)` builtin: decodes a raw DEFLATE stream into the
+/// owned `dst` bytes buffer, returning the decoded length or a negative
+/// error code. Dispatches to the AVX2/BMI2 kernel only after a cached
+/// CPUID probe, so older x86-64 CPUs run the scalar kernel without SIGILL.
+#[no_mangle]
+pub extern "C" fn sangc_v2_rt_inflate_raw(src: i64, dst: i64) -> i64 {
+    buffer::inflate_raw(src, dst)
 }
 
 #[no_mangle]

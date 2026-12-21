@@ -531,6 +531,12 @@ extern "C" fn gpu_levenshtein_sum(s: i64, iters: i64) -> i64 {
         .unwrap_or_else(|e| runtime_exit(&e))
 }
 
+/// Same helper the freestanding runtime links, so JIT and native builds
+/// decompress through the identical CPUID-dispatched kernel pair.
+extern "C" fn sangc_v2_rt_inflate_raw(src: i64, dst: i64) -> i64 {
+    buffer::inflate_raw(src, dst)
+}
+
 extern "C" fn sangc_arg(index: i64) -> i64 {
     if index < 0 {
         runtime_exit("invalid argument index");
@@ -613,6 +619,10 @@ fn prepare_module(
     jit_builder.symbol("sangc_v2_rt_par_sum_by", par_sum_by as *const u8);
     jit_builder.symbol("sangc_v2_rt_par_sum_with", par_sum_with as *const u8);
     jit_builder.symbol("sangc_v2_rt_gpu_levenshtein_sum", gpu_levenshtein_sum as *const u8);
+    jit_builder.symbol(
+        "sangc_v2_rt_inflate_raw",
+        sangc_v2_rt_inflate_raw as *const u8,
+    );
     jit_builder.symbol("sangc_v2_rt_str_count_byte", str_count_byte as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_mark", str_mark as *const u8);
     jit_builder.symbol("sangc_v2_rt_str_keep", str_keep as *const u8);

@@ -1020,10 +1020,20 @@ const LIBRARY: &[&str] = &[
     "read_file",
     "read_line",
     "write_file",
+    "inflate_raw",
 ];
 
+/// Index of the buffer argument a builtin mutates in place, if any.
+fn mutator_arg(name: &str) -> Option<usize> {
+    match name {
+        "push" | "pop" | "clear" | "push.u8" | "pop.u8" | "clear.u8" => Some(0),
+        "inflate_raw" => Some(1),
+        _ => None,
+    }
+}
+
 pub(super) fn buffer_mutator(name: &str) -> bool {
-    matches!(name, "push" | "pop" | "clear" | "push.u8" | "pop.u8" | "clear.u8")
+    mutator_arg(name).is_some()
 }
 
 fn pure_i64_binary(name: &str) -> Option<BinOp> {
@@ -2612,6 +2622,7 @@ impl Lowering<'_, '_> {
             "pop.u8" | "clear.u8" => (vec![Type::Buffer(Elem::U8)], I64),
             "push" => (vec![Type::Buffer(Elem::I64), I64], I64),
             "pop" | "clear" => (vec![Type::Buffer(Elem::I64)], I64),
+            "inflate_raw" => (vec![Type::Slice(Elem::U8), Type::Buffer(Elem::U8)], I64),
             "par_sum" | "par_sum_by" | "par_sum_with" => {
                 if name == "par_sum_with" {
                     let callback = self.mono.structs.function_type(Signature {
@@ -2870,7 +2881,9 @@ impl Lowering<'_, '_> {
                 if !type_args.is_empty() {
                     return Err(Error::at(format!("function {name} is not generic"), span));
                 }
-                let symbol = if buffer_mutator(name) && lowered.first().is_some_and(|arg| arg.ty.elem() == Some(Elem::U8)) {
+                let symbol = if mutator_arg(name) == Some(0)
+                    && lowered.first().is_some_and(|arg| arg.ty.elem() == Some(Elem::U8))
+                {
                     format!("{name}.u8")
                 } else {
                     name.to_owned()
@@ -2883,8 +2896,8 @@ impl Lowering<'_, '_> {
                 };
                 self.check_callee_effects(name, &span)?;
                 self.check_arguments(name, &signature, &lowered, span)?;
-                if buffer_mutator(name) {
-                    let arg = &lowered[0];
+                if let Some(index) = mutator_arg(name) {
+                    let arg = &lowered[index];
                     let HirExprKind::Var(owner) = &arg.kind else {
                         return Err(Error::at(
                             format!("{name} requires a mutable buffer binding"),

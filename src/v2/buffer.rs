@@ -280,3 +280,121 @@ pub(super) extern "C" fn sangc_v2_rt_subslice(
         });
     }
 }
+
+// Raw DEFLATE (RFC 1951) decoding through the freestanding C kernel that
+// build.rs compiles twice with renamed symbols. Error codes mirror the
+// enum in bench/deflate/inflate_avx2.h.
+const INFLATE_OK: i32 = 0;
+const INFLATE_E_ARG: i64 = -8;
+#[cfg(not(all(
+    any(sang_inflate_aot, sang_inflate_jit),
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+const INFLATE_E_UNSUPPORTED: i32 = -100;
+
+#[cfg(all(
+    any(sang_inflate_aot, sang_inflate_jit),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod inflate_kernels {
+    extern "C" {
+        pub fn sang_inflate_raw_scalar(
+            input: *const u8,
+            input_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> i32;
+        pub fn sang_inflate_raw_avx2(
+            input: *const u8,
+            input_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> i32;
+    }
+}
+
+/// CPUID probe cached per process: 0 unknown, 1 no AVX2/BMI2, 2 yes. CPUID
+/// never faults, so pre-AVX2 CPUs take the scalar kernel without SIGILL.
+#[cfg(all(
+    any(sang_inflate_aot, sang_inflate_jit),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+fn avx2_bmi2_available() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static CACHE: AtomicU8 = AtomicU8::new(0);
+    match CACHE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let available = super::cpu::has_avx2_bmi2();
+            CACHE.store(u8::from(available) + 1, Ordering::Relaxed);
+            available
+        }
+    }
+}
+
+fn inflate_kernel(
+    input: *const u8,
+    input_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    #[cfg(all(
+        any(sang_inflate_aot, sang_inflate_jit),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    unsafe {
+        if avx2_bmi2_available() {
+            inflate_kernels::sang_inflate_raw_avx2(input, input_len, out, out_cap, out_len)
+        } else {
+            inflate_kernels::sang_inflate_raw_scalar(input, input_len, out, out_cap, out_len)
+        }
+    }
+    #[cfg(not(all(
+        any(sang_inflate_aot, sang_inflate_jit),
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    {
+        let _ = (input, input_len, out, out_cap, out_len);
+        INFLATE_E_UNSUPPORTED
+    }
+}
+
+/// Decodes one raw DEFLATE stream from the `src` view into the owned `dst`
+/// bytes buffer. Returns the decoded length and sets `dst.len` to it, or
+/// returns the kernel's negative error code and resets `dst.len` to zero.
+pub(super) fn inflate_raw(src: i64, dst: i64) -> i64 {
+    if src == 0 || dst == 0 {
+        return INFLATE_E_ARG;
+    }
+    // SAFETY: generated code passes live descriptors; `dst` is a verified
+    // mutable owner, never a read-only view.
+    let (src, dst) = unsafe { (&*(src as *const Buffer), &mut *(dst as *mut Buffer)) };
+    // A view has zero capacity with a nonzero length; owners never do.
+    if src.len < 0 || dst.capacity < 0 || (dst.capacity == 0 && dst.len > 0) {
+        return INFLATE_E_ARG;
+    }
+    let mut out_len = 0usize;
+    let code = inflate_kernel(
+        src.data.cast::<u8>(),
+        src.len as usize,
+        dst.data.cast::<u8>(),
+        dst.capacity as usize,
+        &mut out_len,
+    );
+    if code == INFLATE_OK {
+        dst.len = out_len as i64;
+        out_len as i64
+    } else {
+        dst.len = 0;
+        i64::from(code)
+    }
+}
