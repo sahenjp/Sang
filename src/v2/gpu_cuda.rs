@@ -414,7 +414,7 @@ fn run_cuda_myers(
         let d_lp = DeviceBuf::alloc(&rt, (l_pat.len() * 4).max(4))?;
         let d_lt = DeviceBuf::alloc(&rt, (l_txt.len() * 4).max(4))?;
         let d_peq = DeviceBuf::alloc(&rt, peq_bytes)?;
-        let d_sum = DeviceBuf::alloc(&rt, 8)?;
+        let d_sum = DeviceBuf::alloc(&rt, 16)?;
 
         check_cu(
             (rt.cu_memcpy_htod)(d_bytes.ptr, text.as_ptr() as *const c_void, text.len()),
@@ -463,37 +463,39 @@ fn run_cuda_myers(
         let mut p_st = d_st.ptr;
         let mut p_sum = d_sum.ptr;
 
-        for _ in 0..iters {
-            check_cu((rt.cu_memset_d8)(d_sum.ptr, 0, 8), "cuMemsetD8(sum)")?;
-            let mut count_arg = count;
-            let mut peq_params: [*mut c_void; 5] = [
-                &mut p_bytes as *mut _ as *mut c_void,
-                &mut p_offs as *mut _ as *mut c_void,
-                &mut p_lens as *mut _ as *mut c_void,
-                &mut count_arg as *mut _ as *mut c_void,
-                &mut p_peq as *mut _ as *mut c_void,
-            ];
-            check_cu(
-                (rt.cu_launch_kernel)(
-                    rt.fn_build_peq,
-                    count as c_uint,
-                    24,
-                    1,
-                    128,
-                    1,
-                    1,
-                    0,
-                    ptr::null_mut(),
-                    peq_params.as_mut_ptr(),
-                    ptr::null_mut(),
-                ),
-                "cuLaunchKernel(build_peq_u32)",
-            )?;
+        let mut count_arg = count;
+        let mut peq_params: [*mut c_void; 5] = [
+            &mut p_bytes as *mut _ as *mut c_void,
+            &mut p_offs as *mut _ as *mut c_void,
+            &mut p_lens as *mut _ as *mut c_void,
+            &mut count_arg as *mut _ as *mut c_void,
+            &mut p_peq as *mut _ as *mut c_void,
+        ];
+        // Build Peq once per call; alternating sum slots avoid per-iter memset.
+        check_cu((rt.cu_memset_d8)(d_sum.ptr, 0, 16), "cuMemsetD8(sums)")?;
+        check_cu(
+            (rt.cu_launch_kernel)(
+                rt.fn_build_peq,
+                count as c_uint,
+                24,
+                1,
+                128,
+                1,
+                1,
+                0,
+                ptr::null_mut(),
+                peq_params.as_mut_ptr(),
+                ptr::null_mut(),
+            ),
+            "cuLaunchKernel(build_peq_u32)",
+        )?;
 
+        for iter in 0..iters {
             let mut nl_arg = nl;
             let mut lb_arg = long_blocks;
             let mut ns_arg = ns;
-            let mut myers_params: [*mut c_void; 12] = [
+            let mut iter_arg = (iter & 1) as c_int;
+            let mut myers_params: [*mut c_void; 13] = [
                 &mut p_bytes as *mut _ as *mut c_void,
                 &mut p_offs as *mut _ as *mut c_void,
                 &mut p_lens as *mut _ as *mut c_void,
@@ -506,6 +508,7 @@ fn run_cuda_myers(
                 &mut p_st as *mut _ as *mut c_void,
                 &mut ns_arg as *mut _ as *mut c_void,
                 &mut p_sum as *mut _ as *mut c_void,
+                &mut iter_arg as *mut _ as *mut c_void,
             ];
             check_cu(
                 (rt.cu_launch_kernel)(
@@ -526,9 +529,10 @@ fn run_cuda_myers(
         }
         check_cu((rt.cu_ctx_sync)(), "cuCtxSynchronize")?;
 
+        let last_slot = d_sum.ptr + (((iters - 1) & 1) as u64) * 8;
         let mut h_sum: u64 = 0;
         check_cu(
-            (rt.cu_memcpy_dtoh)(&mut h_sum as *mut _ as *mut c_void, d_sum.ptr, 8),
+            (rt.cu_memcpy_dtoh)(&mut h_sum as *mut _ as *mut c_void, last_slot, 8),
             "cuMemcpyDtoH(sum)",
         )?;
 
