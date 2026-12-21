@@ -19,27 +19,39 @@
 
 #ifdef __BMI2__
 #define BZHI(x, n) _bzhi_u64((x), (n))
+/* shrx masks the count to 6 bits, so the full entry acts as its own count. */
+static inline uint64_t shrx64(uint64_t v, uint32_t n)
+{
+    __asm__("shrxq %2, %1, %0" : "=r"(v) : "r"(v), "r"((uint64_t)n));
+    return v;
+}
+#define SHRX(v, n) shrx64((v), (n))
 #else
-#define BZHI(x, n) ((x) & ((1ull << (n)) - 1))
+#define BZHI(x, n) ((x) & (((uint64_t)1 << ((n) & 31)) - 1))
+#define SHRX(v, n) ((v) >> ((n) & 31))
 #endif
 
 /*
- * Decode-table entry: bits[7:0] type[11:8] extra[15:12] value[31:16].
- * bits = code length + extra-bit count, so one shift consumes both; for T_SUB
- * entries extra is the subtable index width and value its start offset.
+ * Decode-table entry (u32), consumed by one bit-buffer shift:
+ *   bits  4-0:  bits consumed here (codeword + extra; root for sub pointers)
+ *   bits 11-8:  codeword bits at this lookup; extra bits sit right above them
+ *   bits 15-12: flags X_EXC/X_SUB/X_EOB/X_BAD
+ *   bit  31:    literal; bits 30-16: value (literal, base, or subtable offset)
+ * Consumed entries always keep bits 7-5 zero, so a hardware-masked 64-bit
+ * shift by the entry (or BZHI of it) acts on exactly bits 4-0.
  */
-enum { T_LIT = 0, T_LEN = 1, T_EOB = 2, T_SUB = 3, T_BAD = 4 };
-#define MKE(t, x, v, l) \
-    ((uint32_t)(l) | ((uint32_t)(t) << 8) | ((uint32_t)(x) << 12) | ((uint32_t)(v) << 16))
-#define E_LEN(e) ((e) & 0xffu) /* total bits to consume */
-#define E_TYPE(e) (((e) >> 8) & 15u)
-#define E_EXTRA(e) (((e) >> 12) & 15u)
+enum { X_LIT = 0x80000000u, X_EXC = 0x8000u, X_SUB = 0x4000u,
+       X_EOB = 0x2000u, X_BAD = 0x1000u };
+#define E_BITS(e) ((e) & 31u)        /* bits consumed by this entry */
+#define E_CODE(e) (((e) >> 8) & 15u) /* codeword bits; extra-bits shift */
 #define E_VAL(e) ((e) >> 16)
-#define E_IS_LIT(e) (((e) & 0xf00u) == 0)
+#define E_IS_LIT(e) ((int32_t)(e) < 0)
+#define BAD_ENTRY (X_EXC | X_BAD | 1u)
+#define SUB_MASK(e) (((uint32_t)1 << E_CODE(e)) - 1)
 
-#define LIT_ROOT 11
-#define DST_ROOT 8
-#define PRE_ROOT 7
+#define LIT_ROOT_MAX 11
+#define DST_ROOT_MAX 8
+#define PRE_ROOT_MAX 7
 /* libdeflate's worst-case sizes for 15-bit codes; build_table checks anyway. */
 #define LIT_CAP 2560
 #define DST_CAP 512
@@ -87,60 +99,86 @@ static const uint8_t k_rep[16][16] __attribute__((aligned(16))) = {
 
 enum { KIND_PRE = 0, KIND_LIT = 1, KIND_DST = 2 };
 
-static uint32_t entry_base(unsigned kind, unsigned sym)
+/* Combines the symbol's static result with the codeword bits at this lookup. */
+static uint32_t make_entry(unsigned kind, unsigned sym, unsigned code)
 {
     if (kind == KIND_PRE)
-        return MKE(T_LIT, 0, sym, 0);
+        return ((uint32_t)sym << 16) | code;
     if (kind == KIND_LIT) {
         if (sym < 256)
-            return MKE(T_LIT, 0, sym, 0);
+            return X_LIT | ((uint32_t)sym << 16) | code;
         if (sym == 256)
-            return MKE(T_EOB, 0, 0, 0);
+            return X_EXC | X_EOB | code;
         if (sym < 286)
-            return MKE(T_LEN, k_len_extra[sym - 257], k_len_base[sym - 257], 0);
-        return MKE(T_BAD, 0, 0, 0);
+            return ((uint32_t)k_len_base[sym - 257] << 16) |
+                   ((uint32_t)code << 8) | (code + k_len_extra[sym - 257]);
+        return BAD_ENTRY;
     }
     if (sym < 30)
-        return MKE(T_LEN, k_dst_extra[sym], k_dst_base[sym], 0);
-    return MKE(T_BAD, 0, 0, 0);
+        return ((uint32_t)k_dst_base[sym] << 16) |
+               ((uint32_t)code << 8) | (code + k_dst_extra[sym]);
+    return BAD_ENTRY;
 }
 
-static uint32_t bit_reverse(uint32_t code, unsigned len)
+static inline unsigned bsr32(uint32_t x)
 {
-    code = ((code & 0x5555u) << 1) | ((code >> 1) & 0x5555u);
-    code = ((code & 0x3333u) << 2) | ((code >> 2) & 0x3333u);
-    code = ((code & 0x0f0fu) << 4) | ((code >> 4) & 0x0f0fu);
-    code = ((code & 0x00ffu) << 8) | ((code >> 8) & 0x00ffu);
-    return code >> (16 - len);
+    return 31 - __builtin_clz(x);
+}
+
+static void copy_entries(uint32_t *dst, const uint32_t *src, unsigned n)
+{
+#ifdef __AVX2__
+    while (n >= 8) {
+        _mm256_storeu_si256((__m256i *)dst, _mm256_loadu_si256((const __m256i *)src));
+        dst += 8;
+        src += 8;
+        n -= 8;
+    }
+#endif
+    while (n--)
+        *dst++ = *src++;
 }
 
 /*
- * Builds a two-level canonical-Huffman decode table (root + subtables).
- * Rejects over-subscribed codes and incomplete codes, except a lone 1-bit
- * code when allow_single is set (same policy as zlib). Unused slots decode to
- * T_BAD so an invalid code is caught at decode time.
+ * Builds a two-level canonical-Huffman decode table (root + subtables) and
+ * returns the root bits actually used. The root is capped at the longest
+ * codeword so small blocks stay cheap to build and incomplete lone-code
+ * tables stay tiny. Root entries are placed by processing codewords in
+ * canonical order and doubling the filled prefix whenever the length grows,
+ * which fills the table with sequential vectorizable copies. Subtables are
+ * sized with the classic codespace walk over the remaining counts.
+ * Rejects over-subscribed codes; incomplete codes only as a lone 1-bit code
+ * when allow_single is set (zlib policy), with the unused slots decoding to
+ * X_BAD so an invalid stream fails at decode time.
  */
-static int build_table(uint32_t *tab, uint32_t cap, unsigned root,
-                       const uint8_t *lens, unsigned n, unsigned kind,
-                       int allow_single)
+static int build_table(uint32_t *tab, unsigned cap, const uint8_t *lens,
+                       unsigned n, unsigned kind, int allow_single,
+                       unsigned root_max, unsigned *root_ret)
 {
-    unsigned count[16], remain[16], next[16], offs[17];
+    unsigned count[16], remain[16], offs[17];
     uint16_t sorted[288];
-    const uint32_t rsize = 1u << root;
-    unsigned i, len, max, total = 0;
+    unsigned root, max_len = 0, rsize, total, k, len;
+    unsigned cur_end = 1;
+    uint32_t codeword = 0, used;
     int left;
 
     for (len = 0; len < 16; len++)
         count[len] = 0;
-    for (i = 0; i < n; i++)
-        count[lens[i]]++;
-    count[0] = 0;
-    for (max = 15; max > 0 && !count[max]; max--)
-        ;
+    for (k = 0; k < n; k++) {
+        count[lens[k]]++;
+        if (lens[k] > max_len)
+            max_len = lens[k];
+    }
 
-    if (max == 0) {
-        for (i = 0; i < rsize; i++)
-            tab[i] = MKE(T_BAD, 0, 0, 1);
+    root = root_max < max_len ? root_max : max_len;
+    if (root < 1)
+        root = 1;
+    rsize = 1u << root;
+    *root_ret = root;
+
+    if (max_len == 0) {
+        for (k = 0; k < rsize; k++)
+            tab[k] = BAD_ENTRY;
         return 0;
     }
 
@@ -150,75 +188,91 @@ static int build_table(uint32_t *tab, uint32_t cap, unsigned root,
         if (left < 0)
             return SANG_INFLATE_E_BAD_TABLE;
     }
-    if (left > 0 && !(allow_single && max == 1))
-        return SANG_INFLATE_E_BAD_TABLE;
-    /* A complete code overwrites every slot below; only a lone code leaves gaps. */
-    if (left > 0)
-        for (i = 0; i < rsize; i++)
-            tab[i] = MKE(T_BAD, 0, 0, 1);
-
-    offs[1] = 0;
-    for (len = 1; len < 16; len++)
-        offs[len + 1] = offs[len] + count[len];
-    for (i = 0; i < n; i++)
-        if (lens[i])
-            sorted[offs[lens[i]]++] = (uint16_t)i;
-    total = offs[16];
-
-    {
-        unsigned code = 0, prev = 0;
-        for (len = 1; len < 16; len++) {
-            code = (code + prev) << 1;
-            next[len] = code;
-            prev = count[len];
-            remain[len] = count[len];
-        }
+    if (left > 0) {
+        if (!(allow_single && max_len == 1))
+            return SANG_INFLATE_E_BAD_TABLE;
+        /* Lone 1-bit code; the unused codeword decodes to X_BAD. */
+        for (k = 0; k < rsize; k++)
+            tab[k] = BAD_ENTRY;
+        for (k = 0; k < n; k++)
+            if (lens[k]) {
+                tab[0] = make_entry(kind, k, 1);
+                break;
+            }
+        return 0;
     }
 
+    offs[1] = 0;
+    for (len = 1; len < 16; len++) {
+        offs[len + 1] = offs[len] + count[len];
+        remain[len] = count[len];
+    }
+    total = offs[16];
+    for (k = 0; k < n; k++)
+        if (lens[k])
+            sorted[offs[lens[k]]++] = (uint16_t)k;
+
+    /* Root pass: codewords of length <= root, in canonical order. */
+    for (k = 0; k < total && lens[sorted[k]] <= root; k++) {
+        unsigned sym = sorted[k];
+        len = lens[sym];
+        /* Grow the filled prefix to 2^len, copying the old half up. */
+        while (cur_end < (1u << len)) {
+            copy_entries(tab + cur_end, tab, cur_end);
+            cur_end <<= 1;
+        }
+        tab[codeword] = make_entry(kind, sym, len);
+        remain[len]--;
+        if (k + 1 < total) {
+            uint32_t bit = 1u << bsr32(codeword ^ ((1u << len) - 1));
+            codeword = (codeword & (bit - 1)) | bit;
+        }
+    }
+    /* Replicate the filled prefix across the whole root table. */
+    while (cur_end < rsize) {
+        copy_entries(tab + cur_end, tab, cur_end);
+        cur_end <<= 1;
+    }
+    if (k == total)
+        return 0;
+
+    /* Subtable pass: same enumeration continues for codewords > root bits. */
+    used = rsize;
     {
-        uint32_t used = rsize, sub_start = 0, sub_size = 0;
-        uint32_t cur_prefix = 0xffffffffu;
-        unsigned k;
-        for (k = 0; k < total; k++) {
+        uint32_t cur_prefix = 0xffffffffu, sub_start = 0, sub_size = 0;
+        for (; k < total; k++) {
             unsigned sym = sorted[k];
-            uint32_t base, j;
+            uint32_t prefix = codeword & (rsize - 1);
+            uint32_t e, j;
             len = lens[sym];
-            uint32_t rev = bit_reverse(next[len]++, len);
-            base = entry_base(kind, sym);
-            if (len <= root) {
-                uint32_t e = base | (len + E_EXTRA(base));
-                for (j = rev; j < rsize; j += 1u << len)
-                    tab[j] = e;
-            } else {
-                uint32_t prefix = rev & (rsize - 1);
-                if (prefix != cur_prefix) {
-                    unsigned cb = len - root;
-                    int lf = 1 << cb;
-                    while (cb + root < max) {
-                        lf -= (int)remain[cb + root];
-                        if (lf <= 0)
-                            break;
-                        cb++;
-                        lf <<= 1;
-                    }
-                    sub_size = 1u << cb;
-                    if (used + sub_size > cap)
-                        return SANG_INFLATE_E_BAD_TABLE;
-                    sub_start = used;
-                    used += sub_size;
-                    cur_prefix = prefix;
-                    if (left > 0)
-                        for (j = 0; j < sub_size; j++)
-                            tab[sub_start + j] = MKE(T_BAD, 0, 0, 1);
-                    tab[prefix] = MKE(T_SUB, cb, sub_start, root);
+            if (prefix != cur_prefix) {
+                unsigned cb = len - root;
+                int lf = 1 << cb;
+                while (cb + root < max_len) {
+                    lf -= (int)remain[cb + root];
+                    if (lf <= 0)
+                        break;
+                    cb++;
+                    lf <<= 1;
                 }
-                {
-                    uint32_t e = base | (len + E_EXTRA(base));
-                    for (j = rev >> root; j < sub_size; j += 1u << (len - root))
-                        tab[sub_start + j] = e;
-                }
+                sub_size = 1u << cb;
+                if (used + sub_size > cap)
+                    return SANG_INFLATE_E_BAD_TABLE;
+                sub_start = used;
+                used += sub_size;
+                cur_prefix = prefix;
+                tab[prefix] = X_EXC | X_SUB | ((uint32_t)cb << 8) | root |
+                              ((uint32_t)sub_start << 16);
             }
+            e = make_entry(kind, sym, len - root);
+            for (j = sub_start + (codeword >> root); j < sub_start + sub_size;
+                 j += 1u << (len - root))
+                tab[j] = e;
             remain[len]--;
+            if (k + 1 < total) {
+                uint32_t bit = 1u << bsr32(codeword ^ ((1u << len) - 1));
+                codeword = (codeword & (bit - 1)) | bit;
+            }
         }
     }
     return 0;
@@ -271,23 +325,28 @@ int sang_inflate_raw(const uint8_t *in, size_t in_len, uint8_t *out,
 #define FAIL(c) return (*out_len = 0, (c))
 
 /*
- * Bit buffer: after REFILL() at least 56 bits are valid. Past the real end of
- * input, zero "virtual" bytes are appended and counted in ov; consuming any of
- * them means the stream was truncated, detected on the next slow refill or at
- * block end, so the hot path pays nothing for it.
+ * Bit buffer: after REFILL at least 56 consumable bits are valid. Past the
+ * real end of input, zero "virtual" bytes are appended and counted in ov;
+ * consuming any of them means the stream was truncated, detected on the next
+ * slow refill or at block end, so the hot path pays nothing for it.
+ *
+ * bc's low byte is the exact valid-bit count; higher bits hold garbage
+ * because consumption does bc -= entry with the full entry. All uses read
+ * bc through a 6-bit mask. Consumed entries keep bits 7-5 of the entry
+ * zero, so the count and the entry share the low byte.
  */
 #define REFILL()                                                              \
     do {                                                                      \
-        if (LIKELY(ip + 8 <= in_len)) {                                       \
-            bb |= load64(in + ip) << bc;                                      \
-            ip += (63 - bc) >> 3;                                             \
+        if (LIKELY(in_len - ip >= 8)) {                                       \
+            bb |= load64(in + ip) << (bc & 63);                               \
+            ip += 7 - ((bc >> 3) & 7);                                        \
             bc |= 56;                                                         \
         } else {                                                              \
-            if (UNLIKELY(ov * 8u > bc))                                       \
-                FAIL(SANG_INFLATE_E_TRUNCATED);                               \
-            while (bc <= 56) {                                                \
+            if (UNLIKELY(ov * 8u > (bc & 63)))                                \
+                FAIL(SANG_INFLATE_E_TRUNCATED);                                \
+            while ((bc & 63) < 56) {                                          \
                 if (ip < in_len)                                              \
-                    bb |= (uint64_t)in[ip++] << bc;                           \
+                    bb |= (uint64_t)in[ip++] << (bc & 63);                    \
                 else                                                          \
                     ov++;                                                     \
                 bc += 8;                                                      \
@@ -299,33 +358,23 @@ int sang_inflate_raw(const uint8_t *in, size_t in_len, uint8_t *out,
 #define GETBITS(v, n)                                                         \
     do {                                                                      \
         REFILL();                                                             \
-        (v) = (unsigned)BZHI(bb, (n));                                        \
+        (v) = (unsigned)(bb & (((uint64_t)1 << (n)) - 1));                    \
         DROP(n);                                                              \
     } while (0)
 
-/* Pure lookup (root, then subtable); the entry is consumed separately. */
-#define FETCH(e, tab, root)                                                   \
-    do {                                                                      \
-        (e) = (tab)[BZHI(bb, (root))];                                        \
-        if (UNLIKELY(E_TYPE(e) == T_SUB))                                     \
-            (e) = (tab)[E_VAL(e) + BZHI(bb >> (root), E_EXTRA(e))];           \
-    } while (0)
-
-/* Consumes the entry and yields base + extra bits (the extra bits sit above the code). */
-#define TAKE(v, e)                                                            \
-    do {                                                                      \
-        uint64_t saved_ = bb;                                                 \
-        DROP(E_LEN(e));                                                       \
-        (v) = E_VAL(e) + (size_t)(BZHI(saved_, E_LEN(e)) >> (E_LEN(e) - E_EXTRA(e))); \
-    } while (0)
-
-/* Caller guarantees ip + 8 <= in_len. */
+/* Caller guarantees ip + 8 <= in_len (fast loop keeps 16 bytes of slack). */
 #define REFILL_FAST()                                                         \
     do {                                                                      \
-        bb |= load64(in + ip) << bc;                                          \
-        ip += (63 - bc) >> 3;                                                 \
+        bb |= load64(in_p) << (bc & 63);                                      \
+        in_p += 7 - ((bc >> 3) & 7);                                          \
         bc |= 56;                                                             \
     } while (0)
+
+/* Consume an already-fetched entry; needs its bits present in bb. */
+#define CONSUME(e) (saved = bb, bb = SHRX(bb, (e)), bc -= (e))
+
+/* Value = base + extra bits of a consumed length/distance entry. */
+#define TAKE_EXTRA(e) ((size_t)(BZHI(saved, (e)) >> E_CODE(e)))
 
 #define PUT_LIT(e)                                                            \
     do {                                                                      \
@@ -342,24 +391,42 @@ static inline void copy8(uint8_t *dst, const uint8_t *src)
     __builtin_memcpy(dst, &v, 8);
 }
 
-/* Needs 32 spare bytes after dp + length: vector stores overshoot the match. */
+/*
+ * Fast-loop match copy; the caller guarantees 322 spare bytes after op, so
+ * vector stores may overshoot the match by up to 63 bytes but stay inside
+ * out[] (the API permits clobbering bytes past *out_len up to out_cap).
+ * Needs 32 spare bytes after dp + length for the dist >= 32 path... covered
+ * by the same slack.
+ */
 static inline void copy_match_slack(uint8_t *dp, size_t dist, size_t length)
 {
     const uint8_t *sp = dp - dist;
 #ifdef __AVX2__
     if (LIKELY(dist >= 32)) {
-        _mm256_storeu_si256((__m256i *)dp, _mm256_loadu_si256((const __m256i *)sp));
-        if (UNLIKELY(length > 32)) {
+        if (LIKELY(length <= 32)) {
+            _mm256_storeu_si256((__m256i *)dp, _mm256_loadu_si256((const __m256i *)sp));
+            return;
+        }
+        if (LIKELY(dist >= 64)) {
             uint8_t *end = dp + length;
-            dp += 32;
-            sp += 32;
+            do {
+                _mm256_storeu_si256((__m256i *)dp, _mm256_loadu_si256((const __m256i *)sp));
+                _mm256_storeu_si256((__m256i *)(dp + 32),
+                                    _mm256_loadu_si256((const __m256i *)(sp + 32)));
+                dp += 64;
+                sp += 64;
+            } while (dp < end);
+            return;
+        }
+        {
+            uint8_t *end = dp + length;
             do {
                 _mm256_storeu_si256((__m256i *)dp, _mm256_loadu_si256((const __m256i *)sp));
                 dp += 32;
                 sp += 32;
             } while (dp < end);
+            return;
         }
-        return;
     }
     if (LIKELY(dist >= 8)) {
         if (LIKELY(length <= 16)) {
@@ -424,8 +491,10 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
 {
     tables_t T __attribute__((aligned(64)));
     uint8_t ll[288 + 32];
-    uint64_t bb = 0;
+    uint64_t bb = 0, saved = 0;
     unsigned bc = 0, ov = 0;
+    unsigned lit_root, dst_root, pre_root;
+    uint32_t lit_mask, dst_mask, pre_mask;
     size_t ip = 0, op = 0;
     int cur = 0, final;
 
@@ -445,7 +514,7 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
             size_t len, nlen, nbytes;
             unsigned drop = bc & 7;
             DROP(drop);
-            nbytes = bc >> 3;
+            nbytes = (bc & 63) >> 3;
             if (nbytes < ov)
                 FAIL(SANG_INFLATE_E_TRUNCATED);
             ip -= nbytes - ov; /* hand whole buffered bytes back */
@@ -477,13 +546,15 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
                 for (; i < 280; i++) ll[i] = 7;
                 for (; i < 288; i++) ll[i] = 8;
                 for (; i < 320; i++) ll[i] = 5;
-                if (build_table(T.lit, LIT_CAP, LIT_ROOT, ll, 288, KIND_LIT, 0) ||
-                    build_table(T.dst, DST_CAP, DST_ROOT, ll + 288, 32, KIND_DST, 0))
+                if (build_table(T.lit, LIT_CAP, ll, 288, KIND_LIT, 0, LIT_ROOT_MAX,
+                                &lit_root) ||
+                    build_table(T.dst, DST_CAP, ll + 288, 32, KIND_DST, 0, DST_ROOT_MAX,
+                                &dst_root))
                     FAIL(SANG_INFLATE_E_BAD_TABLE);
                 cur = 1;
             }
         } else if (btype == 2) {
-            uint32_t pre[1u << PRE_ROOT];
+            uint32_t pre[1u << PRE_ROOT_MAX];
             uint8_t pl[19];
             unsigned hlit, hdist, hclen, total, i = 0, v;
 
@@ -500,8 +571,10 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
                 GETBITS(v, 3);
                 pl[k_pre_order[i]] = (uint8_t)v;
             }
-            if (build_table(pre, 1u << PRE_ROOT, PRE_ROOT, pl, 19, KIND_PRE, 0))
+            if (build_table(pre, 1u << PRE_ROOT_MAX, pl, 19, KIND_PRE, 0, PRE_ROOT_MAX,
+                            &pre_root))
                 FAIL(SANG_INFLATE_E_BAD_TABLE);
+            pre_mask = (1u << pre_root) - 1;
 
             total = hlit + hdist;
             i = 0;
@@ -509,10 +582,10 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
                 uint32_t e;
                 unsigned sym, rep, val;
                 REFILL();
-                e = pre[BZHI(bb, PRE_ROOT)];
-                if (UNLIKELY(E_TYPE(e) == T_BAD))
+                e = pre[bb & pre_mask];
+                if (UNLIKELY(e & X_EXC))
                     FAIL(SANG_INFLATE_E_BAD_TABLE);
-                DROP(E_LEN(e));
+                DROP(E_BITS(e));
                 sym = E_VAL(e);
                 if (sym < 16) {
                     ll[i++] = (uint8_t)sym;
@@ -522,15 +595,15 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
                     if (i == 0)
                         FAIL(SANG_INFLATE_E_BAD_TABLE);
                     val = ll[i - 1];
-                    rep = 3 + (unsigned)BZHI(bb, 2);
+                    rep = 3 + (unsigned)(bb & 3u);
                     DROP(2);
                 } else if (sym == 17) {
                     val = 0;
-                    rep = 3 + (unsigned)BZHI(bb, 3);
+                    rep = 3 + (unsigned)(bb & 7u);
                     DROP(3);
                 } else {
                     val = 0;
-                    rep = 11 + (unsigned)BZHI(bb, 7);
+                    rep = 11 + (unsigned)(bb & 0x7fu);
                     DROP(7);
                 }
                 if (rep > total - i)
@@ -540,85 +613,148 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
             }
             if (ll[256] == 0) /* no end-of-block code */
                 FAIL(SANG_INFLATE_E_BAD_TABLE);
-            if (build_table(T.lit, LIT_CAP, LIT_ROOT, ll, hlit, KIND_LIT, 1) ||
-                build_table(T.dst, DST_CAP, DST_ROOT, ll + hlit, hdist, KIND_DST, 1))
+            if (build_table(T.lit, LIT_CAP, ll, hlit, KIND_LIT, 1, LIT_ROOT_MAX,
+                            &lit_root) ||
+                build_table(T.dst, DST_CAP, ll + hlit, hdist, KIND_DST, 1,
+                            DST_ROOT_MAX, &dst_root))
                 FAIL(SANG_INFLATE_E_BAD_TABLE);
         } else {
             FAIL(SANG_INFLATE_E_BAD_BLOCK_TYPE);
         }
 
+        lit_mask = (1u << lit_root) - 1;
+        dst_mask = (1u << dst_root) - 1;
+
         {
             uint32_t e;
 
             /*
-             * Hot loop: needs 16 input bytes (two unchecked refills) and 290 output
-             * bytes (max RFC 1951 match 258 + 32-byte AVX2 store slack).
+             * Hot loop: needs 16 input bytes (unchecked 8-byte refills) and
+             * 322 output bytes (max match 258 + 64-byte copy-pair overshoot).
+             * The next litlen entry is preloaded before each item so the
+             * table load latency overlaps with the current item's work.
+             * Bit accounting: a literal run consumes at most 45 bits before
+             * its refill; the pre-offset check guarantees 28 bits for the
+             * distance, capping any chain at 55 of the 56 guaranteed bits.
              */
-            if (ip + 16 <= in_len && out_cap - op >= 290) {
-                const size_t in_fast = in_len - 16;
-                const size_t out_fast = out_cap - 290;
+            if (ip + 16 <= in_len && out_cap - op >= 322) {
+                const uint8_t *in_p = in + ip;
+                const uint8_t *in_fast = in + in_len - 16;
+                uint8_t *out_p = out + op;
+                uint8_t *out_fast = out + out_cap - 322;
+
                 REFILL_FAST();
-                FETCH(e, T.lit, LIT_ROOT);
-                while (LIKELY(ip <= in_fast && op <= out_fast)) {
-                    if (E_IS_LIT(e)) {
-                        DROP(E_LEN(e));
-                        out[op++] = (uint8_t)E_VAL(e);
-                        FETCH(e, T.lit, LIT_ROOT);
-                        if (E_IS_LIT(e)) {
-                            DROP(E_LEN(e));
-                            out[op++] = (uint8_t)E_VAL(e);
-                            FETCH(e, T.lit, LIT_ROOT);
-                            if (E_IS_LIT(e)) {
-                                DROP(E_LEN(e));
-                                out[op++] = (uint8_t)E_VAL(e);
+                e = T.lit[bb & lit_mask];
+                while (LIKELY(in_p <= in_fast && out_p <= out_fast)) {
+                    size_t length, dist;
+                    uint32_t d;
+
+                    CONSUME(e);
+                    if (LIKELY(E_IS_LIT(e))) {
+                        uint8_t l1 = (uint8_t)E_VAL(e);
+                        e = T.lit[bb & lit_mask];
+                        CONSUME(e);
+                        *out_p++ = l1;
+                        if (LIKELY(E_IS_LIT(e))) {
+                            uint8_t l2 = (uint8_t)E_VAL(e);
+                            e = T.lit[bb & lit_mask];
+                            CONSUME(e);
+                            *out_p++ = l2;
+                            if (LIKELY(E_IS_LIT(e))) {
+                                *out_p++ = (uint8_t)E_VAL(e);
                                 REFILL_FAST();
-                                FETCH(e, T.lit, LIT_ROOT);
+                                e = T.lit[bb & lit_mask];
                                 continue;
                             }
                         }
-                        REFILL_FAST();
                     }
-                    if (LIKELY(E_TYPE(e) == T_LEN)) {
-                        uint32_t d;
-                        size_t length, dist;
-                        TAKE(length, e);
-                        FETCH(d, T.dst, DST_ROOT);
-                        if (UNLIKELY(E_TYPE(d) != T_LEN))
+                    /* e is a consumed non-literal: length, EOB, bad, or done. */
+                    if (UNLIKELY(e & X_EXC)) {
+                        if (e & X_EOB) {
+                            ip = (size_t)(in_p - in);
+                            op = (size_t)(out_p - out);
+                            goto block_done;
+                        }
+                        if (e & X_BAD)
                             FAIL(SANG_INFLATE_E_BAD_SYMBOL);
-                        TAKE(dist, d);
+                        /* Subtable entry: root bits were consumed above. */
+                        e = T.lit[E_VAL(e) + (bb & SUB_MASK(e))];
+                        CONSUME(e);
+                        if (LIKELY(E_IS_LIT(e))) {
+                            *out_p++ = (uint8_t)E_VAL(e);
+                            REFILL_FAST();
+                            e = T.lit[bb & lit_mask];
+                            continue;
+                        }
+                        if (e & X_EOB) {
+                            ip = (size_t)(in_p - in);
+                            op = (size_t)(out_p - out);
+                            goto block_done;
+                        }
+                    }
+                    /* Length entry (from root or subtable). */
+                    length = E_VAL(e) + TAKE_EXTRA(e);
+                    if (UNLIKELY((bc & 63) < 28))
                         REFILL_FAST();
-                        FETCH(e, T.lit, LIT_ROOT);
-                        if (UNLIKELY(dist > op))
-                            FAIL(SANG_INFLATE_E_BAD_DISTANCE);
-                        copy_match_slack(out + op, dist, length);
-                        op += length;
-                        continue;
+                    d = T.dst[bb & dst_mask];
+                    CONSUME(d);
+                    if (UNLIKELY(d & X_EXC)) {
+                        if (d & X_BAD)
+                            FAIL(SANG_INFLATE_E_BAD_SYMBOL);
+                        d = T.dst[E_VAL(d) + (bb & SUB_MASK(d))];
+                        CONSUME(d);
                     }
-                    if (E_TYPE(e) == T_EOB) {
-                        DROP(E_LEN(e));
-                        goto block_done;
-                    }
-                    FAIL(SANG_INFLATE_E_BAD_SYMBOL);
+                    dist = E_VAL(d) + TAKE_EXTRA(d);
+                    if (UNLIKELY(dist > (size_t)(out_p - out)))
+                        FAIL(SANG_INFLATE_E_BAD_DISTANCE);
+                    REFILL_FAST();
+                    e = T.lit[bb & lit_mask];
+                    copy_match_slack(out_p, dist, length);
+                    out_p += length;
                 }
+                ip = (size_t)(in_p - in);
+                op = (size_t)(out_p - out);
             }
 
-            /* Careful loop for the stream tail: one symbol per iteration, fully checked. */
+            /* Careful loop for the stream tail: one symbol per iteration. */
             for (;;) {
                 REFILL();
-                FETCH(e, T.lit, LIT_ROOT);
+                e = T.lit[bb & lit_mask];
+                CONSUME(e);
                 if (E_IS_LIT(e)) {
-                    DROP(E_LEN(e));
                     PUT_LIT(e);
                     continue;
                 }
-                if (LIKELY(E_TYPE(e) == T_LEN)) {
-                    uint32_t d;
-                    size_t length, dist;
-                    TAKE(length, e);
-                    FETCH(d, T.dst, DST_ROOT);
-                    if (UNLIKELY(E_TYPE(d) != T_LEN))
+                if (e & X_EXC) {
+                    if (e & X_EOB)
+                        break;
+                    if (e & X_BAD)
                         FAIL(SANG_INFLATE_E_BAD_SYMBOL);
-                    TAKE(dist, d);
+                    e = T.lit[E_VAL(e) + (bb & SUB_MASK(e))];
+                    CONSUME(e);
+                    if (E_IS_LIT(e)) {
+                        PUT_LIT(e);
+                        continue;
+                    }
+                    if (e & X_EOB)
+                        break;
+                    if (e & X_BAD)
+                        FAIL(SANG_INFLATE_E_BAD_SYMBOL);
+                }
+                {
+                    size_t length, dist;
+                    uint32_t d;
+                    length = E_VAL(e) + TAKE_EXTRA(e);
+                    REFILL();
+                    d = T.dst[bb & dst_mask];
+                    CONSUME(d);
+                    if (UNLIKELY(d & X_EXC)) {
+                        if (d & X_BAD)
+                            FAIL(SANG_INFLATE_E_BAD_SYMBOL);
+                        d = T.dst[E_VAL(d) + (bb & SUB_MASK(d))];
+                        CONSUME(d);
+                    }
+                    dist = E_VAL(d) + TAKE_EXTRA(d);
                     if (UNLIKELY(dist > op))
                         FAIL(SANG_INFLATE_E_BAD_DISTANCE);
                     if (UNLIKELY(length > out_cap - op))
@@ -632,22 +768,17 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
                     }
                     continue;
                 }
-                if (E_TYPE(e) == T_EOB) {
-                    DROP(E_LEN(e));
-                    break;
-                }
-                FAIL(SANG_INFLATE_E_BAD_SYMBOL);
             }
         }
     block_done:
-        if (ov * 8u > bc)
+        if (ov * 8u > (bc & 63))
             FAIL(SANG_INFLATE_E_TRUNCATED);
     } while (!final);
 
-    if (ov * 8u > bc)
+    if (ov * 8u > (bc & 63))
         FAIL(SANG_INFLATE_E_TRUNCATED);
     *out_len = op;
     if (in_used)
-        *in_used = ip - ((bc - ov * 8u) >> 3);
+        *in_used = ip - (((bc & 63) - ov * 8u) >> 3);
     return SANG_INFLATE_OK;
 }
