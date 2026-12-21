@@ -334,31 +334,75 @@ int sang_inflate_raw(const uint8_t *in, size_t in_len, uint8_t *out,
         out[op++] = (uint8_t)E_VAL(e);                                        \
     } while (0)
 
+/* Unaligned 8-byte load/store helpers for branchless short-match copies. */
+static inline void copy8(uint8_t *dst, const uint8_t *src)
+{
+    uint64_t v;
+    __builtin_memcpy(&v, src, 8);
+    __builtin_memcpy(dst, &v, 8);
+}
+
 /* Needs 32 spare bytes after dp + length: vector stores overshoot the match. */
 static inline void copy_match_slack(uint8_t *dp, size_t dist, size_t length)
 {
     const uint8_t *sp = dp - dist;
-    uint8_t *end = dp + length;
 #ifdef __AVX2__
-    if (dist >= 32) {
-        do {
-            _mm256_storeu_si256((__m256i *)dp, _mm256_loadu_si256((const __m256i *)sp));
+    if (LIKELY(dist >= 32)) {
+        _mm256_storeu_si256((__m256i *)dp, _mm256_loadu_si256((const __m256i *)sp));
+        if (UNLIKELY(length > 32)) {
+            uint8_t *end = dp + length;
             dp += 32;
             sp += 32;
-        } while (dp < end);
-    } else if (dist >= 16) {
-        do {
-            _mm_storeu_si128((__m128i *)dp, _mm_loadu_si128((const __m128i *)sp));
-            dp += 16;
-            sp += 16;
-        } while (dp < end);
-    } else if (dist == 1) {
+            do {
+                _mm256_storeu_si256((__m256i *)dp, _mm256_loadu_si256((const __m256i *)sp));
+                dp += 32;
+                sp += 32;
+            } while (dp < end);
+        }
+        return;
+    }
+    if (LIKELY(dist >= 8)) {
+        if (LIKELY(length <= 16)) {
+            copy8(dp, sp);
+            copy8(dp + 8, sp + 8);
+            return;
+        }
+        if (dist >= 16) {
+            uint8_t *end = dp + length;
+            do {
+                _mm_storeu_si128((__m128i *)dp, _mm_loadu_si128((const __m128i *)sp));
+                dp += 16;
+                sp += 16;
+            } while (dp < end);
+            return;
+        }
+        {
+            uint8_t *end = dp + length;
+            __m128i pat = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)sp),
+                                           _mm_load_si128((const __m128i *)k_rep[dist]));
+            size_t step = 16 - 16 % dist;
+            do {
+                _mm_storeu_si128((__m128i *)dp, pat);
+                dp += step;
+            } while (dp < end);
+            return;
+        }
+    }
+    if (dist == 1) {
         __m256i v = _mm256_set1_epi8((char)*sp);
-        do {
-            _mm256_storeu_si256((__m256i *)dp, v);
+        _mm256_storeu_si256((__m256i *)dp, v);
+        if (UNLIKELY(length > 32)) {
+            uint8_t *end = dp + length;
             dp += 32;
-        } while (dp < end);
-    } else {
+            do {
+                _mm256_storeu_si256((__m256i *)dp, v);
+                dp += 32;
+            } while (dp < end);
+        }
+        return;
+    }
+    {
+        uint8_t *end = dp + length;
         /* Step is a multiple of dist so the pattern phase stays aligned. */
         __m128i pat = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)sp),
                                        _mm_load_si128((const __m128i *)k_rep[dist]));
@@ -369,6 +413,7 @@ static inline void copy_match_slack(uint8_t *dp, size_t dist, size_t length)
         } while (dp < end);
     }
 #else
+    uint8_t *end = dp + length;
     while (dp < end)
         *dp++ = *sp++;
 #endif
@@ -377,7 +422,7 @@ static inline void copy_match_slack(uint8_t *dp, size_t dist, size_t length)
 int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
                         size_t out_cap, size_t *out_len, size_t *in_used)
 {
-    tables_t T;
+    tables_t T __attribute__((aligned(64)));
     uint8_t ll[288 + 32];
     uint64_t bb = 0;
     unsigned bc = 0, ov = 0;
@@ -506,14 +551,15 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
             uint32_t e;
 
             /*
-             * Hot loop: needs 16 input bytes (two unchecked refills) and 3 output
-             * bytes (literal run) per iteration; matches are bounds-checked.
-             * The next litlen entry is fetched before the copy to overlap latency.
+             * Hot loop: needs 16 input bytes (two unchecked refills) and 290 output
+             * bytes (max RFC 1951 match 258 + 32-byte AVX2 store slack).
              */
-            if (ip + 16 <= in_len && out_cap - op >= 3) {
+            if (ip + 16 <= in_len && out_cap - op >= 290) {
+                const size_t in_fast = in_len - 16;
+                const size_t out_fast = out_cap - 290;
                 REFILL_FAST();
                 FETCH(e, T.lit, LIT_ROOT);
-                while (LIKELY(ip + 16 <= in_len && out_cap - op >= 3)) {
+                while (LIKELY(ip <= in_fast && op <= out_fast)) {
                     if (E_IS_LIT(e)) {
                         DROP(E_LEN(e));
                         out[op++] = (uint8_t)E_VAL(e);
@@ -542,18 +588,10 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
                         TAKE(dist, d);
                         REFILL_FAST();
                         FETCH(e, T.lit, LIT_ROOT);
-                        if (UNLIKELY(dist > op || length > out_cap - op))
-                            FAIL(dist > op ? SANG_INFLATE_E_BAD_DISTANCE : SANG_INFLATE_E_OVERFLOW);
-                        if (LIKELY(out_cap - op - length >= 32)) {
-                            copy_match_slack(out + op, dist, length);
-                            op += length;
-                        } else {
-                            const uint8_t *sp = out + op - dist;
-                            uint8_t *dp = out + op, *end = dp + length;
-                            op += length;
-                            while (dp < end)
-                                *dp++ = *sp++;
-                        }
+                        if (UNLIKELY(dist > op))
+                            FAIL(SANG_INFLATE_E_BAD_DISTANCE);
+                        copy_match_slack(out + op, dist, length);
+                        op += length;
                         continue;
                     }
                     if (E_TYPE(e) == T_EOB) {
