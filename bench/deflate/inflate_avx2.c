@@ -576,7 +576,9 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
             while (i < total) {
                 uint32_t e;
                 unsigned sym, rep, val;
-                REFILL();
+                /* 15 bits cover any precode codeword plus repeat extras. */
+                if (UNLIKELY((bc & 63) < 15))
+                    REFILL();
                 e = pre[bb & pre_mask];
                 if (UNLIKELY(e & X_EXC))
                     FAIL(SANG_INFLATE_E_BAD_TABLE);
