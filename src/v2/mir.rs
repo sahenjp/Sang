@@ -330,6 +330,13 @@ pub(crate) struct DebugLocations {
     pub variables: Vec<DebugVariable>,
 }
 
+#[derive(Clone, Copy)]
+struct LoopScope {
+    exit: BlockId,
+    continue_target: Option<BlockId>,
+    scope_depth: usize,
+}
+
 struct Builder<'a> {
     debug: Option<DebugLocations>,
     location: u32,
@@ -338,6 +345,7 @@ struct Builder<'a> {
     blocks: Vec<MirBlock>,
     /// Lexically live buffer frees and handler exits, in acquisition order.
     cleanups: Vec<MirInst>,
+    loops: Vec<LoopScope>,
     /// Where an aborting call or `perform` jumps: the innermost enclosing
     /// `handle` unwind block, then the function's propagate epilogue.
     propagate: Vec<BlockId>,
@@ -360,6 +368,7 @@ impl Builder<'_> {
             locals: Vec::new(),
             blocks: Vec::new(),
             cleanups: Vec::new(),
+            loops: Vec::new(),
             propagate: Vec::new(),
             abortable,
             effects,
@@ -607,13 +616,14 @@ impl Builder<'_> {
                 HirStmt::Assign(s) => s.span.start,
                 HirStmt::IndexAssign(s) => s.span.start,
                 HirStmt::For(s) => s.span.start,
+                HirStmt::Break(span) | HirStmt::Continue(span) => span.start,
                 HirStmt::While(e, _) | HirStmt::Eval(e) | HirStmt::FrameStore { value: e, .. } => {
                     e.span.start
                 }
             } as u32;
             current = self.lower_stmt(statement, current, env, &mut introduced)?;
         }
-        let (tail, mut end) = match &block.tail {
+        let (tail, end) = match &block.tail {
             Some(tail) => {
                 self.location = tail.span.start as u32;
                 let (value, end) = self.lower_expr(tail, current, env)?;
@@ -621,27 +631,66 @@ impl Builder<'_> {
             }
             None => (None, current),
         };
-        self.emit_cleanups(end, scope);
+        if self.blocks[end].terminator.is_none() {
+            self.emit_cleanups(end, scope);
+        }
         self.cleanups.truncate(scope);
         for name in introduced {
             env.remove(&name);
         }
-        end = self.ensure_open(end)?;
         self.location = outer;
         Ok((tail, end))
     }
 
-    fn ensure_open(&self, block: BlockId) -> Result<BlockId> {
-        if self
-            .blocks
-            .get(block)
-            .ok_or_else(|| Error::new("internal invalid MIR block"))?
-            .terminator
-            .is_some()
-        {
-            Err(Error::new("internal MIR continuation is terminated"))
+    fn lower_arm(
+        &mut self,
+        body: &HirBlock,
+        target: BlockId,
+        env: &mut HashMap<String, VarLoc>,
+        merge: BlockId,
+        ty: Type,
+    ) -> Result<()> {
+        let (tail, end) = self.lower_block(body, target, env)?;
+        if self.blocks[end].terminator.is_none() {
+            self.terminate(
+                end,
+                Terminator::Jump {
+                    target: merge,
+                    args: tail.filter(|_| ty != Type::Unit).into_iter().collect(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn lower_loop_body(
+        &mut self,
+        body: &HirBlock,
+        entry: BlockId,
+        exit: BlockId,
+        env: &mut HashMap<String, VarLoc>,
+    ) -> Result<Option<BlockId>> {
+        self.loops.push(LoopScope {
+            exit,
+            continue_target: None,
+            scope_depth: self.cleanups.len(),
+        });
+        let (_, end) = self.lower_block(body, entry, env)?;
+        let scope = self.loops.pop().unwrap();
+        let falls_through = self.blocks[end].terminator.is_none();
+        if let Some(target) = scope.continue_target {
+            if falls_through {
+                self.terminate(
+                    end,
+                    Terminator::Jump {
+                        target,
+                        args: vec![],
+                    },
+                )?;
+            }
+            Ok(Some(target))
         } else {
-            Ok(block)
+            Ok(falls_through.then_some(end))
         }
     }
 
@@ -719,6 +768,31 @@ impl Builder<'_> {
                 Ok(end)
             }
             HirStmt::IndexAssign(assign) => self.lower_index_assign(assign, current, env),
+            HirStmt::Break(_) | HirStmt::Continue(_) => {
+                let scope = *self
+                    .loops
+                    .last()
+                    .ok_or_else(|| Error::new("internal missing loop target"))?;
+                let target = if matches!(statement, HirStmt::Break(_)) {
+                    scope.exit
+                } else if let Some(target) = scope.continue_target {
+                    target
+                } else {
+                    // Share region cleanup and the for-loop increment with normal fallthrough.
+                    let target = self.block();
+                    self.loops.last_mut().unwrap().continue_target = Some(target);
+                    target
+                };
+                self.emit_cleanups(current, scope.scope_depth);
+                self.terminate(
+                    current,
+                    Terminator::Jump {
+                        target,
+                        args: vec![],
+                    },
+                )?;
+                Ok(current)
+            }
             HirStmt::While(condition, body) => {
                 let header = self.block();
                 let body_block = self.block();
@@ -741,7 +815,9 @@ impl Builder<'_> {
                         else_args: vec![],
                     },
                 )?;
-                let (_, end) = self.lower_block(body, body_block, env)?;
+                let Some(end) = self.lower_loop_body(body, body_block, exit, env)? else {
+                    return Ok(exit);
+                };
                 self.finish_region(current, end, env);
                 self.terminate(
                     end,
@@ -901,7 +977,11 @@ impl Builder<'_> {
 
         let mut body_env = env.clone();
         body_env.insert(loop_stmt.name.clone(), VarLoc::Local(loop_local));
-        let (_, body_end) = self.lower_block(&loop_stmt.body, body_block, &mut body_env)?;
+        let Some(body_end) =
+            self.lower_loop_body(&loop_stmt.body, body_block, exit, &mut body_env)?
+        else {
+            return Ok(exit);
+        };
         self.finish_region(current, body_end, env);
         let current_index = self.local_get(body_end, loop_local, Type::I64);
         let one = self.const_int(body_end, 1);
@@ -1341,14 +1421,7 @@ impl Builder<'_> {
                             arm_env.insert(name.clone(), VarLoc::Ssa(dst));
                         }
                     }
-                    let (tail, end) = self.lower_block(&arm.body, target, &mut arm_env)?;
-                    self.terminate(
-                        end,
-                        Terminator::Jump {
-                            target: merge,
-                            args: tail.filter(|_| expr.ty != Type::Unit).into_iter().collect(),
-                        },
-                    )?;
+                    self.lower_arm(&arm.body, target, &mut arm_env, merge, expr.ty)?;
                 }
                 if expr.ty == Type::Unit {
                     return Ok((self.const_typed(merge, Type::Unit, 0), merge));
@@ -1578,37 +1651,8 @@ impl Builder<'_> {
                     },
                 )?;
 
-                let mut then_env = env.clone();
-                let (then_value, then_end) =
-                    self.lower_block(then_block, then_target, &mut then_env)?;
-                let then_args = if unit {
-                    Vec::new()
-                } else {
-                    then_value.into_iter().collect::<Vec<_>>()
-                };
-                self.terminate(
-                    then_end,
-                    Terminator::Jump {
-                        target: merge,
-                        args: then_args,
-                    },
-                )?;
-
-                let mut else_env = env.clone();
-                let (else_value, else_end) =
-                    self.lower_block(else_block, else_target, &mut else_env)?;
-                let else_args = if unit {
-                    Vec::new()
-                } else {
-                    else_value.into_iter().collect::<Vec<_>>()
-                };
-                self.terminate(
-                    else_end,
-                    Terminator::Jump {
-                        target: merge,
-                        args: else_args,
-                    },
-                )?;
+                self.lower_arm(then_block, then_target, &mut env.clone(), merge, expr.ty)?;
+                self.lower_arm(else_block, else_target, &mut env.clone(), merge, expr.ty)?;
 
                 if unit {
                     return Ok((self.const_typed(merge, Type::Unit, 0), merge));

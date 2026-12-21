@@ -103,6 +103,7 @@ fn collect_block(function: &str, block: &HirBlock, source: &str, out: &mut Vec<E
                 collect_expr(function, &loop_stmt.end, source, out);
                 collect_block(function, &loop_stmt.body, source, out);
             }
+            HirStmt::Break(_) | HirStmt::Continue(_) => {}
             HirStmt::Eval(value) => collect_expr(function, value, source, out),
             HirStmt::FrameStore {
                 value, compound, ..
@@ -470,6 +471,7 @@ fn find_expression<'a>(program: &'a HirProgram, qualified: &str) -> Result<Targe
                         .or_else(|| find_in_expr(&loop_stmt.end, local, OperandContext::None))
                         .or_else(|| block_expr(&loop_stmt.body, local))
                 }
+                HirStmt::Break(_) | HirStmt::Continue(_) => None,
                 HirStmt::Eval(value) => find_in_expr(value, local, OperandContext::None),
                 HirStmt::FrameStore {
                     value, compound, ..

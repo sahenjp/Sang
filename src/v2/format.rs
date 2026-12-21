@@ -38,6 +38,8 @@ fn is_word(kind: TokenKind) -> bool {
             | TokenKind::Resume
             | TokenKind::Let
             | TokenKind::Mut
+            | TokenKind::Break
+            | TokenKind::Continue
             | TokenKind::While
             | TokenKind::For
             | TokenKind::In
@@ -131,6 +133,8 @@ fn collect_block_semicolons(block: &Block, insert: &mut Vec<usize>) {
                 collect_expr_semicolons(&loop_stmt.end, insert);
                 collect_block_semicolons(&loop_stmt.body, insert);
             }
+            Stmt::Break(span) => insert.push(span.start + "break".len()),
+            Stmt::Continue(span) => insert.push(span.start + "continue".len()),
             Stmt::Eval(eval) => {
                 collect_expr_semicolons(&eval.value, insert);
                 insert.push(eval.value.span.end);

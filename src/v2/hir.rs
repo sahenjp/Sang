@@ -835,6 +835,8 @@ pub enum HirStmt {
     Assign(HirAssign),
     IndexAssign(HirIndexAssign),
     For(HirFor),
+    Break(Range<usize>),
+    Continue(Range<usize>),
     While(HirExpr, HirBlock),
     Eval(HirExpr),
     /// Write one word of the enclosing handler frame.
@@ -1167,6 +1169,7 @@ struct Lowering<'a, 'm> {
     handled: Vec<usize>,
     /// Effects whose handler arms are being lowered right now.
     arm_effects: Vec<usize>,
+    loop_handler_depth: Option<usize>,
     /// Whether the enclosing declaration can reach a `perform`.
     enclosing_may_abort: bool,
     /// Outer locals are visible only for diagnostics, never as lambda bindings.
@@ -1235,6 +1238,18 @@ impl Lowering<'_, '_> {
             })
     }
 
+    fn lower_loop_body(
+        &mut self,
+        body: &Block,
+        scopes: &mut Vec<HashMap<String, Binding>>,
+        id: &str,
+    ) -> Result<HirBlock> {
+        let outer = self.loop_handler_depth.replace(self.handled.len());
+        let result = self.lower_block(body, scopes, id);
+        self.loop_handler_depth = outer;
+        result.map(|(body, _)| body)
+    }
+
     fn lower_block(
         &mut self,
         block: &Block,
@@ -1250,7 +1265,7 @@ impl Lowering<'_, '_> {
             let mut while_index = 0usize;
             let mut for_index = 0usize;
             let mut eval_index = 0usize;
-            for statement in &block.statements {
+            for (index, statement) in block.statements.iter().enumerate() {
                 let lowered = match statement {
                     super::syntax::Stmt::Let(binding) => {
                         let id = child_path(base, &format!("let{let_index}"));
@@ -1277,13 +1292,43 @@ impl Lowering<'_, '_> {
                         if condition.ty != Type::Bool {
                             return Err(Error::at("while condition expects bool", condition.span));
                         }
-                        let (body, _) = self.lower_block(body, scopes, &format!("{id}.body"))?;
+                        let body = self.lower_loop_body(body, scopes, &format!("{id}.body"))?;
                         HirStmt::While(condition, body)
                     }
                     super::syntax::Stmt::For(loop_stmt) => {
                         let id = child_path(base, &format!("for{for_index}"));
                         for_index += 1;
                         self.lower_for(loop_stmt, scopes, id)?
+                    }
+                    Stmt::Break(span) | Stmt::Continue(span) => {
+                        let is_break = matches!(statement, Stmt::Break(_));
+                        let keyword = if is_break { "break" } else { "continue" };
+                        let invalid = if !self.arm_effects.is_empty() {
+                            Some("is not allowed inside a handler arm")
+                        } else if let Some(depth) = self.loop_handler_depth {
+                            (depth != self.handled.len()).then_some("cannot cross a handle block")
+                        } else {
+                            Some("outside a loop")
+                        };
+                        if let Some(reason) = invalid {
+                            return Err(Error::at(format!("{keyword} {reason}"), span.clone()));
+                        }
+                        if let Some(next) = block
+                            .statements
+                            .get(index + 1)
+                            .map(Stmt::span)
+                            .or_else(|| block.tail.as_ref().map(|e| e.span.clone()))
+                        {
+                            return Err(Error::at(
+                                format!("unreachable code after {keyword}"),
+                                next,
+                            ));
+                        }
+                        if is_break {
+                            HirStmt::Break(span.clone())
+                        } else {
+                            HirStmt::Continue(span.clone())
+                        }
                     }
                     super::syntax::Stmt::Eval(eval) => {
                         let id = child_path(base, &format!("eval{eval_index}"));
@@ -1604,10 +1649,10 @@ impl Lowering<'_, '_> {
                 false,
                 loop_stmt.name_span.clone(),
             )?;
-            self.lower_block(&loop_stmt.body, scopes, &format!("{id}.body"))
+            self.lower_loop_body(&loop_stmt.body, scopes, &format!("{id}.body"))
         })();
         scopes.pop();
-        let (body, _) = body_result?;
+        let body = body_result?;
         Ok(HirStmt::For(HirFor {
             name: loop_stmt.name.clone(),
             start,
@@ -1649,6 +1694,7 @@ impl Lowering<'_, '_> {
             declared_effects: BTreeSet::new(),
             handled: Vec::new(),
             arm_effects: Vec::new(),
+            loop_handler_depth: None,
             enclosing_may_abort: false,
             outer_locals,
         };
@@ -3277,6 +3323,7 @@ fn free_stmt(
             bound.pop();
             result?;
         }
+        Stmt::Break(_) | Stmt::Continue(_) => {}
         Stmt::Eval(eval) => free_expr(&eval.value, bound, names, span, false)?,
     }
     Ok(())
@@ -3417,6 +3464,7 @@ fn scan_block<'a>(block: &'a Block, scan: &mut SyntaxScan<'a>) {
                 scan_expr(&loop_stmt.end, scan);
                 scan_block(&loop_stmt.body, scan);
             }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Eval(eval) => scan_expr(&eval.value, scan),
         }
     }
@@ -3839,6 +3887,7 @@ pub(super) fn lower_modules(modules: &[&Program], require_main: bool) -> Result<
                 declared_effects,
                 handled: Vec::new(),
                 arm_effects: Vec::new(),
+                loop_handler_depth: None,
                 enclosing_may_abort,
                 outer_locals: HashSet::new(),
             };
@@ -3870,6 +3919,7 @@ pub(super) fn lower_modules(modules: &[&Program], require_main: bool) -> Result<
                 declared_effects,
                 handled: Vec::new(),
                 arm_effects: Vec::new(),
+                loop_handler_depth: None,
                 enclosing_may_abort,
                 outer_locals: HashSet::new(),
             };
@@ -3968,6 +4018,7 @@ fn block_effects(block: &HirBlock, effects: &mut Effects) {
                 expr_effects(&loop_stmt.end, effects);
                 block_effects(&loop_stmt.body, effects);
             }
+            HirStmt::Break(_) | HirStmt::Continue(_) => {}
             HirStmt::Eval(value) => expr_effects(value, effects),
             HirStmt::FrameStore { value, .. } => expr_effects(value, effects),
         }

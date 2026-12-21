@@ -423,7 +423,7 @@ checks every implementation against a Python oracle before timing it.
 - Effects carry `i64` values, arms capture `i64` bindings, and `resume` is
   one-shot and immediate: an arm cannot suspend the caller.
 - Parallelism is limited to synchronous numeric reductions. Lambdas cannot
-  capture their environment. There is no `break`, `continue` or trait system.
+  capture their environment. There is no trait system.
 - Each source file supports 1 MiB and 16,384 meaningful tokens. Each declaration
   has a 1,024-token budget. Expression nesting is limited to 256 levels.
 - Signed division and remainder are checked; addition, subtraction,

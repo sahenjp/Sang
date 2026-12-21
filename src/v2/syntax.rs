@@ -190,6 +190,8 @@ pub enum Stmt {
     Assign(Assign),
     IndexAssign(IndexAssign),
     For(For),
+    Break(Range<usize>),
+    Continue(Range<usize>),
     While {
         condition: Expr,
         body: Block,
@@ -204,7 +206,7 @@ impl Stmt {
             Stmt::Let(stmt) => stmt.span.clone(),
             Stmt::Assign(stmt) => stmt.span.clone(),
             Stmt::IndexAssign(stmt) => stmt.span.clone(),
-            Stmt::While { span, .. } => span.clone(),
+            Stmt::While { span, .. } | Stmt::Break(span) | Stmt::Continue(span) => span.clone(),
             Stmt::For(stmt) => stmt.span.clone(),
             Stmt::Eval(stmt) => stmt.span.clone(),
         }
@@ -379,6 +381,8 @@ pub enum NodeKind {
     IndexAssignStmt,
     ForStmt,
     WhileStmt,
+    BreakStmt,
+    ContinueStmt,
     EvalStmt,
     Literal,
     Variable,
@@ -612,6 +616,8 @@ fn missing_semicolons_in_block(block: &Block) -> usize {
             Stmt::For(loop_stmt) => missing_semicolons_in_expr(&loop_stmt.start)
                 .saturating_add(missing_semicolons_in_expr(&loop_stmt.end))
                 .saturating_add(missing_semicolons_in_block(&loop_stmt.body)),
+            Stmt::Break(span) => usize::from(span.len() == "break".len()),
+            Stmt::Continue(span) => usize::from(span.len() == "continue".len()),
             Stmt::Eval(eval) => usize::from(eval.value.span.end == eval.span.end)
                 .saturating_add(missing_semicolons_in_expr(&eval.value)),
         })
@@ -1463,6 +1469,24 @@ impl<'a> Parser<'a> {
             }
             if self.at(TokenKind::Mut) {
                 statements.push(Stmt::Let(self.let_stmt(true)?));
+                continue;
+            }
+            if self.at(TokenKind::Break) || self.at(TokenKind::Continue) {
+                let is_break = self.at(TokenKind::Break);
+                self.start(if is_break {
+                    NodeKind::BreakStmt
+                } else {
+                    NodeKind::ContinueStmt
+                });
+                let token = self.bump().unwrap();
+                let end = self.finish_statement(token.span.end, &token.text)?;
+                let span = token.span.start..end;
+                self.complete();
+                statements.push(if is_break {
+                    Stmt::Break(span)
+                } else {
+                    Stmt::Continue(span)
+                });
                 continue;
             }
             if self.at(TokenKind::While) {
