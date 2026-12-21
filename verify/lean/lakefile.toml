@@ -1,0 +1,6 @@
+name = "sang-verify"
+defaultTargets = ["Sang"]
+
+[[lean_lib]]
+name = "Sang"
+globs = ["Sang.+"]
