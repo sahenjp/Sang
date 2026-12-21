@@ -880,6 +880,12 @@ fn inst_uses(inst: &MirInst, f: &mut impl FnMut(ValueId)) {
             f(*len);
             f(*fill);
         }
+        MirInst::BytesOf { string, .. } => f(*string),
+        MirInst::Subslice { buffer, start, end, .. } => {
+            f(*buffer);
+            f(*start);
+            f(*end);
+        }
         MirInst::BufferLen { buffer, .. } => f(*buffer),
         MirInst::BufferLoad { buffer, index, .. } => {
             f(*buffer);
@@ -946,6 +952,8 @@ fn for_each_destination(inst: &mut MirInst, f: &mut impl FnMut(&mut ValueId)) {
         | MirInst::CallIndirect { dst, .. }
         | MirInst::Call { dst, .. }
         | MirInst::LocalGet { dst, .. }
+        | MirInst::BytesOf { dst, .. }
+        | MirInst::Subslice { dst, .. }
         | MirInst::BufferAlloc { dst, .. }
         | MirInst::BufferLen { dst, .. }
         | MirInst::BufferLoad { dst, .. }
@@ -998,6 +1006,12 @@ fn for_each_use(inst: &mut MirInst, f: &mut impl FnMut(&mut ValueId)) {
         MirInst::BufferAlloc { len, fill, .. } => {
             f(len);
             f(fill);
+        }
+        MirInst::BytesOf { string, .. } => f(string),
+        MirInst::Subslice { buffer, start, end, .. } => {
+            f(buffer);
+            f(start);
+            f(end);
         }
         MirInst::BufferLen { buffer, .. } => f(buffer),
         MirInst::BufferLoad { buffer, index, .. } => {
@@ -1067,6 +1081,8 @@ fn for_each_local(inst: &mut MirInst, f: &mut impl FnMut(&mut super::LocalId)) {
         | MirInst::Binary { .. }
         | MirInst::CallIndirect { .. }
         | MirInst::Call { .. }
+        | MirInst::BytesOf { .. }
+        | MirInst::Subslice { .. }
         | MirInst::BufferAlloc { .. }
         | MirInst::BufferLen { .. }
         | MirInst::BufferLoad { .. }

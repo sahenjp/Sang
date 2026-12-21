@@ -6,7 +6,7 @@
 use crate::v2::hir::{
     HirExpr, HirExprKind as Expr, HirFor, HirFunction, HirLet, HirProgram, HirStmt, Type,
 };
-use crate::v2::syntax::BinOp;
+use crate::v2::syntax::{BinOp, Elem};
 use std::collections::{HashMap, HashSet};
 
 const ACC: &str = "$fold";
@@ -98,8 +98,11 @@ fn forward<'a>(
         };
         match &binding.value.kind {
             Expr::Int(_) => continue,
+            // Byte stores wrap to eight bits, which forwarding would skip.
             Expr::Buffer(len, fill)
-                if same_bound(len, &producer.end) && matches!(fill.kind, Expr::Int(_)) =>
+                if binding.value.ty == Type::Buffer(Elem::I64)
+                    && same_bound(len, &producer.end)
+                    && matches!(fill.kind, Expr::Int(_)) =>
             {
                 slots.insert(binding.name.as_str());
             }

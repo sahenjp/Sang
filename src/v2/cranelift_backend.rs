@@ -6,7 +6,7 @@ use super::hir::{
 use super::mir::{
     DebugVarSource, DebugVariable, LocalId, MirFunction, MirInst, MirProgram, Terminator, ValueId,
 };
-use super::syntax::{BinOp, UnaryOp};
+use super::syntax::{BinOp, Elem, UnaryOp};
 use cranelift_codegen::ir;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, UserFuncName};
@@ -28,6 +28,11 @@ pub const BUFFER_LEN_SYMBOL: &str = "sangc_v2_rt_buffer_len";
 pub const BUFFER_LOAD_SYMBOL: &str = "sangc_v2_rt_buffer_load";
 pub const BUFFER_STORE_SYMBOL: &str = "sangc_v2_rt_buffer_store";
 pub const BUFFER_FREE_SYMBOL: &str = "sangc_v2_rt_buffer_free";
+pub const BYTES_ALLOC_SYMBOL: &str = "sangc_v2_rt_buffer_alloc_u8";
+pub const BYTES_LOAD_SYMBOL: &str = "sangc_v2_rt_buffer_load_u8";
+pub const BYTES_STORE_SYMBOL: &str = "sangc_v2_rt_buffer_store_u8";
+pub const BYTES_FREE_SYMBOL: &str = "sangc_v2_rt_buffer_free_u8";
+pub const SUBSLICE_SYMBOL: &str = "sangc_v2_rt_subslice";
 pub const READ_BYTE_SYMBOL: &str = "sangc_v2_rt_read_byte";
 pub const WRITE_BYTE_SYMBOL: &str = "sangc_v2_rt_write_byte";
 pub const ARG_SYMBOL: &str = "sangc_v2_rt_arg";
@@ -64,8 +69,8 @@ pub fn cl_type(ty: Type) -> ir::Type {
         | Type::Struct(_)
         | Type::Enum(_)
         | Type::I64
-        | Type::Buffer
-        | Type::Slice
+        | Type::Buffer(_)
+        | Type::Slice(_)
         | Type::Unit
         | Type::CStr => types::I64,
         Type::Bool => types::I8,
@@ -110,7 +115,12 @@ fn frame_cost(function: &MirFunction, structs: &Structs) -> i64 {
         .blocks
         .iter()
         .flat_map(|b| &b.instructions)
-        .filter(|i| matches!(i, MirInst::BufferAlloc { .. }))
+        .filter(|i| {
+            matches!(
+                i,
+                MirInst::BufferAlloc { .. } | MirInst::BytesOf { .. } | MirInst::Subslice { .. }
+            )
+        })
         .count();
     let slots = function
         .values
@@ -765,6 +775,10 @@ fn compile_function<M: Backend>(
                         }
                     }
                     MirInst::BufferAlloc { dst, len, fill } => {
+                        let alloc_symbol = match function.values[*dst].elem() {
+                            Some(Elem::U8) => BYTES_ALLOC_SYMBOL,
+                            _ => BUFFER_ALLOC_SYMBOL,
+                        };
                         let len = values
                             .get(len)
                             .copied()
@@ -773,12 +787,54 @@ fn compile_function<M: Backend>(
                             .get(fill)
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
-                        let callee = runtime_ref(module, &mut builder, ids, BUFFER_ALLOC_SYMBOL)?;
+                        let callee = runtime_ref(module, &mut builder, ids, alloc_symbol)?;
                         // The ownership verifier excludes overlapping lifetimes
                         // for two executions of the same allocation site.
                         let descriptor =
                             aggregate_slot(&mut builder, buffer_access::DESCRIPTOR_WORDS);
                         builder.ins().call(callee, &[descriptor, len, fill]);
+                        values.insert(*dst, descriptor);
+                    }
+                    MirInst::BytesOf { dst, string } => {
+                        let string = values
+                            .get(string)
+                            .copied()
+                            .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
+                        let str_len = runtime_ref(module, &mut builder, ids, "str_len")?;
+                        // The length is measured once; reads and sub-slices reuse it.
+                        let call = builder.ins().call(str_len, &[string]);
+                        let len = builder.inst_results(call)[0];
+                        let descriptor =
+                            aggregate_slot(&mut builder, buffer_access::DESCRIPTOR_WORDS);
+                        buffer_access::write_view(&mut builder, descriptor, len, string);
+                        values.insert(*dst, descriptor);
+                    }
+                    MirInst::Subslice {
+                        dst,
+                        buffer,
+                        start,
+                        end,
+                    } => {
+                        let width = function.values[*buffer]
+                            .elem()
+                            .ok_or_else(|| Error::new("internal subslice of a non-buffer"))?
+                            .width();
+                        let [buffer, start, end] = [buffer, start, end].map(|id| values.get(id).copied());
+                        let (Some(buffer), Some(start), Some(end)) = (buffer, start, end) else {
+                            return Err(Error::new("internal unresolved MIR value"));
+                        };
+                        let slow = runtime_ref(module, &mut builder, ids, SUBSLICE_SYMBOL)?;
+                        let descriptor =
+                            aggregate_slot(&mut builder, buffer_access::DESCRIPTOR_WORDS);
+                        buffer_access::lower_subslice(
+                            &mut builder,
+                            slow,
+                            descriptor,
+                            buffer,
+                            start,
+                            end,
+                            width,
+                        );
                         values.insert(*dst, descriptor);
                     }
                     MirInst::BufferLen { dst, buffer } => {
@@ -791,6 +847,7 @@ fn compile_function<M: Backend>(
                         values.insert(*dst, result);
                     }
                     MirInst::BufferLoad { dst, buffer, index } => {
+                        let elem = function.values[*buffer].elem().unwrap_or(Elem::I64);
                         let proven = ranges.in_bounds(*buffer, *index);
                         let non_null = ranges.non_null(*buffer);
                         let fixed_storage = ranges.fixed_storage(*buffer);
@@ -802,10 +859,15 @@ fn compile_function<M: Backend>(
                             .get(index)
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
-                        let callee = runtime_ref(module, &mut builder, ids, BUFFER_LOAD_SYMBOL)?;
+                        let load_symbol = match elem {
+                            Elem::U8 => BYTES_LOAD_SYMBOL,
+                            Elem::I64 => BUFFER_LOAD_SYMBOL,
+                        };
+                        let callee = runtime_ref(module, &mut builder, ids, load_symbol)?;
                         let result = buffer_access::lower_load(
                             &mut builder,
                             callee,
+                            elem,
                             buffer,
                             index,
                             proven,
@@ -819,6 +881,7 @@ fn compile_function<M: Backend>(
                         index,
                         value,
                     } => {
+                        let elem = function.values[*buffer].elem().unwrap_or(Elem::I64);
                         let proven = ranges.in_bounds(*buffer, *index);
                         let non_null = ranges.non_null(*buffer);
                         let fixed_storage = ranges.fixed_storage(*buffer);
@@ -834,10 +897,15 @@ fn compile_function<M: Backend>(
                             .get(value)
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
-                        let callee = runtime_ref(module, &mut builder, ids, BUFFER_STORE_SYMBOL)?;
+                        let store_symbol = match elem {
+                            Elem::U8 => BYTES_STORE_SYMBOL,
+                            Elem::I64 => BUFFER_STORE_SYMBOL,
+                        };
+                        let callee = runtime_ref(module, &mut builder, ids, store_symbol)?;
                         buffer_access::lower_store(
                             &mut builder,
                             callee,
+                            elem,
                             buffer,
                             index,
                             value,
@@ -847,11 +915,15 @@ fn compile_function<M: Backend>(
                         );
                     }
                     MirInst::BufferFree { buffer } => {
+                        let free_symbol = match function.values[*buffer].elem() {
+                            Some(Elem::U8) => BYTES_FREE_SYMBOL,
+                            _ => BUFFER_FREE_SYMBOL,
+                        };
                         let buffer = values
                             .get(buffer)
                             .copied()
                             .ok_or_else(|| Error::new("internal unresolved MIR value"))?;
-                        let callee = runtime_ref(module, &mut builder, ids, BUFFER_FREE_SYMBOL)?;
+                        let callee = runtime_ref(module, &mut builder, ids, free_symbol)?;
                         builder.ins().call(callee, &[buffer]);
                     }
                     MirInst::ReadByte { dst } => {
@@ -1321,6 +1393,11 @@ pub fn declare_runtime<M: Module>(module: &mut M, ids: &mut HashMap<String, Func
     declare(BUFFER_LOAD_SYMBOL, 2, true)?;
     declare(BUFFER_STORE_SYMBOL, 3, false)?;
     declare(BUFFER_FREE_SYMBOL, 1, false)?;
+    declare(BYTES_ALLOC_SYMBOL, 3, false)?;
+    declare(BYTES_LOAD_SYMBOL, 2, true)?;
+    declare(BYTES_STORE_SYMBOL, 3, false)?;
+    declare(BYTES_FREE_SYMBOL, 1, false)?;
+    declare(SUBSLICE_SYMBOL, 5, false)?;
     declare(READ_BYTE_SYMBOL, 0, true)?;
     declare(WRITE_BYTE_SYMBOL, 1, true)?;
     declare(ARG_SYMBOL, 1, true)?;
@@ -1377,7 +1454,10 @@ pub fn declare_program<M: Module>(
         } else {
             sig.returns.push(AbiParam::new(types::I64));
         }
-        let symbol = name.split('.').next().unwrap();
+        let symbol = match name.strip_suffix(".u8") {
+            Some(base) => format!("{base}_u8"),
+            None => name.split('.').next().unwrap().to_owned(),
+        };
         let id = module
             .declare_function(&format!("sangc_v2_rt_{symbol}"), Linkage::Import, &sig)
             .map_err(|e| Error::new(format!("Cranelift library declaration failed: {e}")))?;

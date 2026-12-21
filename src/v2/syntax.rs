@@ -157,11 +157,26 @@ pub struct Function {
     pub span: Range<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Elem {
+    I64,
+    U8,
+}
+
+impl Elem {
+    pub fn width(self) -> i64 {
+        match self {
+            Self::I64 => 8,
+            Self::U8 => 1,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParamType {
     I64,
     F64,
-    SliceI64,
+    Slice(Elem),
     Fn(Vec<ParamType>, Box<ParamType>),
     /// A plain name: a declared type, or a generic parameter in scope.
     Named(String),
@@ -297,6 +312,7 @@ pub enum ExprKind {
     Lambda(Vec<Param>, Option<ParamType>, Box<Block>),
     If(Box<Expr>, Box<Block>, Box<Block>),
     Index(Box<Expr>, Box<Expr>),
+    Subslice(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `perform Fail::fail(code)`.
     Perform(String, String, Vec<Expr>),
     /// `handle { body } with { Fail::fail(code) => value }`.
@@ -661,6 +677,8 @@ fn missing_semicolons_in_expr(expr: &Expr) -> usize {
         ExprKind::If(condition, then_block, else_block) => missing_semicolons_in_expr(condition)
             .saturating_add(missing_semicolons_in_block(then_block))
             .saturating_add(missing_semicolons_in_block(else_block)),
+        ExprKind::Subslice(base, start, end) => missing_semicolons_in_expr(base)
+            + missing_semicolons_in_expr(start) + missing_semicolons_in_expr(end),
         ExprKind::Index(base, index) => {
             missing_semicolons_in_expr(base).saturating_add(missing_semicolons_in_expr(index))
         }
@@ -899,9 +917,17 @@ impl<'a> Parser<'a> {
         }
         if self.at(TokenKind::LBracket) {
             let open = self.expect(TokenKind::LBracket, "[")?.clone();
-            self.expect(TokenKind::I64Ty, "i64 slice element type")?;
+            let elem = if self.eat(TokenKind::I64Ty) {
+                Elem::I64
+            } else {
+                let token = self.expect(TokenKind::Ident, "i64 or u8 slice element type")?;
+                if token.text != "u8" {
+                    return Err(Error::at("expected i64 or u8 slice element type", token.span.clone()));
+                }
+                Elem::U8
+            };
             let close = self.expect(TokenKind::RBracket, "]")?.clone();
-            return Ok((ParamType::SliceI64, open.span.start..close.span.end));
+            return Ok((ParamType::Slice(elem), open.span.start..close.span.end));
         }
         let span = self
             .significant_span()
@@ -1723,12 +1749,15 @@ impl<'a> Parser<'a> {
             self.start_at(base_checkpoint, NodeKind::IndexExpr);
             self.expect(TokenKind::LBracket, "[")?;
             let index = self.expr(0, false)?;
-            let close = self.expect(TokenKind::RBracket, "]")?.clone();
-            let span = expr.span.start..close.span.end;
-            expr = Expr {
-                kind: ExprKind::Index(Box::new(expr), Box::new(index)),
-                span,
+            let start = expr.span.start;
+            let kind = if self.eat(TokenKind::DotDot) {
+                let end = self.expr(0, false)?;
+                ExprKind::Subslice(Box::new(expr), Box::new(index), Box::new(end))
+            } else {
+                ExprKind::Index(Box::new(expr), Box::new(index))
             };
+            let close = self.expect(TokenKind::RBracket, "]")?;
+            expr = Expr { kind, span: start..close.span.end };
             self.complete();
         }
         Ok(expr)

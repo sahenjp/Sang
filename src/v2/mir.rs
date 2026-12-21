@@ -4,7 +4,7 @@ use super::hir::{
     HirIndexAssign, HirLet, HirProgram, HirStmt, Signature, Structs, Type, FRAME_PARAM,
     FRAME_TAG_WORD, FRAME_VALUE_WORD,
 };
-use super::syntax::{BinOp, UnaryOp};
+use super::syntax::{BinOp, Elem, UnaryOp};
 use std::collections::{BTreeMap, HashMap};
 
 mod affine;
@@ -123,6 +123,8 @@ pub enum MirInst {
         local: LocalId,
         value: ValueId,
     },
+    BytesOf { dst: ValueId, string: ValueId },
+    Subslice { dst: ValueId, buffer: ValueId, start: ValueId, end: ValueId },
     BufferAlloc {
         dst: ValueId,
         len: ValueId,
@@ -225,6 +227,8 @@ impl MirInst {
             | MirInst::CallIndirect { dst, .. }
             | MirInst::Call { dst, .. }
             | MirInst::LocalGet { dst, .. }
+            | MirInst::BytesOf { dst, .. }
+            | MirInst::Subslice { dst, .. }
             | MirInst::BufferAlloc { dst, .. }
             | MirInst::BufferLen { dst, .. }
             | MirInst::BufferLoad { dst, .. }
@@ -878,7 +882,7 @@ impl Builder<'_> {
             );
             VarLoc::Ssa(value)
         };
-        if binding.value.ty == Type::Buffer {
+        if binding.value.ty.is_buffer() {
             self.cleanups.push(MirInst::BufferFree { buffer: value });
         }
         env.insert(binding.name.clone(), location);
@@ -1557,6 +1561,20 @@ impl Builder<'_> {
                 }
                 Ok((dst, end))
             }
+            HirExprKind::BytesOf(base) => {
+                let (string, current) = self.lower_expr(base, current, env)?;
+                let dst = self.value(expr.ty);
+                self.inst(current, MirInst::BytesOf { dst, string });
+                Ok((dst, current))
+            }
+            HirExprKind::Subslice(base, start, end) => {
+                let (buffer, current) = self.lower_expr(base, current, env)?;
+                let (start, current) = self.lower_expr(start, current, env)?;
+                let (end, current) = self.lower_expr(end, current, env)?;
+                let dst = self.value(expr.ty);
+                self.inst(current, MirInst::Subslice { dst, buffer, start, end });
+                Ok((dst, current))
+            }
             HirExprKind::Index(base, index) => {
                 let (buffer, current) = self.lower_expr(base, current, env)?;
                 let (index, end) = self.lower_expr(index, current, env)?;
@@ -1573,7 +1591,7 @@ impl Builder<'_> {
             HirExprKind::Buffer(len, fill) => {
                 let (len, current) = self.lower_expr(len, current, env)?;
                 let (fill, end) = self.lower_expr(fill, current, env)?;
-                let dst = self.value(Type::Buffer);
+                let dst = self.value(expr.ty);
                 self.inst(end, MirInst::BufferAlloc { dst, len, fill });
                 Ok((dst, end))
             }
@@ -2096,8 +2114,7 @@ fn validate(program: &MirProgram) -> Result<()> {
                         for (arg, expected) in args.iter().zip(&signature.params) {
                             check_use(*arg)?;
                             let actual = value_type(*arg)?;
-                            let compatible = actual == *expected
-                                || (*expected == Type::Slice && actual == Type::Buffer);
+                            let compatible = expected.accepts(actual);
                             if !compatible {
                                 return Err(Error::new("internal MIR call argument type mismatch"));
                             }
@@ -2111,8 +2128,23 @@ fn validate(program: &MirProgram) -> Result<()> {
                         check_use(*value)?;
                         check_local(*local, value_type(*value)?)?;
                     }
+                    MirInst::BytesOf { dst, string } => {
+                        check_use(*string)?;
+                        if value_type(*string)? != Type::CStr || value_type(*dst)? != Type::Slice(Elem::U8) {
+                            return Err(Error::new("internal MIR bytes_of type mismatch"));
+                        }
+                    }
+                    MirInst::Subslice { dst, buffer, start, end } => {
+                        for value in [buffer, start, end] {
+                            check_use(*value)?;
+                        }
+                        if value_type(*buffer)?.elem().map(Type::Slice) != Some(value_type(*dst)?)
+                            || value_type(*start)? != Type::I64 || value_type(*end)? != Type::I64 {
+                            return Err(Error::new("internal MIR subslice type mismatch"));
+                        }
+                    }
                     MirInst::BufferAlloc { dst, len, fill } => {
-                        if value_type(*dst)? != Type::Buffer
+                        if !value_type(*dst)?.is_buffer()
                             || value_type(*len)? != Type::I64
                             || value_type(*fill)? != Type::I64
                         {
@@ -2123,7 +2155,7 @@ fn validate(program: &MirProgram) -> Result<()> {
                     }
                     MirInst::BufferLen { dst, buffer } => {
                         if value_type(*dst)? != Type::I64
-                            || !matches!(value_type(*buffer)?, Type::Buffer | Type::Slice)
+                            || value_type(*buffer)?.elem().is_none()
                         {
                             return Err(Error::new("internal MIR len type mismatch"));
                         }
@@ -2131,7 +2163,7 @@ fn validate(program: &MirProgram) -> Result<()> {
                     }
                     MirInst::BufferLoad { dst, buffer, index } => {
                         if value_type(*dst)? != Type::I64
-                            || !matches!(value_type(*buffer)?, Type::Buffer | Type::Slice)
+                            || value_type(*buffer)?.elem().is_none()
                             || value_type(*index)? != Type::I64
                         {
                             return Err(Error::new("internal MIR load type mismatch"));
@@ -2144,7 +2176,7 @@ fn validate(program: &MirProgram) -> Result<()> {
                         index,
                         value,
                     } => {
-                        if value_type(*buffer)? != Type::Buffer
+                        if !value_type(*buffer)?.is_buffer()
                             || value_type(*index)? != Type::I64
                             || value_type(*value)? != Type::I64
                         {
@@ -2156,10 +2188,10 @@ fn validate(program: &MirProgram) -> Result<()> {
                     }
                     MirInst::BufferFree { buffer } => {
                         let buffer_type = value_type(*buffer)?;
-                        if buffer_type == Type::Slice {
+                        if buffer_type.is_slice() {
                             return Err(Error::new("internal MIR free of a borrowed slice"));
                         }
-                        if buffer_type != Type::Buffer {
+                        if !buffer_type.is_buffer() {
                             return Err(Error::new("internal MIR free type mismatch"));
                         }
                         check_use(*buffer)?;

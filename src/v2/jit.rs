@@ -598,6 +598,14 @@ fn prepare_module(
     jit_builder.symbol("sangc_v2_rt_push", sangc_v2_rt_push as *const u8);
     jit_builder.symbol("sangc_v2_rt_pop", sangc_v2_rt_pop as *const u8);
     jit_builder.symbol("sangc_v2_rt_clear", sangc_v2_rt_clear as *const u8);
+    jit_builder.symbol("sangc_v2_rt_buffer_alloc_u8", sangc_v2_rt_buffer_alloc_u8 as *const u8);
+    jit_builder.symbol("sangc_v2_rt_buffer_load_u8", sangc_v2_rt_buffer_load_u8 as *const u8);
+    jit_builder.symbol("sangc_v2_rt_buffer_store_u8", sangc_v2_rt_buffer_store_u8 as *const u8);
+    jit_builder.symbol("sangc_v2_rt_buffer_free_u8", sangc_v2_rt_buffer_free_u8 as *const u8);
+    jit_builder.symbol("sangc_v2_rt_push_u8", sangc_v2_rt_push_u8 as *const u8);
+    jit_builder.symbol("sangc_v2_rt_pop_u8", sangc_v2_rt_pop_u8 as *const u8);
+    jit_builder.symbol("sangc_v2_rt_clear_u8", sangc_v2_rt_clear_u8 as *const u8);
+    jit_builder.symbol("sangc_v2_rt_subslice", sangc_v2_rt_subslice as *const u8);
     jit_builder.symbol("sangc_v2_rt_par_sum", par_sum as *const u8);
     jit_builder.symbol("sangc_v2_rt_par_sum_by", par_sum_by as *const u8);
     jit_builder.symbol("sangc_v2_rt_par_sum_with", par_sum_with as *const u8);

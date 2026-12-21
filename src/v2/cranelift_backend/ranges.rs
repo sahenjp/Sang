@@ -54,7 +54,7 @@ impl Ranges {
                 MirInst::BufferLen { dst, buffer } => {
                     measured.insert(dst, buffer);
                 }
-                MirInst::LocalSet { local, value } if f.locals[local] == Type::Buffer => {
+                MirInst::LocalSet { local, value } if f.locals[local].is_buffer() => {
                     owners[local] = (!assigned[local]).then_some(value);
                     assigned[local] = true;
                 }
@@ -83,7 +83,7 @@ impl Ranges {
         for inst in instructions() {
             if let MirInst::Call { function, args, .. } = inst {
                 match function.as_str() {
-                    "pop" | "clear" => {
+                    "pop" | "clear" | "pop.u8" | "clear.u8" => {
                         let owner = root(args[0]);
                         if !allocation_size.contains_key(&owner) {
                             return Self::default();
@@ -91,7 +91,7 @@ impl Ranges {
                         shrunk.insert(owner);
                         mutated.insert(owner);
                     }
-                    "push" => {
+                    "push" | "push.u8" => {
                         let owner = root(args[0]);
                         mutated.insert(owner);
                     }

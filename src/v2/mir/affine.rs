@@ -567,6 +567,12 @@ fn inst_uses(inst: &MirInst, reads: &mut impl FnMut(ValueId)) {
                 reads(*arg);
             }
         }
+        MirInst::BytesOf { string, .. } => reads(*string),
+        MirInst::Subslice { buffer, start, end, .. } => {
+            reads(*buffer);
+            reads(*start);
+            reads(*end);
+        }
         MirInst::BufferAlloc { len, fill, .. } => {
             reads(*len);
             reads(*fill);

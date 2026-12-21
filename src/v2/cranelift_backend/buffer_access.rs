@@ -16,9 +16,11 @@ use cranelift_codegen::ir::{self, types, InstBuilder};
 use cranelift_frontend::FunctionBuilder;
 
 use crate::v2::jit::buffer::Buffer;
+use crate::v2::syntax::Elem;
 
 const LEN_OFFSET: i32 = core::mem::offset_of!(Buffer, len) as i32;
 const DATA_OFFSET: i32 = core::mem::offset_of!(Buffer, data) as i32;
+const CAPACITY_OFFSET: i32 = core::mem::offset_of!(Buffer, capacity) as i32;
 pub(super) const DESCRIPTOR_WORDS: usize = core::mem::size_of::<Buffer>() / 8;
 
 fn descriptor_flags(fixed_storage: bool) -> ir::MemFlagsData {
@@ -70,10 +72,16 @@ fn element_address(
     builder: &mut FunctionBuilder<'_>,
     buffer: ir::Value,
     index: ir::Value,
+    elem: Elem,
     fixed_storage: bool,
 ) -> ir::Value {
-    let scale = builder.ins().iconst(types::I64, 3);
-    let scaled = builder.ins().ishl(index, scale);
+    let scaled = match elem {
+        Elem::I64 => {
+            let scale = builder.ins().iconst(types::I64, 3);
+            builder.ins().ishl(index, scale)
+        }
+        Elem::U8 => index,
+    };
     let data = builder.ins().load(
         types::I64,
         descriptor_flags(fixed_storage),
@@ -81,6 +89,28 @@ fn element_address(
         DATA_OFFSET,
     );
     builder.ins().iadd(data, scaled)
+}
+
+fn load_element(builder: &mut FunctionBuilder<'_>, elem: Elem, address: ir::Value) -> ir::Value {
+    let flags = ir::MemFlagsData::new();
+    match elem {
+        Elem::I64 => builder.ins().load(types::I64, flags, address, 0),
+        Elem::U8 => builder.ins().uload8(types::I64, flags, address, 0),
+    }
+}
+
+/// A byte store keeps only the low eight bits of `value`.
+fn store_element(
+    builder: &mut FunctionBuilder<'_>,
+    elem: Elem,
+    value: ir::Value,
+    address: ir::Value,
+) {
+    let flags = ir::MemFlagsData::new();
+    match elem {
+        Elem::I64 => builder.ins().store(flags, value, address, 0),
+        Elem::U8 => builder.ins().istore8(flags, value, address, 0),
+    };
 }
 
 /// `buffer != 0 && index >= 0`: the checks that need no memory access, so
@@ -103,17 +133,17 @@ fn null_and_non_negative(
 pub(super) fn lower_load(
     builder: &mut FunctionBuilder<'_>,
     slow_path: ir::FuncRef,
+    elem: Elem,
     buffer: ir::Value,
     index: ir::Value,
     proven: bool,
     non_null: bool,
     fixed_storage: bool,
 ) -> ir::Value {
-    let flags = ir::MemFlagsData::new();
     let desc_flags = descriptor_flags(fixed_storage);
     if proven {
-        let address = element_address(builder, buffer, index, fixed_storage);
-        return builder.ins().load(types::I64, flags, address, 0);
+        let address = element_address(builder, buffer, index, elem, fixed_storage);
+        return load_element(builder, elem, address);
     }
     let data = builder.create_block();
     let cold = builder.create_block();
@@ -140,8 +170,8 @@ pub(super) fn lower_load(
     }
 
     builder.switch_to_block(data);
-    let address = element_address(builder, buffer, index, fixed_storage);
-    let fast = builder.ins().load(types::I64, flags, address, 0);
+    let address = element_address(builder, buffer, index, elem, fixed_storage);
+    let fast = load_element(builder, elem, address);
     builder.ins().jump(merge, &[fast.into()]);
 
     builder.switch_to_block(cold);
@@ -158,6 +188,7 @@ pub(super) fn lower_load(
 pub(super) fn lower_store(
     builder: &mut FunctionBuilder<'_>,
     slow_path: ir::FuncRef,
+    elem: Elem,
     buffer: ir::Value,
     index: ir::Value,
     value: ir::Value,
@@ -165,11 +196,10 @@ pub(super) fn lower_store(
     non_null: bool,
     fixed_storage: bool,
 ) {
-    let flags = ir::MemFlagsData::new();
     let desc_flags = descriptor_flags(fixed_storage);
     if proven {
-        let address = element_address(builder, buffer, index, fixed_storage);
-        builder.ins().store(flags, value, address, 0);
+        let address = element_address(builder, buffer, index, elem, fixed_storage);
+        store_element(builder, elem, value, address);
         return;
     }
     let data = builder.create_block();
@@ -196,8 +226,8 @@ pub(super) fn lower_store(
     }
 
     builder.switch_to_block(data);
-    let address = element_address(builder, buffer, index, fixed_storage);
-    builder.ins().store(flags, value, address, 0);
+    let address = element_address(builder, buffer, index, elem, fixed_storage);
+    store_element(builder, elem, value, address);
     builder.ins().jump(merge, &[]);
 
     builder.switch_to_block(cold);
@@ -236,6 +266,73 @@ pub(super) fn lower_len(
 
     builder.switch_to_block(merge);
     result
+}
+
+/// Fills a non-owning view descriptor: zero capacity makes release a no-op.
+pub(super) fn write_view(
+    builder: &mut FunctionBuilder<'_>,
+    descriptor: ir::Value,
+    len: ir::Value,
+    data: ir::Value,
+) {
+    let flags = ir::MemFlagsData::new();
+    let zero = builder.ins().iconst(types::I64, 0);
+    builder.ins().store(flags, len, descriptor, LEN_OFFSET);
+    builder.ins().store(flags, data, descriptor, DATA_OFFSET);
+    builder.ins().store(flags, zero, descriptor, CAPACITY_OFFSET);
+}
+
+/// Lowers `base[start..end]` into `out` with the runtime's exact check.
+///
+/// `0 <= start <= end <= len` reduces to two unsigned comparisons. Failures
+/// reach the runtime helper on a cold block to preserve its diagnostics.
+pub(super) fn lower_subslice(
+    builder: &mut FunctionBuilder<'_>,
+    slow_path: ir::FuncRef,
+    out: ir::Value,
+    base: ir::Value,
+    start: ir::Value,
+    end: ir::Value,
+    width: i64,
+) {
+    let zero = builder.ins().iconst(types::I64, 0);
+    let not_null = builder.ins().icmp(IntCC::NotEqual, base, zero);
+    let bounds = builder.create_block();
+    let fast = builder.create_block();
+    let cold = builder.create_block();
+    let merge = builder.create_block();
+    builder.set_cold_block(cold);
+    builder.ins().brif(not_null, bounds, &[], cold, &[]);
+
+    builder.switch_to_block(bounds);
+    let len = builder
+        .ins()
+        .load(types::I64, ir::MemFlagsData::new(), base, LEN_OFFSET);
+    let end_ok = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, end, len);
+    let start_ok = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThanOrEqual, start, end);
+    let in_bounds = builder.ins().band(end_ok, start_ok);
+    builder.ins().brif(in_bounds, fast, &[], cold, &[]);
+
+    builder.switch_to_block(fast);
+    let count = builder.ins().isub(end, start);
+    let data = builder
+        .ins()
+        .load(types::I64, ir::MemFlagsData::new(), base, DATA_OFFSET);
+    let offset = builder.ins().imul_imm_s(start, width);
+    let address = builder.ins().iadd(data, offset);
+    write_view(builder, out, count, address);
+    builder.ins().jump(merge, &[]);
+
+    builder.switch_to_block(cold);
+    let width = builder.ins().iconst(types::I64, width);
+    builder
+        .ins()
+        .call(slow_path, &[out, base, start, end, width]);
+    builder.ins().jump(merge, &[]);
+
+    builder.switch_to_block(merge);
 }
 
 #[cfg(test)]

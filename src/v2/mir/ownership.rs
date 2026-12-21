@@ -115,6 +115,25 @@ fn invalidate(state: &mut OwnershipState, allocation: AllocId) {
     }
 }
 
+/// A resize can move or shrink the payload, so views derived from the owner
+/// die while the owner itself stays live.
+fn invalidate_views(state: &mut OwnershipState, function: &MirFunction, allocation: AllocId) {
+    for (id, value) in state.values.iter_mut().enumerate() {
+        if *value == RefState::Live(allocation) && function.values[id].is_slice() {
+            *value = RefState::Dead(allocation);
+        }
+    }
+    for (id, local) in state.locals.iter_mut().enumerate() {
+        if *local == RefState::Live(allocation) && function.locals[id].is_slice() {
+            *local = RefState::Dead(allocation);
+        }
+    }
+}
+
+fn is_tracked(function: &MirFunction, value: ValueId) -> bool {
+    value_type(function, value).is_some_and(|ty| ty.is_buffer() || ty.is_slice())
+}
+
 fn value_type(function: &MirFunction, value: ValueId) -> Option<Type> {
     function.values.get(value).copied()
 }
@@ -147,7 +166,24 @@ fn live_ref(
     context: &str,
     validate: bool,
 ) -> Result<Option<AllocId>> {
-    if value_type(function, value) != Some(Type::Buffer) {
+    let Some(ty) = value_type(function, value) else {
+        return Ok(None);
+    };
+    if ty.is_slice() {
+        // Parameter slices and string views have no tracked owner (`Never`).
+        let stale = match ref_state(state, value) {
+            RefState::Dead(_) | RefState::Conflict => true,
+            RefState::Live(allocation) => state.allocs.get(allocation) != Some(&AllocState::Live),
+            RefState::Never => false,
+        };
+        if validate && stale {
+            return Err(error(format!(
+                "borrowed view {context} after its owner was resized, freed or moved"
+            )));
+        }
+        return Ok(None);
+    }
+    if !ty.is_buffer() {
         return Ok(None);
     }
     let reference = ref_state(state, value);
@@ -222,8 +258,21 @@ fn transfer_inst(
                 )));
             }
         }
+        MirInst::BytesOf { dst, .. } => {
+            // Literals and runtime strings outlive every frame-local view.
+            if *dst < state.values.len() {
+                state.values[*dst] = RefState::Never;
+            }
+        }
+        MirInst::Subslice { dst, buffer, .. } => {
+            live_ref(state, function, *buffer, "slice base use", validate)?;
+            let reference = ref_state(state, *buffer);
+            if *dst < state.values.len() {
+                state.values[*dst] = reference;
+            }
+        }
         MirInst::LocalGet { dst, local } => {
-            if value_type(function, *dst) == Some(Type::Buffer) {
+            if is_tracked(function, *dst) {
                 let reference = state.locals.get(*local).copied().unwrap_or(RefState::Never);
                 if *dst < state.values.len() {
                     state.values[*dst] = reference;
@@ -233,13 +282,14 @@ fn transfer_inst(
         MirInst::LocalSet { local, value } => {
             if function.locals[*local].is_aggregate() {
                 state.initialized_aggregates[*local] = true;
-            } else if value_type(function, *value) == Some(Type::Buffer) {
+            } else if is_tracked(function, *value) {
                 live_ref(state, function, *value, "local store", validate)?;
                 let incoming = ref_state(state, *value);
                 if let Some(old) = state.locals.get(*local).copied() {
                     if let (RefState::Live(old_alloc), RefState::Live(new_alloc)) = (old, incoming)
                     {
-                        if old_alloc != new_alloc
+                        if function.locals[*local].is_buffer()
+                            && old_alloc != new_alloc
                             && state.allocs.get(old_alloc) == Some(&AllocState::Live)
                             && validate
                         {
@@ -264,13 +314,13 @@ fn transfer_inst(
             live_ref(state, function, *buffer, "store use", validate)?;
         }
         MirInst::BufferFree { buffer } => {
-            if value_type(function, *buffer) == Some(Type::Slice) {
+            if value_type(function, *buffer).is_some_and(Type::is_slice) {
                 if validate {
                     return Err(error("internal MIR free of a borrowed slice"));
                 }
                 return Ok(());
             }
-            if value_type(function, *buffer) == Some(Type::Buffer) {
+            if value_type(function, *buffer).is_some_and(Type::is_buffer) {
                 let reference = ref_state(state, *buffer);
                 let allocation = match reference {
                     RefState::Live(allocation)
@@ -334,13 +384,19 @@ fn transfer_inst(
                 .ok_or_else(|| error("internal MIR call to missing function"))?;
             let mut borrowed = Vec::new();
             let mut moved = Vec::new();
+            let mut resized = Vec::new();
+            let mutator = super::super::hir::buffer_mutator(callee);
             for (arg, expected) in args.iter().zip(&signature.params) {
-                if value_type(function, *arg) != Some(Type::Buffer) {
+                if value_type(function, *arg).is_some_and(Type::is_slice) {
+                    live_ref(state, function, *arg, "borrowed call argument use", validate)?;
+                    continue;
+                }
+                if !value_type(function, *arg).is_some_and(Type::is_buffer) {
                     continue;
                 }
                 // A resizing intrinsic needs a live mutable owner, but keeps
                 // its descriptor in the caller and never takes ownership.
-                let borrow = *expected == Type::Slice || super::super::hir::buffer_mutator(callee);
+                let borrow = expected.is_slice() || mutator;
                 let context = if borrow {
                     "borrowed call argument use"
                 } else {
@@ -349,7 +405,10 @@ fn transfer_inst(
                 if let Some(allocation) = live_ref(state, function, *arg, context, validate)? {
                     if borrow {
                         borrowed.push(allocation);
-                    } else if *expected == Type::Buffer {
+                        if mutator {
+                            resized.push(allocation);
+                        }
+                    } else if expected.is_buffer() {
                         moved.push(allocation);
                     }
                 }
@@ -369,6 +428,9 @@ fn transfer_inst(
                         "internal MIR owned buffer moved more than once by one call",
                     ));
                 }
+            }
+            for allocation in resized {
+                invalidate_views(state, function, allocation);
             }
             let mut moved_once = Vec::new();
             for allocation in moved {
@@ -435,8 +497,8 @@ fn apply_edge_args(
         return edge;
     };
     for (param, arg) in target_block.params.iter().zip(args) {
-        if value_type(function, *param) == Some(Type::Buffer) && *param < edge.values.len() {
-            edge.values[*param] = if value_type(function, *arg) == Some(Type::Buffer) {
+        if is_tracked(function, *param) && *param < edge.values.len() {
+            edge.values[*param] = if is_tracked(function, *arg) {
                 ref_state(state, *arg)
             } else {
                 RefState::Never
@@ -451,7 +513,7 @@ fn build_model(function: &MirFunction) -> Model {
     let mut allocation_for_value = HashMap::new();
     if let Some(entry) = function.blocks.first() {
         for value in &entry.params {
-            if value_type(function, *value) == Some(Type::Buffer) {
+            if value_type(function, *value).is_some_and(Type::is_buffer) {
                 allocation_for_value.insert(*value, allocations.len());
                 allocations.push(Allocation {
                     value: *value,
@@ -693,7 +755,7 @@ fn note_use(
 ) {
     if matches!(
         value_type(function, value),
-        Some(Type::Buffer | Type::CStr | Type::Fn(_) | Type::Struct(_) | Type::Enum(_))
+        Some(Type::Buffer(_) | Type::CStr | Type::Fn(_) | Type::Struct(_) | Type::Enum(_))
     ) {
         uses.push((value, position));
     }
@@ -734,6 +796,8 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
                     }
                 }
                 MirInst::LocalSet { value, .. } => note_use(function, &mut uses, *value, position),
+                MirInst::BytesOf { string, .. } => note_use(function, &mut uses, *string, position),
+                MirInst::Subslice { buffer, .. } => note_use(function, &mut uses, *buffer, position),
                 MirInst::BufferLen { buffer, .. } => {
                     note_use(function, &mut uses, *buffer, position)
                 }
@@ -802,7 +866,7 @@ fn verify_dominance(function: &MirFunction) -> Result<()> {
             || (definition.block == use_position.block && definition.order >= use_position.order)
         {
             let subject = match value_type(function, value) {
-                Some(Type::Buffer) => "owned buffer allocation or definition",
+                Some(Type::Buffer(_)) => "owned buffer allocation or definition",
                 Some(Type::CStr) => "cstr definition",
                 Some(Type::Fn(_)) => "function pointer definition",
                 Some(Type::Struct(_)) => "struct definition",
@@ -911,6 +975,7 @@ pub(super) fn verify_program(program: &MirProgram, signatures: &Signatures<'_>) 
 mod tests {
     use super::super::{build, validate, MirBlock, MirFunction, MirProgram};
     use super::*;
+    use crate::v2::syntax::Elem;
     use crate::v2::{hir, jit, syntax};
 
     fn values(types: &[Type]) -> Vec<Type> {
@@ -964,7 +1029,7 @@ mod tests {
         }
         function(
             vec![const_block(instructions, Terminator::Return { value: 3 })],
-            values(&[Type::I64, Type::I64, Type::Buffer, Type::I64]),
+            values(&[Type::I64, Type::I64, Type::Buffer(Elem::I64), Type::I64]),
             Vec::new(),
         )
     }
@@ -999,7 +1064,7 @@ mod tests {
                 ],
                 Terminator::Return { value: 3 },
             )],
-            values(&[Type::I64, Type::I64, Type::Buffer, Type::I64]),
+            values(&[Type::I64, Type::I64, Type::Buffer(Elem::I64), Type::I64]),
             Vec::new(),
         );
         let err = verify(program).unwrap_err();
@@ -1017,10 +1082,10 @@ mod tests {
                 ],
                 terminator: Some(Terminator::Return { value: 1 }),
             }],
-            values(&[Type::Slice, Type::I64]),
+            values(&[Type::Slice(Elem::I64), Type::I64]),
             Vec::new(),
         );
-        program.params = vec![Type::Slice];
+        program.params = vec![Type::Slice(Elem::I64)];
         let err = verify(program).unwrap_err();
         assert!(err.message.contains("borrowed slice"), "{}", err.message);
     }
@@ -1068,7 +1133,7 @@ mod tests {
         ];
         let program = function(
             blocks,
-            values(&[Type::I64, Type::I64, Type::Buffer, Type::Bool, Type::I64]),
+            values(&[Type::I64, Type::I64, Type::Buffer(Elem::I64), Type::Bool, Type::I64]),
             Vec::new(),
         );
         let err = verify(program).unwrap_err();
@@ -1098,7 +1163,7 @@ mod tests {
         )];
         let program = function(
             blocks,
-            values(&[Type::I64, Type::I64, Type::I64, Type::Buffer]),
+            values(&[Type::I64, Type::I64, Type::I64, Type::Buffer(Elem::I64)]),
             Vec::new(),
         );
         let err = verify(program).unwrap_err();
@@ -1124,8 +1189,8 @@ mod tests {
                 ],
                 Terminator::Return { value: 4 },
             )],
-            values(&[Type::I64, Type::I64, Type::Buffer, Type::Buffer, Type::I64]),
-            vec![Type::Buffer],
+            values(&[Type::I64, Type::I64, Type::Buffer(Elem::I64), Type::Buffer(Elem::I64), Type::I64]),
+            vec![Type::Buffer(Elem::I64)],
         );
         let err = verify(program).unwrap_err();
         assert!(err.message.contains("after free"), "{}", err.message);
@@ -1173,7 +1238,7 @@ mod tests {
         ];
         let program = function(
             blocks,
-            values(&[Type::I64, Type::I64, Type::Buffer, Type::Bool, Type::I64]),
+            values(&[Type::I64, Type::I64, Type::Buffer(Elem::I64), Type::Bool, Type::I64]),
             Vec::new(),
         );
         let err = verify(program).unwrap_err();

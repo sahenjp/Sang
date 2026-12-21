@@ -183,6 +183,11 @@ fn collect_expr_semicolons(expr: &Expr, insert: &mut Vec<usize>) {
             collect_block_semicolons(then_block, insert);
             collect_block_semicolons(else_block, insert);
         }
+        ExprKind::Subslice(base, start, end) => {
+            collect_expr_semicolons(base, insert);
+            collect_expr_semicolons(start, insert);
+            collect_expr_semicolons(end, insert);
+        }
         ExprKind::Index(base, index) => {
             collect_expr_semicolons(base, insert);
             collect_expr_semicolons(index, insert);
@@ -523,8 +528,10 @@ pub fn format(parsed: &Parsed) -> String {
             }
             TokenKind::LBracket => {
                 indent(&mut out, depth);
-                if next_significant == Some(TokenKind::I64Ty)
-                    && !out.ends_with(' ')
+                if !matches!(
+                    parents[index],
+                    NodeKind::IndexExpr | NodeKind::IndexAssignStmt
+                ) && !out.ends_with(' ')
                     && !out.ends_with('\n')
                     && !out.is_empty()
                 {

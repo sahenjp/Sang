@@ -1,6 +1,6 @@
 use super::error::{Error, Result};
 use super::syntax::{
-    Assign, BinOp, Block, Expr, ExprKind, For, Function, HandleArm, IndexAssign, Let, MatchArm,
+    Assign, BinOp, Block, Elem, Expr, ExprKind, For, Function, HandleArm, IndexAssign, Let, MatchArm,
     Param, ParamType, Program, Stmt, UnaryOp, VariantDef,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -18,12 +18,31 @@ pub enum Type {
     F64,
     CStr,
     Bool,
-    Buffer,
-    Slice,
+    Buffer(Elem),
+    Slice(Elem),
     Unit,
 }
 
 impl Type {
+    pub fn is_buffer(self) -> bool {
+        matches!(self, Self::Buffer(_))
+    }
+
+    pub fn is_slice(self) -> bool {
+        matches!(self, Self::Slice(_))
+    }
+
+    pub fn elem(self) -> Option<Elem> {
+        match self {
+            Self::Buffer(elem) | Self::Slice(elem) => Some(elem),
+            _ => None,
+        }
+    }
+
+    pub fn accepts(self, actual: Type) -> bool {
+        self == actual || matches!((self, actual), (Self::Slice(a), Self::Buffer(b)) if a == b)
+    }
+
     pub(super) fn unary_result(self, op: UnaryOp) -> Option<Type> {
         match (self, op) {
             (Type::Bool, UnaryOp::Not) => Some(Type::Bool),
@@ -62,8 +81,10 @@ impl fmt::Display for Type {
             Type::F64 => f.write_str("f64"),
             Type::CStr => f.write_str("cstr"),
             Type::Bool => f.write_str("bool"),
-            Type::Buffer => f.write_str("i64 buffer"),
-            Type::Slice => f.write_str("[i64]"),
+            Type::Buffer(Elem::U8) => f.write_str("bytes"),
+            Type::Buffer(Elem::I64) => f.write_str("i64 buffer"),
+            Type::Slice(Elem::U8) => f.write_str("[u8]"),
+            Type::Slice(Elem::I64) => f.write_str("[i64]"),
             Type::Unit => f.write_str("unit"),
         }
     }
@@ -213,7 +234,7 @@ fn validate_template(name: &str, body: &TemplateBody, span: &Range<usize>) -> Re
                         field.span.clone(),
                     ));
                 }
-                if matches!(field.ty, ParamType::SliceI64) {
+                if matches!(field.ty, ParamType::Slice(_)) {
                     return Err(Error::at(
                         "struct fields cannot contain borrowed slices",
                         field.ty_span.clone(),
@@ -238,7 +259,7 @@ fn validate_template(name: &str, body: &TemplateBody, span: &Range<usize>) -> Re
                     ));
                 }
                 for (ty, ty_span) in &variant.payload {
-                    if matches!(ty, ParamType::SliceI64) {
+                    if matches!(ty, ParamType::Slice(_)) {
                         return Err(Error::at(
                             "enum fields cannot contain borrowed slices",
                             ty_span.clone(),
@@ -327,14 +348,14 @@ impl Structs {
                     .map(|ty| self.resolve(ty, subst, span.clone()))
                     .collect::<Result<Vec<_>>>()?;
                 let result = self.resolve(result, subst, span.clone())?;
-                if result == Type::Slice {
+                if result.is_slice() {
                     return Err(Error::at("cannot return a borrowed slice", span));
                 }
                 Ok(self.function_type(Signature { params, result }))
             }
             ParamType::I64 => Ok(Type::I64),
             ParamType::F64 => Ok(Type::F64),
-            ParamType::SliceI64 => Ok(Type::Slice),
+            ParamType::Slice(elem) => Ok(Type::Slice(*elem)),
             ParamType::Named(name) if name == "str" => Ok(Type::CStr),
             ParamType::Named(name) if name == "bool" => Ok(Type::Bool),
             ParamType::Named(name) => {
@@ -645,13 +666,14 @@ impl Structs {
         span: &Range<usize>,
         kind: &str,
     ) -> Result<Type> {
-        if matches!(ty, ParamType::SliceI64) {
+        let resolved = self.resolve(ty, subst, span.clone())?;
+        if resolved.is_slice() {
             return Err(Error::at(
                 format!("{kind} fields cannot contain borrowed slices"),
                 span.clone(),
             ));
         }
-        self.resolve(ty, subst, span.clone())
+        Ok(resolved)
     }
 
     /// A member still waiting on a declaration that has no layout yet.
@@ -665,7 +687,7 @@ impl Structs {
             ParamType::Apply(_, args) => {
                 args.iter().any(|arg| self.mentions_unresolved(arg, names))
             }
-            ParamType::I64 | ParamType::F64 | ParamType::SliceI64 => false,
+            ParamType::I64 | ParamType::F64 | ParamType::Slice(_) => false,
         }
     }
 
@@ -949,6 +971,8 @@ pub enum HirExprKind {
     Call(String, Vec<HirExpr>),
     If(Box<HirExpr>, Box<HirBlock>, Box<HirBlock>),
     Index(Box<HirExpr>, Box<HirExpr>),
+    BytesOf(Box<HirExpr>),
+    Subslice(Box<HirExpr>, Box<HirExpr>, Box<HirExpr>),
     Len(Box<HirExpr>),
     Buffer(Box<HirExpr>, Box<HirExpr>),
     Arg(Box<HirExpr>),
@@ -999,7 +1023,7 @@ const LIBRARY: &[&str] = &[
 ];
 
 pub(super) fn buffer_mutator(name: &str) -> bool {
-    matches!(name, "push" | "pop" | "clear")
+    matches!(name, "push" | "pop" | "clear" | "push.u8" | "pop.u8" | "clear.u8")
 }
 
 fn pure_i64_binary(name: &str) -> Option<BinOp> {
@@ -1013,7 +1037,7 @@ fn pure_i64_binary(name: &str) -> Option<BinOp> {
 
 fn builtin(name: &str) -> bool {
     pure_i64_binary(name).is_some()
-        || matches!(name, "buffer" | "len" | "arg" | "read_byte" | "write_byte")
+        || matches!(name, "buffer" | "bytes" | "bytes_of" | "len" | "arg" | "read_byte" | "write_byte")
         || LIBRARY.contains(&name)
 }
 
@@ -1129,8 +1153,10 @@ fn type_tag(ty: Type) -> String {
         Type::F64 => "f64".to_owned(),
         Type::Bool => "bool".to_owned(),
         Type::CStr => "cstr".to_owned(),
-        Type::Buffer => "buffer".to_owned(),
-        Type::Slice => "slice".to_owned(),
+        Type::Buffer(Elem::U8) => "bytes".to_owned(),
+        Type::Buffer(Elem::I64) => "buffer".to_owned(),
+        Type::Slice(Elem::U8) => "byteslice".to_owned(),
+        Type::Slice(Elem::I64) => "slice".to_owned(),
         Type::Unit => "unit".to_owned(),
         Type::Fn(id) => format!("fn{id}"),
         Type::Struct(id) => format!("s{id}"),
@@ -1153,7 +1179,7 @@ fn mentions_generic(ty: &ParamType, generics: &[String]) -> bool {
             .any(|ty| mentions_generic(ty, generics)),
         ParamType::Named(name) => generics.iter().any(|generic| generic == name),
         ParamType::Apply(_, args) => args.iter().any(|arg| mentions_generic(arg, generics)),
-        ParamType::I64 | ParamType::F64 | ParamType::SliceI64 => false,
+        ParamType::I64 | ParamType::F64 | ParamType::Slice(_) => false,
     }
 }
 
@@ -1189,7 +1215,7 @@ impl Lowering<'_, '_> {
         mutable: bool,
         span: Range<usize>,
     ) -> Result<()> {
-        if builtin(name) {
+        if builtin(name) && name != "bytes" {
             return Err(Error::at(
                 format!("binding {name} collides with a builtin"),
                 span,
@@ -1380,7 +1406,7 @@ impl Lowering<'_, '_> {
                 binding.value.span.clone(),
             ));
         }
-        if value.ty == Type::Buffer && !matches!(value.kind, HirExprKind::Buffer(_, _)) {
+        if value.ty.is_buffer() && !matches!(value.kind, HirExprKind::Buffer(_, _)) {
             return Err(Error::at(
                 format!("cannot copy or move buffer binding {}", binding.name),
                 binding.value.span.clone(),
@@ -1471,7 +1497,7 @@ impl Lowering<'_, '_> {
             field_tys.push(field.ty);
             expected = field.ty;
         }
-        if target.ty == Type::Buffer {
+        if target.ty.is_buffer() {
             return Err(Error::at(
                 format!("cannot replace buffer binding {}", assign.name),
                 assign.name_span.clone(),
@@ -1576,10 +1602,10 @@ impl Lowering<'_, '_> {
         id: String,
     ) -> Result<HirStmt> {
         let target = self.lookup(scopes, &assign.name, assign.name_span.clone())?;
-        if target.ty != Type::Buffer {
+        if !target.ty.is_buffer() {
             return Err(Error::at(
                 format!(
-                    "indexed assignment expects an owned i64 buffer, got {}",
+                    "indexed assignment expects an owned buffer or bytes, got {}",
                     self.type_name(target.ty)
                 ),
                 assign.name_span.clone(),
@@ -1711,7 +1737,7 @@ impl Lowering<'_, '_> {
                 ));
             }
         }
-        if matches!(result, Type::Unit | Type::Slice | Type::Buffer) {
+        if matches!(result, Type::Unit | Type::Slice(_) | Type::Buffer(_)) {
             return Err(Error::at(
                 format!("lambda cannot return {}", self.type_name(result)),
                 block.span.clone(),
@@ -1969,7 +1995,7 @@ impl Lowering<'_, '_> {
                         span,
                     ));
                 }
-                if matches!(then_ty, Type::Buffer | Type::Slice) {
+                if matches!(then_ty, Type::Buffer(_) | Type::Slice(_)) {
                     return Err(Error::at(
                         format!("if branches cannot produce {then_ty}"),
                         span,
@@ -1984,9 +2010,21 @@ impl Lowering<'_, '_> {
                     ),
                 )
             }
+            ExprKind::Subslice(base, start, end) => {
+                let base = self.lower_expr(base, scopes, format!("{id}.base"), false)?;
+                let elem = base.ty.elem().ok_or_else(|| Error::at("slicing expects a buffer or slice", base.span.clone()))?;
+                let start = self.lower_expr(start, scopes, format!("{id}.start"), false)?;
+                let end = self.lower_expr(end, scopes, format!("{id}.end"), false)?;
+                for bound in [&start, &end] {
+                    if bound.ty != Type::I64 {
+                        return Err(Error::at("slice bound expects i64", bound.span.clone()));
+                    }
+                }
+                (Type::Slice(elem), HirExprKind::Subslice(Box::new(base), Box::new(start), Box::new(end)))
+            }
             ExprKind::Index(base, index) => {
                 let base = self.lower_expr(base, scopes, format!("{id}.base"), false)?;
-                if !matches!(base.ty, Type::Buffer | Type::Slice) {
+                if !matches!(base.ty, Type::Buffer(_) | Type::Slice(_)) {
                     return Err(Error::at(
                         format!(
                             "indexing expects i64 buffer or [i64], got {}",
@@ -2263,7 +2301,7 @@ impl Lowering<'_, '_> {
                 }
                 Ok(())
             }
-            ParamType::I64 | ParamType::F64 | ParamType::SliceI64 => Ok(()),
+            ParamType::I64 | ParamType::F64 | ParamType::Slice(_) => Ok(()),
         }
     }
 
@@ -2307,7 +2345,7 @@ impl Lowering<'_, '_> {
                 span.clone(),
             ));
         }
-        if type_args.contains(&Type::Buffer) {
+        if type_args.iter().any(|ty| ty.is_buffer()) {
             // An owned buffer is freed by the block that allocated it, so it
             // cannot cross a call boundary as a value. A `[i64]` parameter
             // still borrows one.
@@ -2337,7 +2375,7 @@ impl Lowering<'_, '_> {
             self.mono
                 .structs
                 .resolve(&decl.return_type, &subst, decl.return_span.clone())?;
-        if result == Type::Slice {
+        if result.is_slice() {
             return Err(Error::at(
                 "cannot return a borrowed slice",
                 decl.return_span.clone(),
@@ -2463,7 +2501,7 @@ impl Lowering<'_, '_> {
             };
             let (body, ty) = self.lower_block(&arm.body, scopes, &format!("{id}.arm{i}"))?;
             scopes.pop();
-            if matches!(ty, Type::Buffer | Type::Slice) {
+            if matches!(ty, Type::Buffer(_) | Type::Slice(_)) {
                 return Err(Error::at(
                     format!("match arms cannot produce {ty}"),
                     arm.body.span.clone(),
@@ -2538,7 +2576,7 @@ impl Lowering<'_, '_> {
         }
         for (index, (arg, expected)) in args.iter().zip(&signature.params).enumerate() {
             let compatible =
-                arg.ty == *expected || (*expected == Type::Slice && arg.ty == Type::Buffer);
+                expected.accepts(arg.ty);
             if !compatible {
                 return Err(Error::at(
                     format!(
@@ -2570,15 +2608,17 @@ impl Lowering<'_, '_> {
             return Ok(());
         }
         let (params, result) = match name {
-            "push" => (vec![Type::Buffer, I64], I64),
-            "pop" | "clear" => (vec![Type::Buffer], I64),
+            "push.u8" => (vec![Type::Buffer(Elem::U8), I64], I64),
+            "pop.u8" | "clear.u8" => (vec![Type::Buffer(Elem::U8)], I64),
+            "push" => (vec![Type::Buffer(Elem::I64), I64], I64),
+            "pop" | "clear" => (vec![Type::Buffer(Elem::I64)], I64),
             "par_sum" | "par_sum_by" | "par_sum_with" => {
                 if name == "par_sum_with" {
                     let callback = self.mono.structs.function_type(Signature {
-                        params: vec![I64, Type::Slice],
+                        params: vec![I64, Type::Slice(Elem::I64)],
                         result: I64,
                     });
-                    (vec![Type::Slice, I64, I64, I64, callback], I64)
+                    (vec![Type::Slice(Elem::I64), I64, I64, I64, callback], I64)
                 } else {
                     let callback = self.mono.structs.function_type(Signature {
                         params: vec![I64],
@@ -2587,7 +2627,7 @@ impl Lowering<'_, '_> {
                     let params = if name == "par_sum" {
                         vec![I64, I64, I64, callback]
                     } else {
-                        vec![Type::Slice, I64, callback]
+                        vec![Type::Slice(Elem::I64), I64, callback]
                     };
                     (params, I64)
                 }
@@ -2730,7 +2770,17 @@ impl Lowering<'_, '_> {
                     HirExprKind::Binary(op, Box::new(left), Box::new(right)),
                 ))
             }
-            "buffer" => {
+            "bytes_of" => {
+                if !type_args.is_empty() || lowered.len() != 1 || lowered[0].ty != Type::CStr {
+                    return Err(Error::at("bytes_of expects one str argument", span));
+                }
+                self.register_library("str_len", &span)?;
+                Ok((Type::Slice(Elem::U8), HirExprKind::BytesOf(Box::new(lowered.remove(0)))))
+            }
+            "buffer" | "bytes" => {
+                if !type_args.is_empty() {
+                    return Err(Error::at(format!("function {name} is not generic"), span));
+                }
                 if !allow_buffer_alloc {
                     return Err(Error::at(
                         "buffer allocation must initialize a let or mut binding directly",
@@ -2739,14 +2789,14 @@ impl Lowering<'_, '_> {
                 }
                 if args.len() != 2 {
                     return Err(Error::at(
-                        format!("buffer expects 2 arguments, got {}", args.len()),
+                        format!("{name} expects 2 arguments, got {}", args.len()),
                         span,
                     ));
                 }
                 for (label, arg) in ["length", "fill"].iter().zip(&lowered) {
                     if arg.ty != Type::I64 {
                         return Err(Error::at(
-                            format!("buffer {label} expects i64, got {}", self.type_name(arg.ty)),
+                            format!("{name} {label} expects i64, got {}", self.type_name(arg.ty)),
                             arg.span.clone(),
                         ));
                     }
@@ -2755,7 +2805,7 @@ impl Lowering<'_, '_> {
                 let len = lowered.next().expect("length checked above");
                 let fill = lowered.next().expect("fill checked above");
                 Ok((
-                    Type::Buffer,
+                    Type::Buffer(if name == "bytes" { Elem::U8 } else { Elem::I64 }),
                     HirExprKind::Buffer(Box::new(len), Box::new(fill)),
                 ))
             }
@@ -2767,7 +2817,7 @@ impl Lowering<'_, '_> {
                     ));
                 }
                 let value = lowered.into_iter().next().expect("length checked above");
-                if !matches!(value.ty, Type::Buffer | Type::Slice) {
+                if !matches!(value.ty, Type::Buffer(_) | Type::Slice(_)) {
                     return Err(Error::at(
                         format!(
                             "len expects i64 buffer or [i64], got {}",
@@ -2820,10 +2870,15 @@ impl Lowering<'_, '_> {
                 if !type_args.is_empty() {
                     return Err(Error::at(format!("function {name} is not generic"), span));
                 }
+                let symbol = if buffer_mutator(name) && lowered.first().is_some_and(|arg| arg.ty.elem() == Some(Elem::U8)) {
+                    format!("{name}.u8")
+                } else {
+                    name.to_owned()
+                };
                 if LIBRARY.contains(&name) {
-                    self.register_library(name, &span)?;
+                    self.register_library(&symbol, &span)?;
                 }
-                let Some(signature) = self.mono.signatures.get(name).cloned() else {
+                let Some(signature) = self.mono.signatures.get(&symbol).cloned() else {
                     return Err(Error::at(format!("unknown function {name}"), span));
                 };
                 self.check_callee_effects(name, &span)?;
@@ -2854,7 +2909,7 @@ impl Lowering<'_, '_> {
                 }
                 Ok((
                     signature.result,
-                    HirExprKind::Call(name.to_owned(), lowered),
+                    HirExprKind::Call(symbol, lowered),
                 ))
             }
         }
@@ -3388,6 +3443,11 @@ fn free_expr(
         ExprKind::Try(value) | ExprKind::Field(value, _, _) | ExprKind::Unary(_, value) => {
             free_expr(value, bound, names, span, false)?;
         }
+        ExprKind::Subslice(base, start, end) => {
+            free_expr(base, bound, names, span, false)?;
+            free_expr(start, bound, names, span, false)?;
+            free_expr(end, bound, names, span, false)?;
+        }
         ExprKind::Binary(_, left, right) | ExprKind::Index(left, right) => {
             free_expr(left, bound, names, span, false)?;
             free_expr(right, bound, names, span, false)?;
@@ -3515,6 +3575,11 @@ fn scan_expr<'a>(expr: &'a Expr, scan: &mut SyntaxScan<'a>) {
             for field in fields {
                 scan_expr(&field.value, scan);
             }
+        }
+        ExprKind::Subslice(base, start, end) => {
+            scan_expr(base, scan);
+            scan_expr(start, scan);
+            scan_expr(end, scan);
         }
         ExprKind::Binary(_, left, right) | ExprKind::Index(left, right) => {
             scan_expr(left, scan);
@@ -3831,7 +3896,7 @@ pub(super) fn lower_modules(modules: &[&Program], require_main: bool) -> Result<
             &HashMap::new(),
             function.return_span.clone(),
         )?;
-        if result == Type::Slice {
+        if result.is_slice() {
             return Err(Error::at(
                 "cannot return a borrowed slice",
                 function.return_span.clone(),
@@ -4067,8 +4132,14 @@ fn expr_effects(expr: &HirExpr, effects: &mut Effects) {
         HirExprKind::Try { value, .. }
         | HirExprKind::Field(value, _)
         | HirExprKind::Unary(_, value)
+        | HirExprKind::BytesOf(value)
         | HirExprKind::Len(value)
         | HirExprKind::Arg(value) => expr_effects(value, effects),
+        HirExprKind::Subslice(base, start, end) => {
+            expr_effects(base, effects);
+            expr_effects(start, effects);
+            expr_effects(end, effects);
+        }
         HirExprKind::Binary(_, left, right)
         | HirExprKind::Index(left, right)
         | HirExprKind::Buffer(left, right) => {

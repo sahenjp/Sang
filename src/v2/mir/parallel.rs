@@ -4,6 +4,7 @@
 use super::{
     BinOp, Builder, HirProgram, MirFunction, MirInst, MirProgram, Signature, Terminator, Type,
 };
+use crate::v2::syntax::Elem;
 use crate::v2::error::{Error, Result};
 use std::collections::{HashMap, HashSet};
 
@@ -78,12 +79,13 @@ pub(super) fn verify(program: &MirProgram, hir: &HirProgram) -> Result<()> {
             match inst {
                 MirInst::BufferLoad { .. } if slice_worker || allow_buffers => {}
                 MirInst::BufferStore { buffer, .. } if allow_buffers => {
-                    if f.values[*buffer] == Type::Slice {
+                    if f.values[*buffer].is_slice() {
                         return Err(reject("a write to a borrowed slice"));
                     }
                 }
                 MirInst::BufferAlloc { .. }
                 | MirInst::BufferFree { .. }
+                | MirInst::Subslice { .. }
                 | MirInst::BufferLen { .. }
                     if allow_buffers => {}
                 MirInst::Const { .. }
@@ -105,8 +107,8 @@ pub(super) fn verify(program: &MirProgram, hir: &HirProgram) -> Result<()> {
         }
         if !f.values.iter().chain(&f.locals).all(|ty| {
             matches!(ty, Type::I64 | Type::F64 | Type::Bool | Type::Unit)
-                || ((slice_worker || allow_buffers) && *ty == Type::Slice)
-                || (allow_buffers && *ty == Type::Buffer)
+                || ((slice_worker || allow_buffers) && ty.is_slice())
+                || (allow_buffers && ty.is_buffer())
         }) {
             return Err(reject("a nonnumeric value"));
         }
@@ -122,8 +124,8 @@ pub(super) fn lower(program: &mut MirProgram) -> Result<bool> {
     let mut seen = HashSet::new();
     for (op, input) in [
         ("par_sum", Type::I64),
-        ("par_sum_by", Type::Slice),
-        ("par_sum_with", Type::Slice),
+        ("par_sum_by", Type::Slice(Elem::I64)),
+        ("par_sum_with", Type::Slice(Elem::I64)),
     ] {
         if !program.structs.runtime.contains_key(op) {
             continue;
@@ -205,7 +207,7 @@ fn worker(name: String, map: &str, op: &str, input: Type) -> Result<MirFunction>
     )?;
     let call_args = if op == "par_sum_with" {
         vec![i, data]
-    } else if input == Type::Slice {
+    } else if input == Type::Slice(Elem::I64) {
         let dst = b.value(Type::I64);
         b.inst(
             body,
