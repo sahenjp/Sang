@@ -392,41 +392,36 @@ static inline void copy8(uint8_t *dst, const uint8_t *src)
 }
 
 /*
- * Fast-loop match copy; the caller guarantees 322 spare bytes after op, so
- * vector stores may overshoot the match by up to 63 bytes but stay inside
+ * Fast-loop match copy; the caller guarantees 290 spare bytes after op, so
+ * vector stores may overshoot the match by up to 31 bytes but stay inside
  * out[] (the API permits clobbering bytes past *out_len up to out_cap).
- * Needs 32 spare bytes after dp + length for the dist >= 32 path... covered
- * by the same slack.
  */
 static inline void copy_match_slack(uint8_t *dp, size_t dist, size_t length)
 {
     const uint8_t *sp = dp - dist;
 #ifdef __AVX2__
     if (LIKELY(dist >= 32)) {
+        uint8_t *end = dp + length;
         if (LIKELY(length <= 32)) {
             _mm256_storeu_si256((__m256i *)dp, _mm256_loadu_si256((const __m256i *)sp));
             return;
         }
+        /* Paired 32B stores only read past dp - dist when dist >= 64. */
         if (LIKELY(dist >= 64)) {
-            uint8_t *end = dp + length;
-            do {
+            while (dp + 64 <= end) {
                 _mm256_storeu_si256((__m256i *)dp, _mm256_loadu_si256((const __m256i *)sp));
                 _mm256_storeu_si256((__m256i *)(dp + 32),
                                     _mm256_loadu_si256((const __m256i *)(sp + 32)));
                 dp += 64;
                 sp += 64;
-            } while (dp < end);
-            return;
+            }
         }
-        {
-            uint8_t *end = dp + length;
-            do {
-                _mm256_storeu_si256((__m256i *)dp, _mm256_loadu_si256((const __m256i *)sp));
-                dp += 32;
-                sp += 32;
-            } while (dp < end);
-            return;
-        }
+        do {
+            _mm256_storeu_si256((__m256i *)dp, _mm256_loadu_si256((const __m256i *)sp));
+            dp += 32;
+            sp += 32;
+        } while (dp < end);
+        return;
     }
     if (LIKELY(dist >= 8)) {
         if (LIKELY(length <= 16)) {
@@ -630,18 +625,18 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
 
             /*
              * Hot loop: needs 16 input bytes (unchecked 8-byte refills) and
-             * 322 output bytes (max match 258 + 64-byte copy-pair overshoot).
+             * 290 output bytes (max match 258 + 31-byte copy overshoot).
              * The next litlen entry is preloaded before each item so the
              * table load latency overlaps with the current item's work.
-             * Bit accounting: a literal run consumes at most 45 bits before
-             * its refill; the pre-offset check guarantees 28 bits for the
-             * distance, capping any chain at 55 of the 56 guaranteed bits.
+             * Bit accounting: a refill restores 56 bits; a literal run
+             * consumes at most 45 before its refill; the post-run check
+             * guarantees 28 bits for the distance, so no chain reaches 56.
              */
-            if (ip + 16 <= in_len && out_cap - op >= 322) {
+            if (ip + 16 <= in_len && out_cap - op >= 290) {
                 const uint8_t *in_p = in + ip;
                 const uint8_t *in_fast = in + in_len - 16;
                 uint8_t *out_p = out + op;
-                uint8_t *out_fast = out + out_cap - 322;
+                uint8_t *out_fast = out + out_cap - 290;
 
                 REFILL_FAST();
                 e = T.lit[bb & lit_mask];
@@ -667,6 +662,10 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
                                 continue;
                             }
                         }
+                        /* A length after literals may lack the 28 distance
+                         * bits; direct matches always have them (56 - 16). */
+                        if (UNLIKELY((bc & 63) < 28))
+                            REFILL_FAST();
                     }
                     /* e is a consumed non-literal: length, EOB, bad, or done. */
                     if (UNLIKELY(e & X_EXC)) {
@@ -691,11 +690,13 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
                             op = (size_t)(out_p - out);
                             goto block_done;
                         }
+                        /* Subtable length: the 9 sub bits may have dropped
+                         * bc below the 28 the distance decode needs. */
+                        if (UNLIKELY((bc & 63) < 28))
+                            REFILL_FAST();
                     }
                     /* Length entry (from root or subtable). */
                     length = E_VAL(e) + TAKE_EXTRA(e);
-                    if (UNLIKELY((bc & 63) < 28))
-                        REFILL_FAST();
                     d = T.dst[bb & dst_mask];
                     CONSUME(d);
                     if (UNLIKELY(d & X_EXC)) {
@@ -707,8 +708,13 @@ int sang_inflate_raw_ex(const uint8_t *in, size_t in_len, uint8_t *out,
                     dist = E_VAL(d) + TAKE_EXTRA(d);
                     if (UNLIKELY(dist > (size_t)(out_p - out)))
                         FAIL(SANG_INFLATE_E_BAD_DISTANCE);
-                    REFILL_FAST();
+                    /* The lookup needs lit_root real bits, so refill first
+                     * when the offset decode left too few; the refill after
+                     * only adds bits above them, leaving the entry valid. */
+                    if (UNLIKELY((bc & 63) < lit_root))
+                        REFILL_FAST();
                     e = T.lit[bb & lit_mask];
+                    REFILL_FAST();
                     copy_match_slack(out_p, dist, length);
                     out_p += length;
                 }
