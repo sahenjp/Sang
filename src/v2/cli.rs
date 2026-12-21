@@ -8,6 +8,7 @@ use super::linker;
 use super::mir::{self, MirProgram};
 use super::modules::{self, Project};
 use super::syntax::{self, Parsed};
+use super::verify;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod project;
 
-pub const USAGE: &str = "usage: sangc v2 run [--json] FILE [-- PROGRAM_ARGS...] | check [--json] [--lib] FILE [--canonical] | build [--json] [--native] [-g|--debug] [--target linux-x86_64|windows-x86_64] FILE -o OUTPUT [--canonical] | fmt FILE | inspect FILE [--fn NAME] [--json|--brief] | patch [--json|--brief] [--test] [--write] FILE ID REV REPLACEMENT | patch [--json|--brief] [--test] [--write] FILE --batch JSON_OR_PATH";
+pub const USAGE: &str = "usage: sangc v2 run [--json] FILE [-- PROGRAM_ARGS...] | verify FILE [--json] [--opt-check] | check [--json] [--lib] FILE [--canonical] | build [--json] [--native] [-g|--debug] [--target linux-x86_64|windows-x86_64] FILE -o OUTPUT [--canonical] | fmt FILE | inspect FILE [--fn NAME] [--json|--brief] | patch [--json|--brief] [--test] [--write] FILE ID REV REPLACEMENT | patch [--json|--brief] [--test] [--write] FILE --batch JSON_OR_PATH";
 
 type CliResult<T> = std::result::Result<T, Diagnostic>;
 
@@ -335,6 +336,7 @@ fn replace_source(
 
 #[derive(Default)]
 struct Flags {
+    opt_check: bool,
     canonical: bool,
     json: bool,
     brief: bool,
@@ -410,6 +412,13 @@ fn dispatch(
         canonical, json, ..
     } = *flags;
     match args {
+        [command, file] if command == "verify" && !canonical => {
+            let project = analyze_module(file)?;
+            let checks = verify::check(&project.hir, flags.opt_check.then_some(&project.mir))
+                .map_err(|e| Diagnostic::new(file, &project.source, e))?;
+            println!("{}", verify::format_report(&checks, json));
+            return Ok(i32::from(!verify::verified(&checks)));
+        }
         [command, file] if command == "run" => return run_file(file, &[], json),
         [command, file, sep, program_args @ ..] if command == "run" && sep == "--" => {
             return run_file(file, program_args, json);
@@ -528,6 +537,9 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
                 });
             }
             "--json" if compiler_args => flags.json = true,
+            "--opt-check" if compiler_args && rest.first().is_some_and(|cmd| cmd == "verify") => {
+                flags.opt_check = true;
+            }
             "--brief" if compiler_args && (patch || inspect) => {
                 flags.brief = true;
                 flags.json = true;

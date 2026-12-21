@@ -5,12 +5,12 @@ use super::cfg::{compute_cfg, compute_dominators, dominates, MAX_BLOCKS};
 use super::{BinOp, HashMap, MirFunction, MirInst, Type, ValueId};
 use crate::v2::mir::{BlockId, LocalId, MirBlock, Terminator};
 
-pub(super) struct Guard {
-    pub(super) body: BlockId,
-    pub(super) end: ValueId,
+pub(in crate::v2) struct Guard {
+    pub(in crate::v2) body: BlockId,
+    pub(in crate::v2) end: ValueId,
 }
 
-pub(super) fn header(block: &MirBlock) -> Option<(LocalId, Guard)> {
+pub(in crate::v2) fn header(block: &MirBlock) -> Option<(LocalId, Guard)> {
     let [MirInst::LocalGet { dst: read, local }, MirInst::Binary {
         dst,
         op: BinOp::Lt,
@@ -39,7 +39,7 @@ pub(super) fn header(block: &MirBlock) -> Option<(LocalId, Guard)> {
         ))
 }
 
-pub(super) fn increments(block: &MirBlock, index: LocalId) -> bool {
+pub(in crate::v2) fn increments(block: &MirBlock, index: LocalId) -> bool {
     matches!(block.instructions.as_slice(),
         [.., MirInst::LocalGet { local, dst: old },
          MirInst::Const { dst: one, value: 1 },

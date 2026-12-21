@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     process::{self, Command},
 };
-const USAGE: &str = "usage: sangc build FILE -o OUTPUT [--fast-math] | run FILE [--fast-math] | check [--json] FILE | patch FILE --fn NAME --code CODE | v2 run FILE | v2 check [--lib] FILE [--canonical] | v2 build [--json] [--native] [-g|--debug] [--target linux-x86_64|windows-x86_64] FILE -o OUTPUT [--canonical] | v2 fmt FILE | v2 inspect FILE [--fn NAME] [--json|--brief] | v2 patch [--json|--brief] [--test] [--write] FILE ID REV EXPR | v2 patch [--json|--brief] [--test] [--write] FILE --batch JSON_OR_PATH | --version";
+const USAGE: &str = "usage: sangc build FILE -o OUTPUT [--fast-math] | run FILE [--fast-math] | check [--json] FILE | patch FILE --fn NAME --code CODE | v2 run FILE | v2 verify FILE [--json] [--opt-check] | v2 check [--lib] FILE [--canonical] | v2 build [--json] [--native] [-g|--debug] [--target linux-x86_64|windows-x86_64] FILE -o OUTPUT [--canonical] | v2 fmt FILE | v2 inspect FILE [--fn NAME] [--json|--brief] | v2 patch [--json|--brief] [--test] [--write] FILE ID REV EXPR | v2 patch [--json|--brief] [--test] [--write] FILE --batch JSON_OR_PATH | --version";
 struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {

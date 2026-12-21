@@ -27,3 +27,4 @@ pub mod mir;
 mod modules;
 pub mod syntax;
 pub mod token;
+pub mod verify;
