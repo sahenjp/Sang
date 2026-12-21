@@ -24,6 +24,9 @@ use std::io::{self, BufRead, Read, Write};
 pub(super) mod buffer;
 use buffer::*;
 
+#[path = "cpu.rs"]
+pub mod cpu;
+
 #[path = "parallel.rs"]
 mod parallel;
 #[path = "string_search.rs"]

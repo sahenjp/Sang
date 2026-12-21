@@ -15,6 +15,7 @@ use core::ptr;
 mod buffer;
 use buffer::sangc_v2_rt_buffer_len;
 use fatal_message as runtime_exit;
+mod cpu;
 mod parallel;
 mod parallel_native;
 mod string_search;
@@ -582,7 +583,7 @@ fn slab_free_slot(class: usize, base: *mut u8) {
 }
 
 #[cfg(target_os = "linux")]
-fn alloc(size: usize) -> *mut u8 {
+fn alloc_impl(size: usize, zero: bool) -> *mut u8 {
     if size <= SLAB_MAX_PAYLOAD {
         let class = slab_class_for_payload(size);
         let slot_size = slab_payload_cap(class) + 16;
@@ -594,7 +595,7 @@ fn alloc(size: usize) -> *mut u8 {
             ptr::write(base as *mut usize, slot_size | 1);
             ptr::write((base as *mut usize).add(1), size);
             let user = base.add(16);
-            if size != 0 {
+            if zero && size != 0 {
                 memset(user as *mut c_void, 0, size);
             }
             return user;
@@ -618,6 +619,18 @@ fn alloc(size: usize) -> *mut u8 {
     unsafe { base.add(16) }
 }
 
+#[cfg(target_os = "linux")]
+fn alloc(size: usize) -> *mut u8 {
+    alloc_impl(size, true)
+}
+
+// Fresh mmap pages are already zero; this only skips the memset on reused
+// slab slots, and only callers that write every byte may use it.
+#[cfg(target_os = "linux")]
+fn alloc_unzeroed(size: usize) -> *mut u8 {
+    alloc_impl(size, false)
+}
+
 #[cfg(target_os = "windows")]
 fn alloc(size: usize) -> *mut u8 {
     if size > isize::MAX as usize - 16 {
@@ -637,6 +650,12 @@ fn alloc(size: usize) -> *mut u8 {
         ptr::write((base as *mut usize).add(1), size);
         base.add(16)
     }
+}
+
+// HeapAlloc never zeroes, so the Windows alloc is already unzeroed.
+#[cfg(target_os = "windows")]
+fn alloc_unzeroed(size: usize) -> *mut u8 {
+    alloc(size)
 }
 
 fn allocation_base(user: *mut u8) -> (*mut u8, usize, usize) {
@@ -953,6 +972,9 @@ fn parse_i64_bytes(bytes: &[u8]) -> Option<i64> {
     }
 }
 
+// Effect state, ARGC/ARGV and the I/O buffers stay thread-confined:
+// mir::parallel::verify rejects effect and byte-I/O operations in every
+// par_sum callback, so a CLONE_VM worker never reaches them via compiled code.
 static mut EFFECT_HEAD: i64 = 0;
 static mut ABORT_FRAME: i64 = 0;
 static mut ABORT_VALUE: i64 = 0;
@@ -961,6 +983,30 @@ static mut ARGV: *const *const u8 = ptr::null();
 static mut STRINGS: *mut *mut u8 = ptr::null_mut();
 static mut STRING_COUNT: usize = 0;
 static mut STRING_CAPACITY: usize = 0;
+
+// CLONE_VM and CreateThread workers share this address space, so the string
+// root table and released-page cache use the same spinlock discipline as the
+// slab free lists. Lock order: STRING_LOCK before SLAB_LOCK, never reverse.
+static STRING_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn string_lock() {
+    use core::sync::atomic::Ordering;
+    while STRING_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        while STRING_LOCK.load(Ordering::Relaxed) {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+#[inline]
+fn string_unlock() {
+    use core::sync::atomic::Ordering;
+    STRING_LOCK.store(false, Ordering::Release);
+}
 
 unsafe fn frame_word(frame: i64, word: usize) -> *mut i64 {
     unsafe { (frame as *mut i64).add(word) }
@@ -1089,6 +1135,7 @@ pub extern "C" fn sangc_v2_rt_str_count_byte(s: *const u8, byte: i64) -> i64 {
 }
 
 fn keep_string(data: *mut u8) -> *mut u8 {
+    string_lock();
     unsafe {
         if STRING_COUNT == STRING_CAPACITY {
             let old_capacity = STRING_CAPACITY;
@@ -1122,16 +1169,21 @@ fn keep_string(data: *mut u8) -> *mut u8 {
         ptr::write(STRINGS.add(STRING_COUNT), data);
         STRING_COUNT += 1;
     }
+    string_unlock();
     data
 }
 
 #[no_mangle]
 pub extern "C" fn sangc_v2_rt_str_mark() -> i64 {
-    unsafe { STRING_COUNT as i64 }
+    string_lock();
+    let count = unsafe { STRING_COUNT } as i64;
+    string_unlock();
+    count
 }
 
 #[no_mangle]
 pub extern "C" fn sangc_v2_rt_str_keep(mut mark: i64, value: i64, words: i64) -> i64 {
+    string_lock();
     unsafe {
         let mut root_index = 0i64;
         while root_index < if words != 0 { words } else { 1 } {
@@ -1153,19 +1205,28 @@ pub extern "C" fn sangc_v2_rt_str_keep(mut mark: i64, value: i64, words: i64) ->
             }
             root_index += 1;
         }
-        mark
+    }
+    string_unlock();
+    mark
+}
+
+// Caller must hold STRING_LOCK.
+unsafe fn str_reset_locked(mark: i64) -> i64 {
+    unsafe {
+        while STRING_COUNT > mark as usize {
+            STRING_COUNT -= 1;
+            release_string_locked(ptr::read(STRINGS.add(STRING_COUNT)));
+        }
+        0
     }
 }
 
 #[no_mangle]
 pub extern "C" fn sangc_v2_rt_str_reset(mark: i64) -> i64 {
-    unsafe {
-        while STRING_COUNT > mark as usize {
-            STRING_COUNT -= 1;
-            release_string(ptr::read(STRINGS.add(STRING_COUNT)));
-        }
-        0
-    }
+    string_lock();
+    let result = unsafe { str_reset_locked(mark) };
+    string_unlock();
+    result
 }
 
 // A line-oriented program often discards several short strings at each
@@ -1177,7 +1238,8 @@ const CACHED_PAGES: usize = 16;
 static mut RELEASED: [*mut u8; CACHED_PAGES] = [ptr::null_mut(); CACHED_PAGES];
 static mut RELEASED_COUNT: usize = 0;
 
-fn release_string(data: *mut u8) {
+// Caller must hold STRING_LOCK.
+unsafe fn release_string_locked(data: *mut u8) {
     unsafe {
         if RELEASED_COUNT < CACHED_PAGES && allocation_base(data).2 == SMALL_STRING_BYTES {
             RELEASED[RELEASED_COUNT] = data;
@@ -1188,19 +1250,27 @@ fn release_string(data: *mut u8) {
     }
 }
 
-fn string_alloc(len: usize) -> *mut u8 {
+fn release_string(data: *mut u8) {
+    string_lock();
+    unsafe { release_string_locked(data) };
+    string_unlock();
+}
+
+// Caller must hold STRING_LOCK. Every caller writes all len bytes plus the NUL
+// terminator before the string is exposed, so the payload need not be zeroed.
+unsafe fn string_alloc_locked(len: usize) -> *mut u8 {
     if len == usize::MAX || len >= i64::MAX as usize {
         simple_error("string too long");
     }
     let data = if len >= SMALL_STRING_BYTES {
-        alloc(len + 1)
+        alloc_unzeroed(len + 1)
     } else {
         unsafe {
             if RELEASED_COUNT == 0 {
-                alloc(SMALL_STRING_BYTES)
+                alloc_unzeroed(SMALL_STRING_BYTES)
             } else {
                 RELEASED_COUNT -= 1;
-                // Only release_string grows the count, up to CACHED_PAGES.
+                // Only release_string_locked grows the count, up to CACHED_PAGES.
                 ptr::addr_of!(RELEASED)
                     .cast::<*mut u8>()
                     .add(RELEASED_COUNT)
@@ -1215,6 +1285,13 @@ fn string_alloc(len: usize) -> *mut u8 {
     data
 }
 
+fn string_alloc(len: usize) -> *mut u8 {
+    string_lock();
+    let data = unsafe { string_alloc_locked(len) };
+    string_unlock();
+    data
+}
+
 #[no_mangle]
 pub extern "C" fn sangc_v2_rt_str_len(s: *const u8) -> i64 {
     cstr_len(s) as i64
@@ -1223,6 +1300,13 @@ pub extern "C" fn sangc_v2_rt_str_len(s: *const u8) -> i64 {
 #[no_mangle]
 pub extern "C" fn sangc_v2_rt_gpu_levenshtein_sum(_s: *const u8, _iters: i64) -> i64 {
     simple_error("gpu_levenshtein_sum is only supported under `sangc v2 run` (JIT host CUDA)")
+}
+
+// Feature probe for future AVX2/BMI2 kernel dispatch; CPUID itself never
+// faults, so pre-AVX2 CPUs simply get 0.
+#[no_mangle]
+pub extern "C" fn sangc_v2_rt_cpu_has_avx2_bmi2() -> i64 {
+    i64::from(cpu::has_avx2_bmi2())
 }
 
 #[no_mangle]
@@ -2104,8 +2188,13 @@ unsafe fn run_program(argc: i64, argv: *const *const u8) -> ! {
         let result = sang_v2_main(CALL_STACK_BUDGET_BYTES);
         flush_output();
         sangc_v2_rt_str_reset(0);
-        if !STRINGS.is_null() {
-            free(STRINGS as *mut u8);
+        string_lock();
+        let strings = STRINGS;
+        STRINGS = ptr::null_mut();
+        STRING_CAPACITY = 0;
+        string_unlock();
+        if !strings.is_null() {
+            free(strings as *mut u8);
         }
         #[cfg(sang_print_result)]
         {

@@ -28,7 +28,9 @@ fn compile_runtime(
         .arg("-C")
         .arg("codegen-units=1")
         .arg("--check-cfg")
-        .arg("cfg(sang_print_result)");
+        .arg("cfg(sang_print_result)")
+        .arg("--check-cfg")
+        .arg("cfg(test)");
     if print_result {
         command.arg("--cfg").arg("sang_print_result");
     }
@@ -55,6 +57,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/v2/runtime_freestanding.rs");
     println!("cargo:rerun-if-changed=src/v2/string_search.rs");
     println!("cargo:rerun-if-changed=src/v2/buffer.rs");
+    println!("cargo:rerun-if-changed=src/v2/cpu.rs");
     println!("cargo:rerun-if-changed=src/v2/parallel.rs");
     println!("cargo:rerun-if-changed=src/v2/parallel_native.rs");
     println!("cargo:rerun-if-env-changed=RUSTC");

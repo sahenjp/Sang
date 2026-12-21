@@ -383,3 +383,28 @@ fn par_sum_with_rejects_forbidden_operations() {
         assert!(analyze(bad).is_err(), "expected rejection for:\n{bad}");
     }
 }
+
+#[test]
+fn string_root_table_stays_consistent_across_repeated_worker_joins() {
+    let p = Programs::new(
+        r#"fn main() i64 !io {
+            mut text = "s"
+            for i in 0..40 {
+                let v = par_sum(0, 500, 8, |x i64| x * 3 + 1) + i - i
+                text = str_concat(text, int_to_str(v))
+                if str_len(text) > 24 { text = str_slice(text, 0, 24) }
+            }
+            println(text)
+            0
+        }"#,
+    );
+    let mut expected = String::from("s");
+    for _ in 0..40 {
+        let v: i64 = (0..500).map(|x| x * 3 + 1).sum();
+        expected.push_str(&v.to_string());
+        if expected.len() > 24 {
+            expected.truncate(24);
+        }
+    }
+    p.check(&[], &format!("{expected}\n"), None);
+}
