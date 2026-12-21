@@ -332,6 +332,9 @@ fn inline_call(
         for inst in &mut copy.instructions {
             for_each_value(inst, &mut |value| *value = values[*value]);
             for_each_local(inst, &mut |local| *local = locals[*local]);
+            if let MirInst::HandlerEnter { unwind, .. } = inst {
+                *unwind += entry;
+            }
         }
         if let Some(terminator) = &mut copy.terminator {
             for_each_terminator_value(terminator, &mut |value| *value = values[*value]);
@@ -1487,6 +1490,79 @@ mod tests {
         fn main() i64 { run(0, 5) * 100 + run(1, 5) }";
         let program = optimized(source);
         assert_eq!(jit::execute(&program).unwrap(), 535);
+    }
+
+    #[test]
+    fn inline_call_shifts_handler_enter_unwind_target() {
+        let source = "
+            effect Fail {
+                op fail(x i64) i64
+            }
+            fn helper(x i64) i64 {
+                handle { perform Fail::fail(x) } with { Fail::fail(c) => c * 10 }
+            }
+            fn main() i64 { helper(2) + helper(5) }
+        ";
+        let parsed = syntax::parse(source).unwrap();
+        let hir = hir::lower(&parsed.program).unwrap();
+        let mut program = MirProgram {
+            effects: hir.effects.clone(),
+            functions: hir
+                .functions
+                .iter()
+                .map(|f| build_function(f, &HashSet::new(), &hir.effects, false).unwrap())
+                .collect(),
+            externs: hir.externs.clone(),
+            structs: hir.structs.clone(),
+        };
+        let helper = function(&program, "helper").clone();
+        let main_fn = program
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "main")
+            .unwrap();
+        let before_calls: Vec<(BlockId, usize, Vec<ValueId>, ValueId)> = main_fn
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, blk)| {
+                blk.instructions
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(i, inst)| match inst {
+                        MirInst::Call {
+                            dst,
+                            function: callee,
+                            args,
+                            ..
+                        } if callee == "helper" => Some((b, i, args.clone(), *dst)),
+                        _ => None,
+                    })
+            })
+            .collect();
+        assert_eq!(before_calls.len(), 2);
+        for (block, index, args, dst) in before_calls.into_iter().rev() {
+            inline_call(main_fn, block, index, &helper, args, dst, None);
+            assert!(
+                main_fn.blocks[block + 1..].iter().any(|blk| blk
+                    .instructions
+                    .iter()
+                    .any(|inst| matches!(inst, MirInst::HandlerEnter { .. }))),
+                "expected HandlerEnter in inlined copy"
+            );
+        }
+        // Each inlined HandlerEnter.unwind must point to its own shifted block.
+        for (b, blk) in main_fn.blocks.iter().enumerate() {
+            for inst in &blk.instructions {
+                if let MirInst::HandlerEnter { unwind, .. } = inst {
+                    assert!(*unwind > b && *unwind < main_fn.blocks.len());
+                }
+            }
+        }
+        validate(&program).unwrap();
+        optimize(&mut program);
+        validate(&program).unwrap();
+        assert_eq!(jit::execute(&program).unwrap(), 70);
     }
 
     #[test]

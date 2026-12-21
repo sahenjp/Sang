@@ -122,6 +122,17 @@ fn frame_cost(function: &MirFunction, structs: &Structs) -> i64 {
             )
         })
         .count();
+    let handler_words = function
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .map(|i| match i {
+            MirInst::HandlerEnter { captures, .. } => {
+                FRAME_CAPTURE_BASE.saturating_add(captures.len())
+            }
+            _ => 0,
+        })
+        .fold(0usize, usize::saturating_add);
     let slots = function
         .values
         .iter()
@@ -129,6 +140,7 @@ fn frame_cost(function: &MirFunction, structs: &Structs) -> i64 {
         .map(|&ty| structs.words(ty))
         .sum::<usize>()
         .saturating_add(descriptors * buffer_access::DESCRIPTOR_WORDS)
+        .saturating_add(handler_words)
         .saturating_add(max_outgoing_args)
         .saturating_add(1);
     FRAME_BASE_BYTES.saturating_add(

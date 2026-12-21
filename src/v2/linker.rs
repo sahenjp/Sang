@@ -713,16 +713,28 @@ fn apply_relocations(image: &mut LinkImage) -> Result<()> {
             else {
                 continue;
             };
+            let section_len = section.mem_size.max(section.data.len() as u64);
             for reloc in &section.relocs {
-                jobs.push((piece_index, reloc.clone()));
+                jobs.push((piece_index, section_len, reloc.clone()));
             }
         }
     }
 
-    for (piece_index, reloc) in jobs {
+    for (piece_index, section_len, reloc) in jobs {
         let piece = image.pieces[piece_index].clone();
         if reloc.kind == RelocationKind::None {
             continue;
+        }
+        let width = u64::from(reloc.size / 8);
+        if width == 0 || reloc.size % 8 != 0 {
+            return Err(Error::new("relocation outside input section"));
+        }
+        let end = reloc
+            .offset
+            .checked_add(width)
+            .ok_or_else(|| Error::new("relocation offset overflow"))?;
+        if end > section_len {
+            return Err(Error::new("relocation outside input section"));
         }
         if !matches!(
             reloc.kind,
@@ -1090,8 +1102,12 @@ fn serialize_elf(image: &mut LinkImage) -> Result<Vec<u8>> {
     output[54..56].copy_from_slice(&56u16.to_le_bytes());
     output[56..58].copy_from_slice(&4u16.to_le_bytes());
     output[58..60].copy_from_slice(&64u16.to_le_bytes());
-    output[60..62].copy_from_slice(&(sections.len() as u16).to_le_bytes());
-    output[62..64].copy_from_slice(&(shstrtab_index as u16).to_le_bytes());
+    let section_count = u16::try_from(sections.len())
+        .map_err(|_| Error::new("too many ELF sections"))?;
+    let shstrtab_index = u16::try_from(shstrtab_index)
+        .map_err(|_| Error::new("ELF section header string table index overflow"))?;
+    output[60..62].copy_from_slice(&section_count.to_le_bytes());
+    output[62..64].copy_from_slice(&shstrtab_index.to_le_bytes());
 
     resize_vec(&mut output, 64 + 4 * 56);
     let write_ph = |output: &mut Vec<u8>,
@@ -1294,7 +1310,9 @@ fn serialize_pe(image: &mut LinkImage) -> Result<Vec<u8>> {
     output[0x80..0x84].copy_from_slice(b"PE\0\0");
     let coff = 0x84;
     output[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
-    output[coff + 2..coff + 4].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+    let pe_section_count = u16::try_from(sections.len())
+        .map_err(|_| Error::new("too many PE sections"))?;
+    output[coff + 2..coff + 4].copy_from_slice(&pe_section_count.to_le_bytes());
     output[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
     output[coff + 18..coff + 20].copy_from_slice(&0x0023u16.to_le_bytes());
 
@@ -1534,6 +1552,15 @@ mod tests {
         let reloc = test_reloc(1, 64, RelocationTarget::Absolute, 0);
         let mut image = relocation_image(8, 0, reloc, ELF_BASE);
         let error = apply_relocations(&mut image).unwrap_err();
-        assert_eq!(error.message, "relocation outside section");
+        assert_eq!(error.message, "relocation outside input section");
+    }
+
+    #[test]
+    fn relocation_cannot_escape_into_adjacent_group_bytes() {
+        let reloc = test_reloc(8, 64, RelocationTarget::Absolute, 0);
+        let mut image = relocation_image(8, 0, reloc, ELF_BASE);
+        image.groups.get_mut(&GroupKey::Text).unwrap().data.resize(32, 0);
+        let error = apply_relocations(&mut image).unwrap_err();
+        assert_eq!(error.message, "relocation outside input section");
     }
 }

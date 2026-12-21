@@ -1099,7 +1099,12 @@ fn keep_string(data: *mut u8) -> *mut u8 {
                     simple_error("string allocation failed");
                 })
             };
-            let next = alloc(capacity * core::mem::size_of::<*mut u8>());
+            let byte_size = capacity
+                .checked_mul(core::mem::size_of::<*mut u8>())
+                .unwrap_or_else(|| {
+                    simple_error("string allocation failed");
+                });
+            let next = alloc(byte_size);
             if next.is_null() {
                 simple_error("string allocation failed");
             }
