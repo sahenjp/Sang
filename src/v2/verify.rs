@@ -7,6 +7,7 @@ use super::mir::{self, MirFunction, MirInst, MirProgram, Terminator};
 use super::syntax::{BinOp, UnaryOp};
 use std::fmt::Write;
 
+pub mod export;
 mod solver;
 
 #[derive(Debug, PartialEq, Eq)]

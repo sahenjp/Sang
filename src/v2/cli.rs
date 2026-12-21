@@ -17,9 +17,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod project;
 
-pub const USAGE: &str = "usage: sangc v2 run [--json] FILE [-- PROGRAM_ARGS...] | verify FILE [--json] [--opt-check] | check [--json] [--lib] FILE [--canonical] | build [--json] [--native] [-g|--debug] [--target linux-x86_64|windows-x86_64] FILE -o OUTPUT [--canonical] | fmt FILE | inspect FILE [--fn NAME] [--json|--brief] | patch [--json|--brief] [--test] [--write] FILE ID REV REPLACEMENT | patch [--json|--brief] [--test] [--write] FILE --batch JSON_OR_PATH";
+pub const USAGE: &str = "usage: sangc v2 run [--json] FILE [-- PROGRAM_ARGS...] | verify FILE [--json] [--opt-check] [--cert DIR] | check [--json] [--lib] FILE [--canonical] | build [--json] [--native] [-g|--debug] [--target linux-x86_64|windows-x86_64] FILE -o OUTPUT [--canonical] | fmt FILE | inspect FILE [--fn NAME] [--json|--brief] | patch [--json|--brief] [--test] [--write] FILE ID REV REPLACEMENT | patch [--json|--brief] [--test] [--write] FILE --batch JSON_OR_PATH";
 
 type CliResult<T> = std::result::Result<T, Diagnostic>;
+
+struct Certificate {
+    function: String,
+    file: String,
+    reason: Option<String>,
+}
 
 pub struct Analysis {
     pub parsed: Parsed,
@@ -33,6 +39,17 @@ pub fn analyze(source: &str) -> Result<Analysis> {
     }
     let parsed = syntax::parse(source)?;
     let hir = hir::lower(&parsed.program)?;
+    let mir = mir::build(&hir)?;
+    Ok(Analysis { parsed, hir, mir })
+}
+
+/// Library-style analysis: functions are checkable without an entry point.
+pub fn analyze_lib(source: &str) -> Result<Analysis> {
+    if source.len() > 1024 * 1024 {
+        return Err(Error::new("input exceeds 1 MiB limit"));
+    }
+    let parsed = syntax::parse(source)?;
+    let hir = hir::lower_modules(&[&parsed.program], false)?;
     let mir = mir::build(&hir)?;
     Ok(Analysis { parsed, hir, mir })
 }
@@ -337,6 +354,7 @@ fn replace_source(
 #[derive(Default)]
 struct Flags {
     opt_check: bool,
+    cert: Option<String>,
     canonical: bool,
     json: bool,
     brief: bool,
@@ -416,7 +434,57 @@ fn dispatch(
             let project = analyze_module(file)?;
             let checks = verify::check(&project.hir, flags.opt_check.then_some(&project.mir))
                 .map_err(|e| Diagnostic::new(file, &project.source, e))?;
-            println!("{}", verify::format_report(&checks, json));
+            let mut certificates = Vec::new();
+            if let Some(dir) = &flags.cert {
+                let exports = verify::export::export(&project.hir, Path::new(dir))
+                    .map_err(|e| Diagnostic::new(file, &project.source, Error::new(e)))?;
+                for e in exports {
+                    match e.result {
+                        Ok(name) => certificates.push(Certificate {
+                            function: e.function,
+                            file: format!("{}/{}", dir.trim_end_matches('/'), name),
+                            reason: None,
+                        }),
+                        Err(reason) => certificates.push(Certificate {
+                            function: e.function,
+                            file: String::new(),
+                            reason: Some(reason),
+                        }),
+                    }
+                }
+            }
+            let mut report = verify::format_report(&checks, json);
+            if json && !certificates.is_empty() {
+                let entries: Vec<String> = certificates
+                    .iter()
+                    .map(|c| match &c.reason {
+                        None => format!(
+                            r#"{{"function":"{}","status":"certified","file":"{}"}}"#,
+                            json::escape(&c.function),
+                            json::escape(&c.file)
+                        ),
+                        Some(reason) => format!(
+                            r#"{{"function":"{}","status":"unsupported","reason":"{}"}}"#,
+                            json::escape(&c.function),
+                            json::escape(reason)
+                        ),
+                    })
+                    .collect();
+                let certs = format!(r#","certificates":[{}]"#, entries.join(","));
+                if let Some(end) = report.rfind('}') {
+                    report.replace_range(end..end + 1, &certs);
+                    report.push('}');
+                }
+            }
+            println!("{report}");
+            if !json {
+                for c in &certificates {
+                    match &c.reason {
+                        None => println!("cert {} {}", c.function, c.file),
+                        Some(reason) => println!("cert-unsupported {} {reason}", c.function),
+                    }
+                }
+            }
             return Ok(i32::from(!verify::verified(&checks)));
         }
         [command, file] if command == "run" => return run_file(file, &[], json),
@@ -539,6 +607,9 @@ pub fn run(args: &[String]) -> std::result::Result<i32, String> {
             "--json" if compiler_args => flags.json = true,
             "--opt-check" if compiler_args && rest.first().is_some_and(|cmd| cmd == "verify") => {
                 flags.opt_check = true;
+            }
+            "--cert" if compiler_args && rest.first().is_some_and(|cmd| cmd == "verify") => {
+                flags.cert = args.next_if(|next| !next.starts_with('-')).cloned();
             }
             "--brief" if compiler_args && (patch || inspect) => {
                 flags.brief = true;
